@@ -1,5 +1,11 @@
 # Plan: every card our decks need, implemented to the engine's own bar
 
+> **Status: complete (2026-12).** Every card in the 20-deck pool is implemented
+> and merged upstream. The audit tooling this plan references
+> (`tools/argentum_workplan.py` and friends) is archived in
+> `mtg-bot/_archive/card-audit/`; the generated status section below is a
+> 2026-12-05 snapshot against engine `6124ec8a4`.
+
 This plan takes our 20-deck constructed pool from "91.6% of its cards exist on Argentum" to "every
 card exists, verified, and every deck plays". It covers three kinds of work:
 

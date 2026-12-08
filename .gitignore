@@ -16,7 +16,6 @@
 # ── generated artifacts and caches ─────────────────────────────────────────
 /runs
 /reports
-/match/*.png
 .ruff_cache/
 __pycache__/
 *.pyc

@@ -8,16 +8,17 @@ any number of clients, collects results, breeds the next generation, and tracks
 everything — lineages, fitness, champions — in one SQLite database with a web
 admin panel.
 
-The project grew in three layers, all of which live here:
+The project grew in three layers:
 
 1. **Card representation** — every card becomes a 1056-d float32 vector
-   (32 gameplay features + a 1024-d rules-text embedding). Thresholded distance
-   graphs over those vectors are materialised as CSV edge lists
-   (`build_edgelist.py`); the GA walks them to mutate decklists.
+   (32 gameplay features + a 1024-d rules-text embedding), stored in the
+   gitignored `vectors/` corpus. The GA computes card neighbours directly
+   from that corpus (`deck_ga.py`, `CardGraph`); the July-2026 experiment
+   with materialised CSV edge lists is archived (no consumer ever used it).
 2. **Deck evaluation** — decklists are played as bot-vs-bot and
    candidate-vs-pool match series in the Argentum engine's AI arena
-   (`ai/src/test/.../arena/`, driven from `tools/deck_ga.py`), and — for the
-   legacy half — in Forge 2.0.13 headless mode (`match/`).
+   (`ai/src/test/.../arena/`, driven from `tools/deck_ga.py`). The earlier
+   Forge-based evaluation half is archived (superseded by Argentum).
 3. **Distributed search** — the C2 server, scaling workers, breeding strategies
    and the admin panel (`tools/distributed/`, `distributed/docker/`).
 
@@ -66,17 +67,17 @@ The project grew in three layers, all of which live here:
 | `tools/deck_ga_db.py` | the tracking database (runs, generations, candidates, games, champions) + query CLI |
 | `tools/analyze_comparison.py` | cross-strategy comparison report from a C2 database |
 | `tools/argentum_coverage.py`, `tools/argentum_target.py` | engine-checkout resolution and implemented-card coverage (used by the GA) |
-| `tools/argentum_{plan,precedents,workplan,doc_audit,needed_cards,oracle_drift,step5_audit}.py`, `tools/migrate_plan_counts.py` | one-off card-implementation audit tooling (the 367-card effort) |
 | `tools/distributed/` | C2 core (`c2_core.py`), HTTP server (`c2_server.py`), worker client (`client.py`), admin panel (`admin_api.py` + `admin.html`), tests |
 | `distributed/docker/` | C2 image, compose stack, `.env.example`, `create-epoch.sh` |
 | `engine-patches/` | the five engine-side commits the bot depends on (match series, vs-pool mode, DFC export names, runaway watchdog, batch mode) |
-| `deck_database/` | the 20-deck pool (`.dck` + JSON) — committed, small |
-| `card.py`, `card2.py` | card embedding pipelines (BGE-M3 rules text + 32-d gameplay features) |
-| `build_edgelist.py`, `average_distance.py`, `check_connectedness.py` | similarity-graph materialisation and analysis |
-| `deck/deck.py` | Moxfield decklist → Forge `.dck` ingestion |
-| `match/` | legacy Forge half: headless simulation driver + win-rate analysis |
+| `deck_database/` | the 20-deck pool (`.dck` + Moxfield JSON provenance) — committed, small |
 | `docs/` | project documentation (map below) |
 | `scripts/link-data.sh` | symlinks the large data assets in from a data workspace |
+
+Scripts that produced already-produced artifacts — the card-embedding and
+edge-list pipeline, the Forge simulation half, deck ingestion, and the
+367-card audit tooling — are archived in `mtg-bot/_archive/` (see
+§ Data assets).
 
 ## Quick start
 
@@ -159,9 +160,9 @@ obtain or regenerate each one:
 
 | Asset | Size | How to get it |
 |---|---|---|
-| `vectors/*.mtgvec` | ~546 MB | `card2.py` (needs FlagEmbedding + torch) over `card_database/atomic_cards.json` |
+| `vectors/*.mtgvec` | ~546 MB | produced by the archived `card2.py` (needs FlagEmbedding + torch) over `card_database/atomic_cards.json` |
 | `card_database/atomic_cards.json` | ~156 MB | MTGJSON 5.3.0 `atomic_cards.json` |
-| `card/`, `vectors/card_metadata/`, `vectors/card_text_embeddings/` | split vectors | produced by `card.py` / `card2.py` |
+| `card/`, `vectors/card_metadata/`, `vectors/card_text_embeddings/` | split vectors | produced by the archived `card.py` / `card2.py` |
 | ~~edgelists~~ | ~10 GB | **archived, unused** — the July-2026 materialised graphs live in `mtg-bot/_archive/edgelists/`; no current tool reads them (the GA reads `vectors/` directly). Regenerate one threshold into `edgelists/` with `build_edgelist.py` if ever needed |
 | `forge-runtime/` + `forge-installer-2.0.13.jar` | ~785 MB | Forge 2.0.13 installer (legacy simulation half) |
 | `match_logs/` | ~415 MB | results of past Forge runs (regenerable by playing games) |
@@ -187,6 +188,9 @@ obtain or regenerate each one:
   legs — seed, deck content, engine commit — pin a run.
 - **One database per experiment**: the C2 server records runs exactly like the
   local driver, so `tools/deck_ga_db.py` queries both.
-- The legacy Forge half (`match/`, `deck/`, `card*.py`) has known path
-  breakages documented in `docs/REPO_OVERVIEW.md`; the Argentum half is the
-  actively developed one.
+- The legacy pipeline (Forge simulation, deck ingestion, card embeddings,
+  edge-list materialisation, the 367-card audit tooling) lives in
+  `mtg-bot/_archive/` — it produced artifacts that are committed
+  (`deck_database/`) or linked as data (`vectors/`, `match_logs/`). Its known
+  breakages are documented in `docs/REPO_OVERVIEW.md`. The Argentum half is
+  the actively developed one.

@@ -1,5 +1,9 @@
 # Data Formats and Schemas
 
+> The scripts that *produce* these formats (card.py, card2.py,
+> build_edgelist.py, deck.py, the match scripts) are archived in
+> `mtg-bot/_archive/pipeline/`. This repo keeps the consumers and the schemas.
+
 All binary vectors are raw, headerless little-endian float32 arrays. File size is the
 only length record. Read them with `np.frombuffer(open(path,'rb').read(), dtype=np.float32)`.
 

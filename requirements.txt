@@ -2,8 +2,9 @@
 # plus numpy for the card-similarity graph (the .mtgvec corpus reader).
 numpy>=1.26
 
-# ── optional, only for the legacy data-pipeline scripts ────────────────────
-# card.py / card2.py (card embeddings) need a working FlagEmbedding install:
-#   pip install FlagEmbedding torch
-# match/match_analysis.py (win-rate heat maps) needs:
-#   pip install pandas seaborn matplotlib
+# ── optional, only for the archived legacy pipeline scripts ────────────────
+# (mtg-bot/_archive/pipeline/: card embeddings, win-rate heat maps)
+#   card.py / card2.py need FlagEmbedding + torch:
+#     pip install FlagEmbedding torch
+#   match_analysis.py needs:
+#     pip install pandas seaborn matplotlib
