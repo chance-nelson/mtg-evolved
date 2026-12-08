@@ -144,10 +144,14 @@ What it shows:
   stats (games, mean game duration, engine commit, host), any failed or
   in-flight units with their errors, and collapsible decklists for every
   seed and pool deck.
-- **Lineage** — an SVG family tree per run: one column per generation
-  (labelled with that generation's deck diversity), nodes coloured by
-  fitness, edges for both parent links, markers for seeds (S), elites (E),
-  immigrants (I), champions (★) and generation bests (◆).
+- **Lineage** — an SVG family tree per run, laid out so each child sits under
+  the branch it came from: one column per generation (labelled with that
+  generation's deck diversity), nodes coloured by fitness, a **solid edge for
+  the parent-A lineage and a dashed edge for the parent-B crossover partner**,
+  markers for seeds (S), elites (E), immigrants (I), champions (★) and
+  generation bests (◆). **Hovering a node lights up its whole family** (all
+  ancestors and descendants, via either parent) and dims the rest; clicking
+  opens the detail drawer.
 - **Individuals** — clicking a node opens a drawer with the decklist
   (nonbasics + lands), the mutation trail, a per-opponent win/loss breakdown
   (with the pool deck each `refN` slot maps to), the generation rank, the

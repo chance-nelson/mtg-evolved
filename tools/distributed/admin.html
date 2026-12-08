@@ -396,39 +396,88 @@ async function openLineage(runId, name) {
     renderSidebar();
     const cands = d.candidates;
     const maxGen = Math.max(...cands.map((c) => c.gen), 0);
+    const byName = {};
+    for (const c of cands) byName[c.name] = c;
     const byGen = {};
     for (const c of cands) (byGen[c.gen] ||= []).push(c);
     for (const k in byGen) byGen[k].sort((a, b) => a.cand_id - b.cand_id);
-    const NW = 150, NH = 40, GX = 210, GY = 56, PAD = 30;
-    const width = PAD * 2 + maxGen * GX + NW;
-    const height = PAD * 2 + Math.max(...Object.values(byGen).map((a) => a.length)) * GY + 40;
-    const pos = {};
-    for (const c of cands) {
-      pos[c.name] = { x: PAD + c.gen * GX, y: PAD + (byGen[c.gen].indexOf(c)) * GY };
+
+    // ── tree layout ──────────────────────────────────────────────────────
+    // Each generation is a column (x = time). Within a column, a node is
+    // placed vertically at the mean position of its parents, so children sit
+    // under the branch they came from; a collision pass keeps a minimum gap,
+    // and the block is then centred over its parents. Solid edge = parent A
+    // lineage, dashed = parent B (the crossover partner). The result reads as
+    // a family tree instead of a grid.
+    const NW = 150, NH = 38, GX = 225, SPACING = 50, PAD = 34;
+    const ypos = {};
+    for (let g = 0; g <= maxGen; g++) {
+      const nodes = byGen[g] || [];
+      if (!nodes.length) continue;
+      if (g === 0) {
+        nodes.forEach((c, i) => { ypos[c.name] = i * SPACING; });
+        continue;
+      }
+      const rows = nodes.map((c) => {
+        const ps = [c.parent_a, c.parent_b].filter((p) => p && ypos[p] != null);
+        return { c, target: ps.length ? ps.reduce((s, p) => s + ypos[p], 0) / ps.length : null };
+      });
+      // parented children first (ordered by their target), parentless last
+      rows.sort((a, b) => {
+        if (a.target == null && b.target == null) return a.c.cand_id - b.c.cand_id;
+        if (a.target == null) return 1;
+        if (b.target == null) return -1;
+        return a.target - b.target;
+      });
+      const placed = [];
+      let last = null;
+      for (const r of rows) {
+        let y;
+        if (r.target == null) y = last == null ? 0 : last + SPACING;
+        else y = last == null ? r.target : Math.max(r.target, last + SPACING);
+        placed.push(y); last = y;
+      }
+      const tgt = rows.filter((r) => r.target != null);
+      if (tgt.length) {
+        const idx = rows.map((r, i) => (r.target != null ? i : -1)).filter((i) => i >= 0);
+        const meanT = tgt.reduce((s, r) => s + r.target, 0) / tgt.length;
+        const meanP = idx.reduce((s, i) => s + placed[i], 0) / idx.length;
+        const shift = meanT - meanP;
+        for (let i = 0; i < placed.length; i++) placed[i] += shift;
+      }
+      rows.forEach((r, i) => { ypos[r.c.name] = placed[i]; });
     }
+    const ys0 = Object.values(ypos);
+    const minY = Math.min(...ys0);
+    for (const k in ypos) ypos[k] = ypos[k] - minY + PAD;
+    const width = PAD * 2 + maxGen * GX + NW;
+    const height = Math.max(...Object.values(ypos)) + NH + PAD;
+
     let edges = "";
     for (const c of cands) {
-      const cp = pos[c.name];
-      for (const p of [c.parent_a, c.parent_b]) {
-        if (!p || !pos[p]) continue;
-        const pp = pos[p];
+      const cp = { x: PAD + c.gen * GX, y: ypos[c.name] };
+      for (const [p, primary] of [[c.parent_a, true], [c.parent_b, false]]) {
+        if (!p || ypos[p] == null || !byName[p]) continue;
+        const pp = { x: PAD + byName[p].gen * GX, y: ypos[p] };
         const x1 = pp.x + NW, y1 = pp.y + NH / 2, x2 = cp.x, y2 = cp.y + NH / 2;
-        edges += `<path d="M ${x1} ${y1} C ${x1 + 70} ${y1}, ${x2 - 70} ${y2}, ${x2} ${y2}"
-                   fill="none" stroke="#3d4450" stroke-width="1.6" opacity="0.85"/>`;
+        edges += `<path class="edge" data-from="${esc(p)}" data-to="${esc(c.name)}"
+                   d="M ${x1} ${y1} C ${x1 + 75} ${y1}, ${x2 - 75} ${y2}, ${x2} ${y2}"
+                   fill="none" stroke="${primary ? "#57606a" : "#3d4450"}"
+                   stroke-width="${primary ? 1.8 : 1.3}"${primary ? "" : ' stroke-dasharray="5 4"'} opacity="0.9"/>`;
       }
     }
     let nodes = "";
     for (const c of cands) {
-      const p = pos[c.name];
+      const x = PAD + c.gen * GX, y = ypos[c.name];
       const fill = fitColor(c.fitness);
       const dark = c.fitness != null && c.fitness >= 0.55;
       const fg = dark ? "#0d1117" : "#c9d1d9";
-      nodes += `<g class="node" transform="translate(${p.x},${p.y})" onclick="openCandidate(${c.cand_id})">
+      nodes += `<g class="node" data-name="${esc(c.name)}" transform="translate(${x},${y})" onclick="openCandidate(${c.cand_id})">
         <rect width="${NW}" height="${NH}" rx="7" fill="${fill}" stroke="#0d1117" stroke-width="1.5"/>
-        <text x="9" y="16" font-size="12" font-weight="bold" fill="${fg}">${esc(c.name)}</text>
-        <text x="9" y="31" font-size="11" fill="${fg}">${fitText(c.fitness)}
+        <text x="9" y="15" font-size="12" font-weight="bold" fill="${fg}">${esc(c.name)}</text>
+        <text x="9" y="30" font-size="11" fill="${fg}">${fitText(c.fitness)}
           <tspan opacity="0.75">${c.wins ?? 0}-${c.losses ?? 0}${c.draws ? "-" + c.draws : ""}</tspan></text>
-        <text x="${NW - 8}" y="16" font-size="12" text-anchor="end" fill="${fg}">${markers(c)}</text>
+        <text x="${NW - 8}" y="15" font-size="12" text-anchor="end" fill="${fg}">${markers(c)}</text>
       </g>`;
     }
     const simByGen = {};
@@ -436,7 +485,7 @@ async function openLineage(runId, name) {
     let genlabels = "";
     for (let g = 0; g <= maxGen; g++) {
       const sim = simByGen[g];
-      genlabels += `<text x="${PAD + g * GX + NW / 2}" y="${PAD - 10}" font-size="11"
+      genlabels += `<text x="${PAD + g * GX + NW / 2}" y="16" font-size="11"
                     text-anchor="middle" fill="#8b949e">gen ${g}${sim != null ? ` · sim ${sim.toFixed(2)}` : ""}</text>`;
     }
     $("main").innerHTML = `
@@ -451,12 +500,69 @@ async function openLineage(runId, name) {
           <span><span class="swatch" style="background:var(--amber)"></span>≥0.70</span>
           <span><span class="swatch" style="background:var(--orange)"></span>≥0.55</span>
           <span><span class="swatch" style="background:var(--red)"></span>&lt;0.55</span>
-          <span>S seed · E elite · I immigrant · ★ champion · ◆ gen-best — click a node for details</span>
+          <span>S seed · E elite · I immigrant · ★ champion · ◆ gen-best</span>
+          <span><svg width="26" height="8"><line x1="0" y1="4" x2="26" y2="4" stroke="#57606a" stroke-width="2"/></svg> parent A
+          <svg width="26" height="8"><line x1="0" y1="4" x2="26" y2="4" stroke="#3d4450" stroke-width="1.5" stroke-dasharray="5 4"/></svg> parent B (crossover)</span>
+          <span class="muted">hover a node to light up its whole family · click for details</span>
         </div>
         <div id="treewrap"><svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
           ${edges}${nodes}${genlabels}
         </svg></div>
       </div>`;
+
+    // ── hover: highlight the full relatedness (ancestors + descendants) ──
+    const childrenOf = {};
+    for (const c of cands) {
+      for (const p of [c.parent_a, c.parent_b]) {
+        if (p) (childrenOf[p] ||= []).push(c.name);
+      }
+    }
+    const related = {};
+    for (const c of cands) {
+      const set = new Set([c.name]);
+      const up = [c.name];                       // ancestors via both parents
+      while (up.length) {
+        const n = up.pop();
+        const node = byName[n];
+        if (!node) continue;
+        for (const p of [node.parent_a, node.parent_b]) {
+          if (p && byName[p] && !set.has(p)) { set.add(p); up.push(p); }
+        }
+      }
+      const down = [c.name];                     // descendants
+      while (down.length) {
+        const n = down.pop();
+        for (const ch of (childrenOf[n] || [])) {
+          if (!set.has(ch)) { set.add(ch); down.push(ch); }
+        }
+      }
+      related[c.name] = set;
+    }
+    const main = $("main");
+    if (typeof main.querySelectorAll === "function") {
+      const paint = (name) => {
+        const set = name ? related[name] : null;
+        main.querySelectorAll(".node, .edge").forEach((el) => {
+          let on = true;
+          if (set) {
+            on = el.classList.contains("node")
+              ? set.has(el.dataset.name)
+              : (set.has(el.dataset.from) && set.has(el.dataset.to));
+          }
+          el.style.opacity = set ? (on ? "1" : "0.12") : "";
+        });
+      };
+      main.onmouseover = (ev) => {
+        const t = ev.target;
+        const g = t && t.closest ? t.closest(".node") : null;
+        if (g && g.dataset && g.dataset.name) paint(g.dataset.name);
+      };
+      main.onmouseout = (ev) => {
+        const t = ev.target;
+        const g = t && t.closest ? t.closest(".node") : null;
+        if (g) paint(null);
+      };
+    }
     closeDrawer();
   } catch (e) { $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`; }
 }
