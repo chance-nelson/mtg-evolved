@@ -104,7 +104,7 @@ embedding direction.
 > live in `mtg-bot/_archive/edgelists/` and no current tool reads them — the GA
 > computes neighbours directly from `vectors/*.mtgvec` (see `deck_ga.py`
 > `CardGraph`). The format below remains valid for regenerating a graph with
-> `build_edgelist.py` (`make graph THRESH=...` writes into `edgelists/`).
+> `build_edgelist.py` (write into `edgelists/`, e.g. `--output edgelists/edgelist_0.9.csv`).
 
 Plain CSV, no quoting, one edge per line:
 

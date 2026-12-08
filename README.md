@@ -27,7 +27,8 @@ The project grew in three layers, all of which live here:
   (see `docs/CARD-IMPLEMENTATION-PLAN.md`); the engine-side harness work ships
   as patches in `engine-patches/`.
 - Full test suites pass: GA driver + tracking DB, and the distributed core /
-  server / client / admin panel (`make test`).
+  server / client / admin panel — 53 tests, runnable bare-metal or inside the
+  C2 image (see Quick start).
 - A 1536-game, four-way breeding-strategy comparison ran on a 24-core machine;
   results and analysis in `docs/experiments.md`.
 
@@ -79,52 +80,76 @@ The project grew in three layers, all of which live here:
 
 ## Quick start
 
-Prerequisites: Python ≥ 3.10 with `numpy` (`pip install -r requirements.txt`),
-and an Argentum Engine checkout with the patches below applied for any real
-game play. Tests and the C2 stack itself need nothing but Python.
+Docker is the supported way to build and run the stack: one compose file
+builds the C2 server image and the game-worker image, then starts them.
+
+### Docker stack
 
 ```bash
-git clone <this repo> && cd mtg-evolved
-pip install -r requirements.txt
+git clone <this repo> && cd mtg-evolved/distributed/docker
+cp .env.example .env    # fill in host paths + C2_TOKEN (see the file's comments)
 
-# 1. Link the large data assets in (vectors, oracle cache, previous runs).
-#    On a fresh machine, point it at wherever you keep them, or see
-#    § Data assets below to regenerate them.
-make link-data                      # default source: ../mtg-bot
+docker compose up --build -d           # builds both images, starts C2 + 1 worker
+docker compose up --scale client=3 -d  # add workers any time
 
-# 2. Engine setup (only needed to play games, not for the panel/queue):
-#    clone argentum-engine, then apply the harness patches:
-#      git -C argentum-engine am -3 ../mtg-evolved/engine-patches/*.patch
-#    The patches touch only the AI arena harness, build config, justfile,
-#    docs and docker — no card definitions — so they apply cleanly to
-#    current main.
+./create-epoch.sh --seeds ... --pool ...   # queue an experiment (script header)
 
-# 3. Tests:
-make test
+# Admin panel: http://localhost:8080/admin  (token = C2_TOKEN)
+```
 
-# 4. A mini experiment with a fake engine (no JVM needed):
-make serve TOKEN=devtoken &         # C2 server on :8090
-make client-dry TOKEN=devtoken &    # fake worker
-#    ...create an epoch, watch it drain:
+The worker image builds from your engine checkout
+(`${ENGINE_DIR}/docker/Dockerfile.worker`, shipped by `engine-patches/`), so
+the engine is baked into the worker — workers need no mounts beyond the
+bind-mounted client script. The C2 container needs read-only mounts of the
+vector corpus, oracle dump, deck database and engine checkout (all set in
+`.env`).
+
+Tests, inside the image (mount the working tree to test uncommitted changes):
+
+```bash
+docker build -f distributed/docker/Dockerfile.c2 -t mtg-c2 .   # from the repo root
+docker run --rm --entrypoint python3 -v "$PWD/tools:/app/tools:ro" mtg-c2 \
+    -m unittest discover -s /app/tools -p "test_*.py" -t /app/tools
+# → Ran 53 tests ... OK
+```
+
+### Bare metal (development, no docker)
+
+The Python side is stdlib + numpy, so everything also runs as plain commands.
+Prerequisites: Python ≥ 3.10 (`pip install -r requirements.txt`); for real
+game play, an Argentum Engine checkout with the harness patches applied
+(`git -C argentum-engine am -3 engine-patches/*.patch` — they touch only the
+AI arena harness, build config, justfile, docs and docker, so they apply
+cleanly to current main).
+
+```bash
+# Link the large data assets in (vectors, oracle cache, previous runs);
+# on a fresh machine point it at wherever you keep them (§ Data assets).
+scripts/link-data.sh                  # default source: ../mtg-bot
+
+# Tests (no engine, no vectors, no network):
+cd tools && python3 -m unittest test_deck_ga test_deck_ga_db
+cd tools/distributed && python3 -m unittest test_distributed
+
+# A mini experiment with a fake engine (no JVM needed):
+python3 tools/distributed/c2_server.py --db runs/c2.db --data-dir runs \
+    --host 127.0.0.1 --port 8090 --token devtoken &
+python3 tools/distributed/client.py --c2-url http://127.0.0.1:8090 \
+    --token devtoken --client-id dry-1 --capacity 4 --dry-run \
+    --work-dir runs/client-dry &
+#    create an epoch, watch it drain:
 curl -s -H "X-C2-Token: devtoken" -X POST localhost:8090/api/epochs \
      -H 'Content-Type: application/json' \
      -d '{"seed_decks": ["deck_database/dck/A0Gx-D89V0aHDJw3VlsXJA.dck"],
           "pool": ["deck_database/dck/3Tjs1zBFrE20eO9aKKoMWA.dck"],
           "population": 2, "games_per_matchup": 2, "max_generations": 2}'
+#    admin panel: http://localhost:8090/admin  (token: devtoken)
 
-# 5. The admin panel: open http://localhost:8090/admin (token: devtoken).
+# Real games on bare metal — point a client at a real engine checkout:
+python3 tools/distributed/client.py --c2-url http://127.0.0.1:8090 \
+    --token devtoken --client-id w1 --capacity 8 \
+    --engine-dir /path/to/argentum-engine
 ```
-
-For real games, point a client at a real engine checkout:
-
-```bash
-python3 tools/distributed/client.py --c2-url http://c2:8080 --token "$TOKEN" \
-    --client-id w1 --capacity 8 --engine-dir /path/to/argentum-engine
-```
-
-or use the Docker stack (`distributed/docker/`): copy `.env.example` to `.env`,
-fill in the host paths (`VECTORS_DIR`, `DECK_DB_DIR`, `ENGINE_DIR`,
-`ORACLE_FILE`, `REPO_DIR`, `C2_TOKEN`), then `make docker-up`.
 
 ## Data assets
 
@@ -137,7 +162,7 @@ obtain or regenerate each one:
 | `vectors/*.mtgvec` | ~546 MB | `card2.py` (needs FlagEmbedding + torch) over `card_database/atomic_cards.json` |
 | `card_database/atomic_cards.json` | ~156 MB | MTGJSON 5.3.0 `atomic_cards.json` |
 | `card/`, `vectors/card_metadata/`, `vectors/card_text_embeddings/` | split vectors | produced by `card.py` / `card2.py` |
-| ~~edgelists~~ | ~10 GB | **archived, unused** — the July-2026 materialised graphs live in `mtg-bot/_archive/edgelists/`; no current tool reads them (the GA reads `vectors/` directly). Regenerate one threshold into `edgelists/` with `make graph THRESH=0.9` if ever needed |
+| ~~edgelists~~ | ~10 GB | **archived, unused** — the July-2026 materialised graphs live in `mtg-bot/_archive/edgelists/`; no current tool reads them (the GA reads `vectors/` directly). Regenerate one threshold into `edgelists/` with `build_edgelist.py` if ever needed |
 | `forge-runtime/` + `forge-installer-2.0.13.jar` | ~785 MB | Forge 2.0.13 installer (legacy simulation half) |
 | `match_logs/` | ~415 MB | results of past Forge runs (regenerable by playing games) |
 | `reports/` | ~167 MB | derived caches: the precomputed similarity matrix (`deck_ga_matrix.npy`, rebuilt automatically by `deck_ga.py` when missing), the Scryfall oracle dump, coverage JSONs |

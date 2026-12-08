@@ -46,6 +46,6 @@ done
 
 # The July-2026 materialised edge lists are archived (mtg-bot/_archive/edgelists)
 # and deliberately NOT linked: no current tool reads them. Regenerate a single
-# threshold into edgelists/ with `make graph THRESH=...` if ever needed.
+# threshold into edgelists/ with build_edgelist.py if ever needed.
 
 echo "done."
