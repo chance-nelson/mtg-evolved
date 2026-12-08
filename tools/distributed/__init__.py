@@ -1,0 +1,1 @@
+# Distributed deck-GA: command-and-control server, worker client, Docker stack.

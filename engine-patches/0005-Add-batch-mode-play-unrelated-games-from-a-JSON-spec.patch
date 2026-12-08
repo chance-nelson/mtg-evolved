@@ -1,0 +1,459 @@
+From fdd9a836b9f3474c0b4a823624b6e128ee2d3631 Mon Sep 17 00:00:00 2001
+From: Chance Nelson <git@chancen.xyz>
+Date: Sun, 6 Dec 2026 15:25:41 -0700
+Subject: [PATCH 5/5] Add batch mode: play unrelated games from a JSON spec in
+ one JVM
+
+The unit a distributed GA worker pulls from its command-and-control
+server: each game carries its own two decks (card->count maps), seed,
+agent and caps. MatchSeries.playBatch runs the batch on a thread pool,
+appends results.csv rows as games finish, and logs by game id so
+repeated pairs never overwrite each other. The benchmark entry point
+validates every deck against the registry before the first game.
+
+Also adds docker/Dockerfile.worker (pre-built engine image for the
+distributed workers) and the .dockerignore entries it needs.
+---
+ .dockerignore                                 |   5 +
+ .../com/wingedsheep/ai/arena/MatchSeries.kt   | 107 +++++++++++++++++-
+ .../ai/arena/MatchSeriesBenchmark.kt          |  82 ++++++++++++++
+ .../wingedsheep/ai/arena/MatchSeriesTest.kt   |  29 +++++
+ .../src/main/kotlin/kotlin-jvm.gradle.kts     |   2 +-
+ docker/Dockerfile.worker                      |  35 ++++++
+ docs/ai/match-series.md                       |  25 ++++
+ justfile                                      |   7 ++
+ 8 files changed, 285 insertions(+), 7 deletions(-)
+ create mode 100644 docker/Dockerfile.worker
+
+diff --git a/.dockerignore b/.dockerignore
+index 9cf743691..36de05f24 100644
+--- a/.dockerignore
++++ b/.dockerignore
+@@ -5,3 +5,8 @@ web-client/dist
+ .idea
+ *.md
+ docs/
++**/build/
++.gradle/
++kotlin-js-store/
++local.properties
++*.log
+diff --git a/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeries.kt b/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeries.kt
+index c9d891b9f..03ebc3277 100644
+--- a/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeries.kt
++++ b/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeries.kt
+@@ -15,6 +15,7 @@ import kotlinx.serialization.json.putJsonArray
+ import kotlinx.serialization.json.putJsonObject
+ import java.io.BufferedWriter
+ import java.io.File
++import java.util.Collections
+ import java.util.Properties
+ import java.util.concurrent.ConcurrentHashMap
+ import java.util.concurrent.Executors
+@@ -161,7 +162,7 @@ object MatchSeries {
+         // halts the JVM when a game thread is still alive well past its cap, so a
+         // pathological game ends the run loudly instead of hanging it forever.
+         val running = ConcurrentHashMap<Thread, RunningGame>()
+-        val watchdog = startWatchdog(config, running)
++        val watchdog = startWatchdog(config.gameTimeout, running)
+         try {
+             val futures = mutableListOf<Future<*>>()
+             for ((matchupIndex, matchup) in config.matchups.withIndex()) {
+@@ -229,10 +230,10 @@ object MatchSeries {
+      * (nothing to enforce; the caller opted out of caps).
+      */
+     private fun startWatchdog(
+-        config: MatchSeriesConfig,
++        gameTimeout: Duration?,
+         running: ConcurrentHashMap<Thread, RunningGame>,
+     ): Thread? {
+-        val timeout = config.gameTimeout ?: return null
++        val timeout = gameTimeout ?: return null
+         val hardCapNanos = (timeout.inWholeMilliseconds + HARD_CAP_GRACE_MS) * 1_000_000L
+         return thread(name = "match-series-watchdog", isDaemon = true) {
+             while (!Thread.currentThread().isInterrupted) {
+@@ -261,6 +262,98 @@ object MatchSeries {
+         }
+     }
+ 
++    /**
++     * One game in a heterogeneous batch: exactly which two decks meet, on which seed. The unit
++     * a distributed client pulls from the command-and-control queue — games are unrelated, so
++     * each carries its own settings instead of deriving them from a series.
++     */
++    data class BatchGame(
++        val gameId: String,
++        val deckA: DeckList,
++        val deckB: DeckList,
++        val seed: Long,
++        val agentName: String,
++        val maxTurns: Int,
++        val gameTimeout: Duration?,
++    )
++
++    /**
++     * Plays a batch of unrelated games in one JVM — the distributed client's work unit. Same
++     * game loop ([TableGameRunner.play]) and same row/log formats as [run], so results flow
++     * through the same ingestion. Games run [threads]-concurrent on a pool, each with its own
++     * [MatchSeriesConfig]; logs are named by [BatchGame.gameId]. `results.csv` is appended and
++     * flushed as games complete, so a killed batch keeps the games it finished. The runaway
++     * watchdog applies with the batch's longest per-game cap. Returns the rows, completion order.
++     */
++    fun playBatch(
++        games: List<BatchGame>,
++        registry: CardRegistry,
++        outDir: File,
++        threads: Int,
++        onGameDone: (done: Int, total: Int, gameId: String, row: String) -> Unit = { _, _, _, _ -> },
++    ): List<String> {
++        require(games.isNotEmpty()) { "A batch needs at least one game." }
++        val out = outDir.apply { mkdirs() }
++        File(out, GAMES_DIR).mkdirs()
++        val results = File(out, RESULTS).bufferedWriter()
++        results.write(HEADER + "\n")
++        results.flush()
++
++        val pool = Executors.newFixedThreadPool(threads.coerceAtLeast(1))
++        val done = AtomicInteger()
++        val rows = Collections.synchronizedList(mutableListOf<String>())
++        val running = ConcurrentHashMap<Thread, RunningGame>()
++        // The watchdog is the hang backstop for CPU-bound actions; give it the batch's longest
++        // cap so a longer-capped game is never killed early. Per-game caps still end games
++        // normally at the between-action check in TableGameRunner.
++        val longestCap = games.mapNotNull { it.gameTimeout }.maxOrNull()
++        val watchdog = startWatchdog(longestCap, running)
++        try {
++            val futures = mutableListOf<Future<*>>()
++            for (game in games) {
++                val config = MatchSeriesConfig(
++                    bots = listOf(game.deckA, game.deckB),
++                    gamesPerMatchup = 1,
++                    seed = game.seed,
++                    agentName = game.agentName,
++                    maxTurns = game.maxTurns,
++                    threads = 1,
++                    outDir = out,
++                    gameTimeout = game.gameTimeout,
++                    vsPool = false,
++                )
++                futures.add(
++                    pool.submit {
++                        val thread = Thread.currentThread()
++                        running[thread] = RunningGame(
++                            "${game.gameId} (seed ${game.seed})", System.nanoTime()
++                        )
++                        try {
++                            val row = playOneGame(
++                                config, registry, 0, 0, 1, game.seed, 0, logTag = game.gameId
++                            )
++                            synchronized(results) {
++                                results.write(row + "\n")
++                                results.flush()
++                            }
++                            rows.add(row)
++                            val n = done.incrementAndGet()
++                            onGameDone(n, games.size, game.gameId, row)
++                        } finally {
++                            running.remove(thread)
++                        }
++                    }
++                )
++            }
++            futures.forEach { it.get() }
++        } finally {
++            watchdog?.interrupt()
++            pool.shutdown()
++            results.close()
++        }
++        return rows
++    }
++
+     /** One game, fully logged. Returns its `results.csv` row. */
+     private fun playOneGame(
+         config: MatchSeriesConfig,
+@@ -270,12 +363,14 @@ object MatchSeries {
+         seat1: Int,
+         seed: Long,
+         gameIndex: Int,
++        logTag: String? = null,
+     ): String {
+         val bot0 = config.allBots[seat0]
+         val bot1 = config.allBots[seat1]
+-        val logName = "game-%02d-%s-vs-%s-%d.jsonl".format(
+-            matchupIndex, safe(bot0.name), safe(bot1.name), gameIndex
+-        )
++        val logName = logTag?.let { "${safe(it)}.jsonl" }
++            ?: "game-%02d-%s-vs-%s-%d.jsonl".format(
++                matchupIndex, safe(bot0.name), safe(bot1.name), gameIndex
++            )
+         val outcome: TableGameOutcome
+         val logFile = File(config.outDir, "$GAMES_DIR/$logName")
+         logFile.bufferedWriter().use { writer ->
+diff --git a/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesBenchmark.kt b/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesBenchmark.kt
+index 393abb809..dc826a8d6 100644
+--- a/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesBenchmark.kt
++++ b/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesBenchmark.kt
+@@ -1,6 +1,8 @@
+ package com.wingedsheep.ai.arena
+ 
+ import io.kotest.core.spec.style.FunSpec
++import kotlinx.serialization.Serializable
++import kotlinx.serialization.json.Json
+ import java.io.File
+ import kotlin.time.Duration
+ import kotlin.time.Duration.Companion.seconds
+@@ -39,11 +41,15 @@ import kotlin.time.TimeSource
+  *   ends is not reproducible from its seed; the run counts them.
+  * - `matchSeriesReport=DIR` — instead of playing, analyse the run directory and write
+  *   `analysis.json` beside its results.
++ * - `matchSeriesBatchSpec=FILE` — batch mode: play a JSON spec of unrelated games (the unit a
++ *   distributed client pulls from the command-and-control queue). Each game carries its own two
++ *   decks (as card->count maps), seed, agent, turn cap and timeout; see docs/ai/match-series.md.
+  */
+ class MatchSeriesBenchmark : FunSpec({
+ 
+     val runSeries = System.getProperty("matchSeries") == "true"
+     val reportPath = System.getProperty("matchSeriesReport")?.takeIf { it.isNotBlank() }
++    val batchSpecPath = System.getProperty("matchSeriesBatchSpec")?.takeIf { it.isNotBlank() }
+ 
+     test("match series: play a deck-file series").config(
+         enabled = runSeries,
+@@ -136,6 +142,58 @@ class MatchSeriesBenchmark : FunSpec({
+         println("Analysis written to: ${File(outDir, MatchSeriesReport.ANALYSIS).absolutePath}")
+     }
+ 
++    test("match series: play a batch of unrelated games").config(
++        enabled = batchSpecPath != null,
++        timeout = 8.hours,
++    ) {
++        val spec = batchJson.decodeFromString<BatchSpecFile>(File(batchSpecPath!!).readText())
++        require(spec.games.isNotEmpty()) { "Batch spec has no games." }
++        val ids = spec.games.map { it.gameId }
++        require(ids.distinct().size == ids.size) { "Batch game ids must be unique: $ids" }
++
++        val registry = harnessRegistry(com.wingedsheep.mtg.sets.MtgSetCatalog.all)
++        fun deckOf(side: BatchDeckSpec): DeckList {
++            val deck = DeckList(side.name, File("/virtual/${side.name}.dck"), side.cards, emptyMap())
++            // Validate against the registry the games run on: a bad card name is a spec error,
++            // surfaced before any game is played.
++            runCatching { DeckFiles.validate(registry, deck) }.getOrElse {
++                throw IllegalArgumentException("Deck \"${side.name}\": ${it.message}", it)
++            }
++            return deck
++        }
++        val defaultAgent = System.getProperty("matchSeriesAgent") ?: "live"
++        ArenaAgents.resolve(defaultAgent) // fail before the first game if the agent name is wrong
++
++        val batchGames = spec.games.map { g ->
++            MatchSeries.BatchGame(
++                gameId = g.gameId,
++                deckA = deckOf(g.deckA),
++                deckB = deckOf(g.deckB),
++                seed = g.seed,
++                agentName = g.agent ?: defaultAgent,
++                maxTurns = g.maxTurns ?: 50,
++                gameTimeout = (g.timeoutSec ?: 900L).takeIf { it > 0 }?.seconds,
++            )
++        }
++        val outDir = File(
++            spec.outDir ?: System.getProperty("matchSeriesDir") ?: "build/match-series-batch"
++        )
++        val threads = spec.threads
++            ?: System.getProperty("matchSeriesThreads")?.toIntOrNull()
++            ?: Runtime.getRuntime().availableProcessors().coerceAtMost(8)
++
++        println("=== MATCH SERIES BATCH: ${batchGames.size} games, $threads threads, " +
++            "default agent $defaultAgent (per-game agents win) ===")
++        println("  Output: ${outDir.absolutePath}")
++        println()
++        val clock = TimeSource.Monotonic.markNow()
++        MatchSeries.playBatch(batchGames, registry, outDir, threads) { n, total, gameId, row ->
++            println("  [$n/$total] $gameId -> $row  [${clock.elapsedNow().inWholeSeconds}s elapsed]")
++        }
++        println()
++        println("Batch complete: ${batchGames.size} games in ${clock.elapsedNow().inWholeSeconds}s")
++    }
++
+     test("match series: report").config(enabled = reportPath != null) {
+         val dir = File(reportPath!!)
+         val analysis = MatchSeriesReport.analyze(dir)
+@@ -164,3 +222,27 @@ private fun parseBotSpecs(raw: String?, emptyMessage: String): List<BotSpec> {
+ private fun requireProperty(name: String): String =
+     System.getProperty(name)?.takeIf { it.isNotBlank() }
+         ?: error("Missing required system property: $name")
++
++private val batchJson = Json { ignoreUnknownKeys = true }
++
++/** The `matchSeriesBatchSpec` file: unrelated games, each self-contained. */
++@Serializable
++private data class BatchSpecFile(
++    val games: List<BatchGameSpec>,
++    val outDir: String? = null,
++    val threads: Int? = null,
++)
++
++@Serializable
++private data class BatchGameSpec(
++    val gameId: String,
++    val seed: Long,
++    val deckA: BatchDeckSpec,
++    val deckB: BatchDeckSpec,
++    val agent: String? = null,
++    val maxTurns: Int? = null,
++    val timeoutSec: Long? = null,
++)
++
++@Serializable
++private data class BatchDeckSpec(val name: String, val cards: Map<String, Int>)
+diff --git a/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesTest.kt b/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesTest.kt
+index d2fe83b41..c0605aca2 100644
+--- a/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesTest.kt
++++ b/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesTest.kt
+@@ -135,6 +135,35 @@ class MatchSeriesTest : FunSpec({
+             mapOf("aggro" to 1, "control" to 1, "refpool" to 2)
+     }
+ 
++    test("playBatch plays unrelated games in one JVM, logged by game id").config(timeout = 30.minutes) {
++        val aggro = deckDir.resolve("aggro.dck").let { DeckFiles.load(registry.value, it) }
++        val control = deckDir.resolve("control.dck").let { DeckFiles.load(registry.value, it) }
++
++        // Three unrelated games: mirrored seats, repeated pair on a different seed, and one
++        // with a per-game timeout — the shapes a distributed batch carries.
++        val games = listOf(
++            MatchSeries.BatchGame("batch-a", aggro, control, seed = 111, "v0", 25, null),
++            MatchSeries.BatchGame("batch-b", control, aggro, seed = 222, "v0", 25, null),
++            MatchSeries.BatchGame("batch-c", aggro, control, seed = 333, "v0", 25, 30.minutes),
++        )
++        val out = runDir("batch-out")
++        val rows = MatchSeries.playBatch(games, registry.value, out, threads = 3)
++
++        rows.size shouldBe 3
++        // results.csv: header + one row per game, each on its own seed, all completed.
++        val lines = File(out, "results.csv").readLines().filter { it.isNotBlank() }
++        lines.size shouldBe 4
++        lines.drop(1).map { it.split(',')[4] }.toSet() shouldBe setOf("111", "222", "333")
++        lines.drop(1).forEach { it.split(',')[12] shouldBe "true" }
++        // Logs are named by game id, so repeated pairs never overwrite each other.
++        listOf("batch-a", "batch-b", "batch-c").forEach {
++            File(out, MatchSeries.GAMES_DIR).resolve("$it.jsonl").exists() shouldBe true
++        }
++        // The pair appears twice (seats mirrored) and once reversed — three distinct games.
++        rows.map { it.split(',')[0] }.toSortedSet().size shouldBe 2
++        rows.map { it.split(',')[4] }.toSet().size shouldBe 3
++    }
++
+     test("the same seed replays the same games — logs byte-identical, rows identical but for duration").config(
+         timeout = 30.minutes,
+     ) {
+diff --git a/buildSrc/src/main/kotlin/kotlin-jvm.gradle.kts b/buildSrc/src/main/kotlin/kotlin-jvm.gradle.kts
+index 677f7a08b..ba860adad 100644
+--- a/buildSrc/src/main/kotlin/kotlin-jvm.gradle.kts
++++ b/buildSrc/src/main/kotlin/kotlin-jvm.gradle.kts
+@@ -69,7 +69,7 @@ tasks.withType<Test>().configureEach {
+         // deck-file bot-vs-bot series with per-action logs (ai/.../arena/MatchSeriesBenchmark).
+         "matchSeries", "matchSeriesBots", "matchSeriesGames", "matchSeriesSeed", "matchSeriesAgent",
+         "matchSeriesMaxTurns", "matchSeriesThreads", "matchSeriesDir", "matchSeriesGameTimeoutSec",
+-        "matchSeriesReport", "matchSeriesVsPool", "matchSeriesPool",
++        "matchSeriesReport", "matchSeriesVsPool", "matchSeriesPool", "matchSeriesBatchSpec",
+         // game-server's ReplayLogExport (`just ai-replay-logs`): server replays → AI-review logs.
+         "replayLog", "replayLogDir",
+         // `just ai-reading-audit`: the AI card-reading audit (ai/.../audit/AiReadingAuditBenchmark);
+diff --git a/docker/Dockerfile.worker b/docker/Dockerfile.worker
+new file mode 100644
+index 000000000..968bbb350
+--- /dev/null
++++ b/docker/Dockerfile.worker
+@@ -0,0 +1,35 @@
++# Worker image for the distributed deck GA (mtg-bot's BOINC-style system).
++#
++# Build from the engine repo root:
++#   docker build -f docker/Dockerfile.worker -t mtg-worker \
++#       --build-arg ENGINE_COMMIT=$(git rev-parse --short HEAD) .
++#
++# The image pre-builds the AI test classes — the batch-mode entry point
++# (MatchSeriesBenchmark -DmatchSeriesBatchSpec) lives there — so client
++# containers start playing games immediately, with no dependency download
++# and no compile at run time. The client script itself is bind-mounted by
++# mtg-bot's docker-compose (see distributed/docker/docker-compose.yml), so
++# client changes never rebuild this image.
++FROM eclipse-temurin:25-jdk-noble
++
++RUN apt-get update \
++    && apt-get install -y --no-install-recommends python3 git curl \
++    && rm -rf /var/lib/apt/lists/*
++
++WORKDIR /engine
++COPY . .
++
++# Pre-build the AI test classes (downloads the Gradle distribution and all
++# dependencies into the image's Gradle cache).
++RUN ./gradlew :ai:testClasses --console=plain --no-daemon
++
++# Engine commit stamped into result metadata (the .git dir is not in the
++# image, so the client cannot ask git; the launcher passes it in).
++ARG ENGINE_COMMIT=unknown
++ENV ENGINE_COMMIT=${ENGINE_COMMIT}
++
++ENV ENGINE_DIR=/engine
++ENV CLIENT_WORK_DIR=/work
++VOLUME /work
++
++CMD ["python3", "-c", "print('worker image — start via docker compose (mtg-bot/distributed/docker)')"]
+\ No newline at end of file
+diff --git a/docs/ai/match-series.md b/docs/ai/match-series.md
+index 3f8e37e48..c2dce2786 100644
+--- a/docs/ai/match-series.md
++++ b/docs/ai/match-series.md
+@@ -39,6 +39,31 @@ an absolute path is passed through as-is — `tools/deck_ga.py` in mtg-bot relie
+ `MAX_TURNS`, `THREADS` (concurrent games), and `TIMEOUT_SEC` (per-game wall-clock cap, 0 to
+ disable).
+ 
++## Batch mode (`match-series-batch`)
++
++The unit a distributed client pulls from the command-and-control queue (see
++`mtg-bot/docs/distributed-ga.md`): a JSON spec of **unrelated games**, each self-contained —
++its own two decks as card→count maps, seed, agent, turn cap and timeout. One JVM plays the
++whole batch on a thread pool; `results.csv` and the per-game JSONL logs keep the series
++formats, with logs named by `gameId` so repeated pairs never overwrite each other.
++
++```json
++{
++  "outDir": "/work/batch-1", "threads": 8,
++  "games": [
++    {"gameId": "g7-c3-r1-0", "seed": 123456789,
++     "deckA": {"name": "g7_c03", "cards": {"Lightning Bolt": 4, "Forest": 24}},
++     "deckB": {"name": "ref1", "cards": {"Counterspell": 4, "Island": 24}},
++     "agent": "live", "maxTurns": 50, "timeoutSec": 900}
++  ]
++}
++```
++
++`just match-series-batch SPEC [OUT] [THREADS]` runs it; `outDir`/`threads` in the spec win
++over the recipe fallbacks. Decks are validated against the registry before the first game —
++a bad card name is a spec error, not a game result. The runaway watchdog applies with the
++batch's longest per-game cap.
++
+ ## Deck files
+ 
+ | Shape | Example |
+diff --git a/justfile b/justfile
+index ed1f2fbf5..1b1d76c41 100644
+--- a/justfile
++++ b/justfile
+@@ -239,6 +239,13 @@ match-series-vs-pool BOTS POOL GAMES="4" SEED="20260101" AGENT="live" OUT="build
+         -DmatchSeriesAgent={{AGENT}} -DmatchSeriesMaxTurns={{MAX_TURNS}} -DmatchSeriesThreads={{THREADS}} \
+         -DmatchSeriesGameTimeoutSec={{TIMEOUT_SEC}} -DmatchSeriesDir={{OUT}}
+ 
++# Batch mode: play a JSON spec of unrelated games — the work unit a distributed client pulls
++# from the command-and-control queue (see docs/ai/match-series.md and mtg-bot/docs/distributed-ga.md).
++# The spec may carry outDir/threads; OUT/THREADS are fallbacks when it omits them.
++match-series-batch SPEC OUT="build/match-series-batch" THREADS="8":
++    scripts/gradle-locked :ai:test --tests "*.MatchSeriesBenchmark" -Dbenchmark=true \
++        -DmatchSeriesBatchSpec={{SPEC}} -DmatchSeriesDir={{OUT}} -DmatchSeriesThreads={{THREADS}}
++
+ # The match-series machinery's own tests: deck-file parsing and the reproducibility guarantee.
+ [group: 'ai']
+ test-match-series:
+-- 
+2.56.1
+

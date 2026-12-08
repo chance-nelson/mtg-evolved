@@ -1,0 +1,386 @@
+From ca58be34f89f65ca306465676f41b47db30a2b92 Mon Sep 17 00:00:00 2001
+From: Chance Nelson <git@chancen.xyz>
+Date: Sun, 6 Dec 2026 09:38:27 -0700
+Subject: [PATCH 2/5] Add candidate-vs-pool mode to the match series
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A deck-evolution loop wants each candidate deck measured against a fixed
+reference field, never against its siblings — round-robin over the whole
+generation wastes games on candidate-vs-candidate and pool-vs-pool matchups,
+and breaks seed pairing.
+
+vsPool mode: every bots deck plays every poolBots deck and nothing else.
+Seeds key on the pool deck alone (poolSeedFor), so every candidate faces the
+same shuffled games against the same opponent — candidate comparisons are
+paired and seed noise cancels out of the difference. run.properties records
+the mode and the pool; the per-game logs gain a mode field; results.csv and
+the analyzer are unchanged.
+
+Wired as match-series-vs-pool in the justfile and matchSeriesVsPool /
+matchSeriesPool properties; MatchSeriesTest pins the matchup shape, the seed
+pairing, and an end-to-end two-candidate run.
+---
+ .../com/wingedsheep/ai/arena/MatchSeries.kt   | 62 ++++++++++++++--
+ .../ai/arena/MatchSeriesBenchmark.kt          | 71 ++++++++++++++-----
+ .../wingedsheep/ai/arena/MatchSeriesTest.kt   | 40 +++++++++++
+ .../src/main/kotlin/kotlin-jvm.gradle.kts     |  2 +-
+ docs/ai/match-series.md                       | 15 ++++
+ justfile                                      | 13 ++++
+ 6 files changed, 177 insertions(+), 26 deletions(-)
+
+diff --git a/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeries.kt b/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeries.kt
+index e29182b46..434aa95bf 100644
+--- a/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeries.kt
++++ b/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeries.kt
+@@ -39,21 +39,57 @@ data class MatchSeriesConfig(
+     /** Wall-clock cap per game; null for none. A game the cap ends is NOT reproducible from its
+      *  seed (the same trade-off the arena makes — see [TableGameRunner.play]'s `gameTimeout`). */
+     val gameTimeout: Duration?,
++    /**
++     * Candidate-vs-pool mode: every [bots] deck plays every [poolBots] deck, and nothing else.
++     * The shape a deck-evolution loop wants — each candidate measured against a fixed reference
++     * field, never against its siblings. Seeds then key on the *pool* deck alone
++     * ([poolSeedFor]), so every candidate faces the same shuffled games against the same
++     * opponent: comparisons between candidates are paired, and seed noise cancels out.
++     */
++    val vsPool: Boolean = false,
++    val poolBots: List<DeckList> = emptyList(),
+ ) {
+     val agent: ArenaAgent get() = ArenaAgents.resolve(agentName)
+ 
+-    /** Every unordered bot pair, in supply order. A single bot plays itself (a mirror series). */
++    /** Candidates first, then the pool — matchup indices address this combined list. */
++    val allBots: List<DeckList> get() = bots + poolBots
++
++    /**
++     * Round robin: every unordered bot pair, in supply order (a single bot plays itself, a mirror
++     * series). In [vsPool] mode: every candidate x pool deck, candidate-major.
++     */
+     val matchups: List<Pair<Int, Int>> = run {
+-        val n = bots.size
+-        if (n == 1) listOf(0 to 0) else (0 until n).flatMap { i -> (i + 1 until n).map { j -> i to j } }
++        if (vsPool) {
++            require(poolBots.isNotEmpty()) { "vsPool mode needs at least one pool deck." }
++            (bots.indices).flatMap { i -> poolBots.indices.map { p -> i to (bots.size + p) } }
++        } else {
++            val n = bots.size
++            if (n == 1) listOf(0 to 0) else (0 until n).flatMap { i -> (i + 1 until n).map { j -> i to j } }
++        }
+     }
+ 
+     val plannedGames: Int get() = matchups.size * gamesPerMatchup
+ 
++    /**
++     * The seed of matchup [matchupIndex], game [game]. Round robin keys on both seats; vs-pool
++     * keys on the *pool deck* alone, so two candidates play the same games against the same
++     * opponent — the pairing an evolution loop compares fitness with.
++     */
++    fun seedForGame(matchupIndex: Int, game: Int): Long = if (vsPool) {
++        poolSeedFor(seed, matchupIndex % poolBots.size, game)
++    } else {
++        val (i, j) = matchups[matchupIndex]
++        seedFor(seed, i, j, game)
++    }
++
+     companion object {
+         /** Injective-per-(i,j,g) derivation, so two games of one series never share a seed. */
+         fun seedFor(base: Long, i: Int, j: Int, game: Int): Long =
+             base * 31 + i.toLong() * 7919 + j.toLong() * 104729 + game.toLong()
++
++        /** Vs-pool derivation: no candidate index, so every candidate meets the same games. */
++        fun poolSeedFor(base: Long, poolIndex: Int, game: Int): Long =
++            base * 131 + poolIndex.toLong() * 7919 + game.toLong() * 17 + 3
+     }
+ }
+ 
+@@ -100,7 +136,13 @@ object MatchSeries {
+         onGameDone: (done: Int, total: Int, row: String) -> Unit = { _, _, _ -> },
+     ) {
+         val registry = registry ?: harnessRegistry(MtgSetCatalog.all)
+-        config.bots.forEach { DeckFiles.validate(registry, it) }
++        config.allBots.forEach { DeckFiles.validate(registry, it) }
++        val nameCounts = config.allBots.groupingBy { it.name }.eachCount()
++        val duplicates = nameCounts.filterValues { it > 1 }.keys
++        require(duplicates.isEmpty()) {
++            "Duplicate bot name(s): ${duplicates.joinToString(", ")}. " +
++                "Results attribute wins by name, and two decks sharing one would merge their records."
++        }
+ 
+         val out = config.outDir.apply { mkdirs() }
+         File(out, GAMES_DIR).mkdirs()
+@@ -119,7 +161,7 @@ object MatchSeries {
+                     // Seats swap on odd games: neither deck is systematically on the play.
+                     val seat0 = if (g % 2 == 0) i else j
+                     val seat1 = if (g % 2 == 0) j else i
+-                    val seed = MatchSeriesConfig.seedFor(config.seed, i, j, g)
++                    val seed = config.seedForGame(matchupIndex, g)
+                     futures.add(
+                         pool.submit {
+                             val row = playOneGame(config, registry, matchupIndex, seat0, seat1, seed, g)
+@@ -150,8 +192,8 @@ object MatchSeries {
+         seed: Long,
+         gameIndex: Int,
+     ): String {
+-        val bot0 = config.bots[seat0]
+-        val bot1 = config.bots[seat1]
++        val bot0 = config.allBots[seat0]
++        val bot1 = config.allBots[seat1]
+         val logName = "game-%02d-%s-vs-%s-%d.jsonl".format(
+             matchupIndex, safe(bot0.name), safe(bot1.name), gameIndex
+         )
+@@ -179,6 +221,7 @@ object MatchSeries {
+                     put("agent", config.agentName)
+                     put("maxTurns", config.maxTurns)
+                     put("gameTimeoutSec", config.gameTimeout?.inWholeSeconds ?: 0)
++                    put("mode", if (config.vsPool) "vsPool" else "roundRobin")
+                 }.toString()
+             )
+             val observer = JsonlGameLogWriter(writer, bot0.name, bot1.name)
+@@ -239,8 +282,13 @@ object MatchSeries {
+     private fun writeMeta(config: MatchSeriesConfig) {
+         val props = Properties().apply {
+             setProperty("kind", "match-series")
++            setProperty("mode", if (config.vsPool) "vs-pool" else "round-robin")
+             setProperty("bots", config.bots.joinToString("|") { it.name })
+             setProperty("deckFiles", config.bots.joinToString("|") { it.source.path })
++            if (config.vsPool) {
++                setProperty("poolBots", config.poolBots.joinToString("|") { it.name })
++                setProperty("poolDeckFiles", config.poolBots.joinToString("|") { it.source.path })
++            }
+             setProperty("gamesPerMatchup", config.gamesPerMatchup.toString())
+             setProperty("seed", config.seed.toString())
+             setProperty("agent", config.agentName)
+diff --git a/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesBenchmark.kt b/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesBenchmark.kt
+index b59c605fd..393abb809 100644
+--- a/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesBenchmark.kt
++++ b/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesBenchmark.kt
+@@ -27,6 +27,10 @@ import kotlin.time.TimeSource
+  * - `matchSeriesSeed` — base seed; game seeds derive from it, so a rerun replays exactly
+  *   (default 20260101)
+  * - `matchSeriesAgent` — arena agent every seat plays (default `live`, what players face)
++ * - `matchSeriesVsPool=true` — candidate-vs-pool mode: every `matchSeriesBots` deck plays every
++ *   `matchSeriesPool` deck, and nothing else. Seeds key on the pool deck alone, so every
++ *   candidate faces the same shuffled games — the paired comparison a deck-evolution loop wants.
++ * - `matchSeriesPool` — `name=path` pairs for the reference field (required in vs-pool mode)
+  * - `matchSeriesMaxTurns` — turns per seat before a draw (default 50)
+  * - `matchSeriesThreads` — concurrent games (default min(8, cores))
+  * - `matchSeriesDir` — output directory (default `build/match-series` under `:ai`, i.e.
+@@ -45,21 +49,20 @@ class MatchSeriesBenchmark : FunSpec({
+         enabled = runSeries,
+         timeout = 8.hours,
+     ) {
+-        val botSpecs = System.getProperty("matchSeriesBots")?.trim().orEmpty()
+-            .split(',').map { it.trim() }.filter { it.isNotEmpty() }
+-        require(botSpecs.isNotEmpty()) { "matchSeriesBots is empty — supply at least one name=path deck file." }
+-        val bots = botSpecs.map { spec ->
+-            val eq = spec.indexOf('=')
+-            require(eq > 0) {
+-                "Bot spec \"$spec\" must be name=path (or just a path to a .dck/.json file)."
+-            }
+-            val name = spec.substring(0, eq).trim()
+-            val path = spec.substring(eq + 1).trim()
+-            require(name.isNotEmpty() && path.isNotEmpty()) { "Bot spec \"$spec\" has an empty name or path." }
+-            BotSpec(name, path)
+-        }
++        val bots = parseBotSpecs(
++            requireProperty("matchSeriesBots"),
++            "matchSeriesBots is empty — supply at least one name=path deck file.",
++        )
++        val vsPool = System.getProperty("matchSeriesVsPool") == "true"
++        val poolSpecs = if (vsPool) {
++            parseBotSpecs(
++                requireProperty("matchSeriesPool"),
++                "vs-pool mode needs matchSeriesPool — supply at least one name=path pool deck.",
++            )
++        } else emptyList()
+         // Names must be unique before any game is played — results attribute wins by name.
+-        val dupes = bots.groupingBy { it.name }.eachCount().filterValues { it > 1 }.keys
++        val allNames = (bots + poolSpecs).map { it.name }
++        val dupes = allNames.groupingBy { it }.eachCount().filterValues { it > 1 }.keys
+         require(dupes.isEmpty()) { "Duplicate bot name(s): ${dupes.joinToString(", ")}." }
+ 
+         val games = System.getProperty("matchSeriesGames")?.toIntOrNull() ?: 4
+@@ -76,14 +79,15 @@ class MatchSeriesBenchmark : FunSpec({
+         // Load through the harness registry the games will run on, so a deck naming a card the
+         // engine does not implement fails here — a configuration error, not a game result.
+         val registry = harnessRegistry(com.wingedsheep.mtg.sets.MtgSetCatalog.all)
+-        val deckLists = bots.map { spec ->
+-            val file = File(spec.path)
+-            val deck = runCatching { DeckFiles.load(registry, file) }.getOrElse {
++        fun loadSpecs(specs: List<BotSpec>): List<DeckList> = specs.map { spec ->
++            val deck = runCatching { DeckFiles.load(registry, File(spec.path)) }.getOrElse {
+                 throw IllegalArgumentException("Bot \"${spec.name}\": ${it.message}", it)
+             }
+             // The explicit name wins over the file's metadata.
+             deck.copy(name = spec.name)
+         }
++        val deckLists = loadSpecs(bots)
++        val poolDeckLists = loadSpecs(poolSpecs)
+ 
+         val config = MatchSeriesConfig(
+             bots = deckLists,
+@@ -94,9 +98,22 @@ class MatchSeriesBenchmark : FunSpec({
+             threads = threads,
+             outDir = outDir,
+             gameTimeout = gameTimeout,
++            vsPool = vsPool,
++            poolBots = poolDeckLists,
+         )
+ 
+-        println("=== MATCH SERIES: ${deckLists.joinToString(" / ") { "${it.name} (${it.size} cards, ${it.source.name})" }} ===")
++        val header = buildString {
++            append("=== MATCH SERIES")
++            if (vsPool) append(" (vs pool)")
++            append(": ")
++            append(deckLists.joinToString(" / ") { "${it.name} (${it.size} cards, ${it.source.name})" })
++            if (vsPool) {
++                append("  vs  ")
++                append(poolDeckLists.joinToString(" / ") { "${it.name} (${it.size} cards, ${it.source.name})" })
++            }
++            append(" ===")
++        }
++        println(header)
+         println("  ${config.plannedGames} games (${config.matchups.size} matchups x $games), agent $agentName, " +
+             "seed $seed, $threads threads, maxTurns $maxTurns, " +
+             "game timeout ${gameTimeout?.inWholeSeconds ?: "off"}s")
+@@ -129,3 +146,21 @@ class MatchSeriesBenchmark : FunSpec({
+ })
+ 
+ private data class BotSpec(val name: String, val path: String)
++
++/** `name=path` pairs, comma-separated; the name may be omitted (the file's metadata names it). */
++private fun parseBotSpecs(raw: String?, emptyMessage: String): List<BotSpec> {
++    val specs = raw?.trim().orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }
++    require(specs.isNotEmpty()) { emptyMessage }
++    return specs.map { spec ->
++        val eq = spec.indexOf('=')
++        require(eq > 0) { "Bot spec \"$spec\" must be name=path (or just a path to a .dck/.json file)." }
++        val name = spec.substring(0, eq).trim()
++        val path = spec.substring(eq + 1).trim()
++        require(name.isNotEmpty() && path.isNotEmpty()) { "Bot spec \"$spec\" has an empty name or path." }
++        BotSpec(name, path)
++    }
++}
++
++private fun requireProperty(name: String): String =
++    System.getProperty(name)?.takeIf { it.isNotBlank() }
++        ?: error("Missing required system property: $name")
+diff --git a/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesTest.kt b/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesTest.kt
+index a0d1027ae..bfe400f7e 100644
+--- a/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesTest.kt
++++ b/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesTest.kt
+@@ -95,6 +95,46 @@ class MatchSeriesTest : FunSpec({
+         MatchSeriesConfig.seedFor(5, 2, 3, 1) shouldBe MatchSeriesConfig.seedFor(5, 2, 3, 1)
+     }
+ 
++    test("vs-pool mode: candidates play only the pool, on paired seeds").config(timeout = 30.minutes) {
++        val aggro = deckDir.resolve("aggro.dck").let { DeckFiles.load(registry.value, it) }
++        val control = deckDir.resolve("control.dck").let { DeckFiles.load(registry.value, it) }
++        val pool = control.copy(name = "refpool")
++        val dir = runDir("match-series-vspool")
++        val cfg = MatchSeriesConfig(
++            bots = listOf(aggro, control),
++            gamesPerMatchup = 1,
++            seed = 5,
++            agentName = "v0",
++            maxTurns = 25,
++            threads = 1,
++            outDir = dir,
++            gameTimeout = null,
++            vsPool = true,
++            poolBots = listOf(pool),
++        )
++        // Every candidate x the pool — and nothing else, never candidate-vs-candidate.
++        cfg.matchups shouldBe listOf(0 to 2, 1 to 2)
++        cfg.plannedGames shouldBe 2
++        // Pairing: the same pool deck and game index give the same seed to every candidate, so
++        // both candidates face the same shuffled games; different games differ.
++        cfg.seedForGame(0, 0) shouldBe cfg.seedForGame(1, 0)
++        (cfg.seedForGame(0, 0) != cfg.seedForGame(0, 1)) shouldBe true
++
++        MatchSeries.run(cfg, registry = registry.value)
++
++        val rows = File(dir, MatchSeries.RESULTS).readLines().filter { it.isNotBlank() }.drop(1)
++        rows.size shouldBe 2
++        val matchups = rows.map { it.split(',')[0] }.toSortedSet()
++        matchups.toList() shouldBe listOf("aggro-vs-refpool", "control-vs-refpool")
++        // Both games ran on one seed — the pairing the evolution loop compares fitness with.
++        rows.map { it.split(',')[4] }.distinct().size shouldBe 1
++
++        val analysis = MatchSeriesReport.analyze(dir)
++        analysis.gamesPlayed shouldBe 2
++        analysis.bots.associate { it.name to it.games } shouldBe
++            mapOf("aggro" to 1, "control" to 1, "refpool" to 2)
++    }
++
+     test("the same seed replays the same games — logs byte-identical, rows identical but for duration").config(
+         timeout = 30.minutes,
+     ) {
+diff --git a/buildSrc/src/main/kotlin/kotlin-jvm.gradle.kts b/buildSrc/src/main/kotlin/kotlin-jvm.gradle.kts
+index 7b84a235e..677f7a08b 100644
+--- a/buildSrc/src/main/kotlin/kotlin-jvm.gradle.kts
++++ b/buildSrc/src/main/kotlin/kotlin-jvm.gradle.kts
+@@ -69,7 +69,7 @@ tasks.withType<Test>().configureEach {
+         // deck-file bot-vs-bot series with per-action logs (ai/.../arena/MatchSeriesBenchmark).
+         "matchSeries", "matchSeriesBots", "matchSeriesGames", "matchSeriesSeed", "matchSeriesAgent",
+         "matchSeriesMaxTurns", "matchSeriesThreads", "matchSeriesDir", "matchSeriesGameTimeoutSec",
+-        "matchSeriesReport",
++        "matchSeriesReport", "matchSeriesVsPool", "matchSeriesPool",
+         // game-server's ReplayLogExport (`just ai-replay-logs`): server replays → AI-review logs.
+         "replayLog", "replayLogDir",
+         // `just ai-reading-audit`: the AI card-reading audit (ai/.../audit/AiReadingAuditBenchmark);
+diff --git a/docs/ai/match-series.md b/docs/ai/match-series.md
+index 0ef587a52..cc411f2c4 100644
+--- a/docs/ai/match-series.md
++++ b/docs/ai/match-series.md
+@@ -16,6 +16,21 @@ just match-series "a=d1.dck,b=d2.dck,c=d3.json" 6
+ just match-series-report ai/build/match-series
+ ```
+ 
++## Candidate-vs-pool mode (`match-series-vs-pool`)
++
++```
++just match-series-vs-pool "cand1=d1.dck,cand2=d2.dck" "ref1=r1.dck,ref2=r2.json" 6 7
++```
++
++Every candidate plays every pool deck — and nothing else; candidates never meet each other, and
++pool decks never meet each other. This is the shape a deck-evolution loop measures fitness with:
++
++candidates = the generation's decks, pool = a fixed reference field kept constant across
++generations. Seeds key on the **pool deck alone**, so every candidate faces the same shuffled
++games against the same opponent — comparisons between candidates are paired, and seed noise
++cancels out of the difference. `results.csv` and the analyzer work unchanged; `run.properties`
++records `mode=vs-pool` plus the pool names and paths.
++
+ Both entry points are `MatchSeriesBenchmark` (`ai/src/test/.../arena/`); the `just` recipes map
+ flags onto the system properties documented in its KDoc. Beyond `GAMES` and `SEED`, the recipe
+ takes `AGENT` (any arena agent; `live` by default — the profile real players face), `OUT` (run
+diff --git a/justfile b/justfile
+index f467bb2c5..b09d0818a 100644
+--- a/justfile
++++ b/justfile
+@@ -224,6 +224,19 @@ match-series-report DIR:
+     scripts/gradle-locked :ai:test --tests "*.MatchSeriesBenchmark" -Dbenchmark=true \
+         -DmatchSeriesReport="$(cd "{{invocation_directory()}}" && realpath "{{DIR}}")"
+ 
++# Candidate-vs-pool series: every BOTS deck plays every POOL deck, and nothing else — the shape a
++# deck-evolution loop measures fitness with. Seeds key on the pool deck alone, so every candidate
++# faces the same shuffled games against the same opponent: candidate comparisons are paired and
++# seed noise cancels. e.g.
++#   just match-series-vs-pool "cand1=d1.dck,cand2=d2.dck" "ref1=r1.dck,ref2=r2.json" 6 7
++[group: 'ai']
++match-series-vs-pool BOTS POOL GAMES="4" SEED="20260101" AGENT="live" OUT="ai/build/match-series" MAX_TURNS="50" THREADS="8" TIMEOUT_SEC="900":
++    scripts/gradle-locked :ai:test --tests "*.MatchSeriesBenchmark" -Dbenchmark=true -DmatchSeries=true \
++        -DmatchSeriesVsPool=true -DmatchSeriesBots={{BOTS}} -DmatchSeriesPool={{POOL}} \
++        -DmatchSeriesGames={{GAMES}} -DmatchSeriesSeed={{SEED}} \
++        -DmatchSeriesAgent={{AGENT}} -DmatchSeriesMaxTurns={{MAX_TURNS}} -DmatchSeriesThreads={{THREADS}} \
++        -DmatchSeriesGameTimeoutSec={{TIMEOUT_SEC}} -DmatchSeriesDir={{justfile_directory()}}/{{OUT}}
++
+ # The match-series machinery's own tests: deck-file parsing and the reproducibility guarantee.
+ [group: 'ai']
+ test-match-series:
+-- 
+2.56.1
+

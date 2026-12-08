@@ -1,0 +1,9 @@
+# Core runtime for the GA driver, the C2 server and the client: stdlib only,
+# plus numpy for the card-similarity graph (the .mtgvec corpus reader).
+numpy>=1.26
+
+# ── optional, only for the legacy data-pipeline scripts ────────────────────
+# card.py / card2.py (card embeddings) need a working FlagEmbedding install:
+#   pip install FlagEmbedding torch
+# match/match_analysis.py (win-rate heat maps) needs:
+#   pip install pandas seaborn matplotlib

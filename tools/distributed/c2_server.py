@@ -1,0 +1,341 @@
+#!/usr/bin/env python3
+"""
+Command-and-control server: HTTP shell over `c2_core.C2State`.
+
+Endpoints (all JSON; mutating ones require the `X-C2-Token` header when the
+server was started with `--token` / `$C2_TOKEN`):
+
+  POST /api/register    {client_id, capacity, engine_commit?, info?}
+  POST /api/heartbeat   {client_id, capacity, engine_commit?, info?}
+  POST /api/work        {client_id, capacity}      -> {games: [...], lease_sec}
+  POST /api/renew       {client_id, game_ids: [...]}  -> {renewed}
+  POST /api/results     {client_id, results: [{game_id, row, metadata?}, ...]}
+  POST /api/epochs      <EpochConfig fields>       -> {epoch_id, run_id, run_dir}
+  GET  /api/epochs      -> {epochs: [...]}
+  GET  /api/epochs/<id> -> epoch status + queue counts
+  POST /api/epochs/<id>/stop -> {ok, status}
+  GET  /api/health      -> queue summary + client count (no token needed)
+
+Admin panel (read-only views over the same state; the data APIs require the
+ token like the mutating ones, the page itself is open):
+
+  GET  /admin                            -> the panel (admin.html)
+  GET  /admin/api/overview               -> epochs + progress + clients + queue
+  GET  /admin/api/epoch/<id>             -> one epoch: config, per-generation
+                                            progress + fitness, champion track
+  GET  /admin/api/run/<run_id>/lineage   -> every candidate with parent links
+  GET  /admin/api/candidate/<cand_id>    -> decklist, per-game record, family
+
+A background thread runs `C2State.tick()` every `--tick-sec` seconds: expired
+leases go back to the queue and completed generations advance the epoch.
+
+Run locally:
+  python3 tools/distributed/c2_server.py --db runs/c2.db --data-dir runs \\
+      --vectors vectors --engine ../argentum-engine --oracle reports/.../oracle-cards.jsonl.gz
+Run in Docker: see distributed/docker/docker-compose.yml (paths arrive as env vars).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import admin_api
+from c2_core import C2Error, C2State, EpochConfig
+
+EPOCH_CONFIG_FIELDS = {
+    f for f in EpochConfig.__dataclass_fields__
+}
+
+_ADMIN_HTML: str | None = None
+
+
+def _admin_html() -> str:
+    """The panel page, read once and cached (it ships next to this file)."""
+    global _ADMIN_HTML
+    if _ADMIN_HTML is None:
+        _ADMIN_HTML = (Path(__file__).resolve().parent / "admin.html").read_text()
+    return _ADMIN_HTML
+
+
+def _env_paths(defaults: dict) -> dict:
+    """Resolve optional paths from env (container) or args (local), defaulting to the
+    local-repo layout so the server also runs bare-metal for tests."""
+    out = {}
+    for key, (env, argname, default) in defaults.items():
+        val = os.environ.get(env) or argname or default
+        out[key] = Path(val) if val else None
+    return out
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "c2/1.0"
+    state: C2State
+    token: str | None = None
+
+    # -- plumbing ---------------------------------------------------------------
+
+    def log_message(self, fmt, *args):  # quieter, one line per request
+        print(f"[c2] {self.address_string()} {fmt % args}", flush=True)
+
+    def _send(self, code: int, obj: dict) -> None:
+        body = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_html(self, code: int, html: str) -> None:
+        body = html.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _read_json(self) -> dict:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            raise C2Error("empty body")
+        try:
+            obj = json.loads(self.rfile.read(length))
+        except json.JSONDecodeError as exc:
+            raise C2Error(f"bad JSON: {exc}")
+        if not isinstance(obj, dict):
+            raise C2Error("body must be a JSON object")
+        return obj
+
+    def _check_token(self) -> None:
+        if self.token and self.headers.get("X-C2-Token") != self.token:
+            raise C2Error("bad or missing X-C2-Token", 401)
+
+    def _guarded(self, fn) -> None:
+        try:
+            self._check_token()
+            fn()
+        except C2Error as exc:
+            self._send(exc.status, {"error": str(exc)})
+        except Exception as exc:  # pragma: no cover - safety net
+            self._send(500, {"error": f"internal: {exc}"})
+
+    # -- routes -------------------------------------------------------------------
+
+    def do_GET(self):
+        path = self.path.split("?")[0].rstrip("/") or "/"
+        if path == "/api/health":
+            summary = self.state.queue_summary()
+            self._send(200, {"ok": True, **summary})
+            return
+        if path == "/api/epochs":
+            self._send(200, {"epochs": self.state.list_epochs()})
+            return
+        if path.startswith("/api/epochs/"):
+            parts = path.split("/")
+            if len(parts) == 4 and parts[3].isdigit():
+                epoch = self.state.epoch(int(parts[3]))
+                if epoch is None:
+                    self._send(404, {"error": "no such epoch"})
+                else:
+                    self._send(200, epoch)
+                return
+        # -- admin panel ------------------------------------------------------
+        if path == "/admin":
+            try:
+                self._send_html(200, _admin_html())
+            except OSError as exc:
+                self._send(500, {"error": f"admin.html unreadable: {exc}"})
+            return
+        if path == "/admin/api/overview":
+            self._guarded(lambda: self._send(200, admin_api.overview(self.state)))
+            return
+        if path.startswith("/admin/api/epoch/"):
+            ident = path.rsplit("/", 1)[1]
+            if ident.isdigit():
+                self._guarded(lambda i=int(ident):
+                              self._send(200, admin_api.epoch_detail(self.state, i)))
+                return
+        if path.startswith("/admin/api/run/") and path.endswith("/lineage"):
+            ident = path.split("/")[4]
+            if ident.isdigit():
+                self._guarded(lambda i=int(ident):
+                              self._send(200, admin_api.lineage(self.state, i)))
+                return
+        if path.startswith("/admin/api/candidate/"):
+            ident = path.rsplit("/", 1)[1]
+            if ident.isdigit():
+                self._guarded(lambda i=int(ident):
+                              self._send(200, admin_api.candidate(self.state, i)))
+                return
+        self._send(404, {"error": f"no route {path}"})
+
+    def do_POST(self):
+        path = self.path.split("?")[0].rstrip("/") or "/"
+
+        if path == "/api/register":
+            self._guarded(self._handle_register)
+        elif path == "/api/heartbeat":
+            self._guarded(self._handle_register)
+        elif path == "/api/work":
+            self._guarded(self._handle_work)
+        elif path == "/api/renew":
+            self._guarded(self._handle_renew)
+        elif path == "/api/results":
+            self._guarded(self._handle_results)
+        elif path == "/api/epochs":
+            self._guarded(self._handle_create_epoch)
+        elif path.startswith("/api/epochs/") and path.endswith("/stop"):
+            self._guarded(self._handle_stop_epoch)
+        else:
+            self._send(404, {"error": f"no route {path}"})
+
+    # -- handlers -------------------------------------------------------------------
+
+    def _handle_register(self):
+        body = self._read_json()
+        client_id = body.get("client_id")
+        capacity = body.get("capacity")
+        if not client_id or not isinstance(capacity, int) or capacity < 1:
+            raise C2Error("client_id and a positive integer capacity are required")
+        result = self.state.heartbeat(client_id, capacity, body.get("engine_commit"),
+                                      body.get("info"))
+        self._send(200, result)
+
+    def _handle_work(self):
+        body = self._read_json()
+        client_id = body.get("client_id")
+        capacity = body.get("capacity")
+        if not client_id or not isinstance(capacity, int) or capacity < 1:
+            raise C2Error("client_id and a positive integer capacity are required")
+        self.state.heartbeat(client_id, capacity, body.get("engine_commit"), body.get("info"))
+        games = self.state.assign_work(client_id, capacity)
+        self._send(200, {"games": games, "lease_sec": self.state.LEASE_SEC})
+
+    def _handle_renew(self):
+        body = self._read_json()
+        client_id = body.get("client_id")
+        game_ids = body.get("game_ids")
+        if not client_id or not isinstance(game_ids, list):
+            raise C2Error("client_id and a game_ids list are required")
+        renewed = self.state.renew_leases(client_id, [str(g) for g in game_ids])
+        self._send(200, {"renewed": renewed})
+
+    def _handle_results(self):
+        body = self._read_json()
+        client_id = body.get("client_id")
+        results = body.get("results")
+        if not client_id or not isinstance(results, list):
+            raise C2Error("client_id and a results list are required")
+        accepted, rejected = [], []
+        for entry in results:
+            if not isinstance(entry, dict) or "game_id" not in entry or "row" not in entry:
+                rejected.append({"game_id": entry.get("game_id") if isinstance(entry, dict) else None,
+                                 "reason": "entry needs game_id and row"})
+                continue
+            try:
+                outcome = self.state.submit_result(entry["game_id"], client_id,
+                                                   entry["row"], entry.get("metadata"))
+            except C2Error as exc:
+                rejected.append({"game_id": entry["game_id"], "reason": str(exc)})
+                continue
+            if outcome["accepted"]:
+                accepted.append(entry["game_id"])
+            else:
+                rejected.append({"game_id": entry["game_id"], "reason": outcome["reason"]})
+        self._send(200, {"accepted": accepted, "rejected": rejected})
+
+    def _handle_create_epoch(self):
+        body = self._read_json()
+        unknown = set(body) - EPOCH_CONFIG_FIELDS
+        if unknown:
+            raise C2Error(f"unknown epoch fields: {', '.join(sorted(unknown))}")
+        kwargs = {k: v for k, v in body.items() if k in EPOCH_CONFIG_FIELDS}
+        if "seed_decks" in kwargs:
+            kwargs["seed_decks"] = [str(p) for p in kwargs["seed_decks"]]
+        if "pool" in kwargs:
+            kwargs["pool"] = [str(p) for p in kwargs["pool"]]
+        try:
+            config = EpochConfig(**kwargs)
+        except TypeError as exc:
+            raise C2Error(f"bad epoch config: {exc}")
+        result = self.state.create_epoch(config)
+        self._send(200, result)
+
+    def _handle_stop_epoch(self):
+        epoch_id = int(self.path.split("/")[3])
+        result = self.state.stop_epoch(epoch_id)
+        self._send(200, result)
+
+
+def _load_card_list(path: str | None) -> set[str] | None:
+    """An optional file of implemented card names (one per line) — the bare-metal
+    and test alternative to rg-ing an engine checkout for them."""
+    if not path:
+        return None
+    return {line.strip() for line in Path(path).read_text().splitlines() if line.strip()}
+
+
+def build_server(args) -> ThreadingHTTPServer:
+    paths = _env_paths({
+        "vectors": ("C2_VECTORS", args.vectors, str(Path(__file__).resolve().parents[2] / "vectors")),
+        "engine": ("C2_ENGINE", args.engine, None),
+        "oracle": ("C2_ORACLE", args.oracle,
+                   str(Path(__file__).resolve().parents[2] / "reports/scryfall-cache/oracle-cards.jsonl.gz")),
+    })
+    state = C2State(
+        Path(args.db), Path(args.data_dir),
+        vectors_dir=paths["vectors"], engine_root=paths["engine"], oracle_gz=paths["oracle"],
+        implemented_names=_load_card_list(getattr(args, "card_list", None)),
+        lease_sec=args.lease_sec, max_attempts=args.max_attempts,
+    )
+    handler = type("BoundHandler", (Handler,), {"state": state, "token": args.token})
+    httpd = ThreadingHTTPServer((args.host, args.port), handler)
+
+    def tick_loop():
+        while True:
+            time.sleep(args.tick_sec)
+            try:
+                state.tick()
+            except Exception as exc:  # keep the loop alive no matter what
+                print(f"[c2] tick error: {exc}", flush=True)
+
+    threading.Thread(target=tick_loop, daemon=True, name="c2-tick").start()
+    return httpd
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[1])
+    ap.add_argument("--db", default=os.environ.get("C2_DB", "runs/c2.db"))
+    ap.add_argument("--data-dir", default=os.environ.get("C2_DATA_DIR", "runs"),
+                    help="artifact tree root (per-epoch dirs, champion decks)")
+    ap.add_argument("--host", default=os.environ.get("C2_HOST", "127.0.0.1"))
+    ap.add_argument("--port", type=int, default=int(os.environ.get("C2_PORT", "8080")))
+    ap.add_argument("--token", default=os.environ.get("C2_TOKEN"),
+                    help="shared token; required on mutating endpoints when set")
+    ap.add_argument("--tick-sec", type=float, default=float(os.environ.get("C2_TICK_SEC", "15")))
+    ap.add_argument("--lease-sec", type=float, default=float(os.environ.get("C2_LEASE_SEC", "600")))
+    ap.add_argument("--max-attempts", type=int, default=int(os.environ.get("C2_MAX_ATTEMPTS", "3")))
+    ap.add_argument("--vectors", default=os.environ.get("C2_VECTORS"))
+    ap.add_argument("--engine", default=os.environ.get("C2_ENGINE"),
+                    help="engine checkout for implemented-card validation")
+    ap.add_argument("--oracle", default=os.environ.get("C2_ORACLE"))
+    ap.add_argument("--card-list", default=os.environ.get("C2_CARD_LIST"),
+                    help="file of implemented card names (alternative to --engine)")
+    args = ap.parse_args()
+
+    httpd = build_server(args)
+    print(f"[c2] listening on {args.host}:{args.port}  db={args.db}  "
+          f"token={'set' if args.token else 'NONE'}", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

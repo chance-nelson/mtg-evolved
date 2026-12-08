@@ -1,0 +1,750 @@
+#!/usr/bin/env python3
+"""
+Tests for the distributed GA command-and-control core and client.
+
+No engine, no vectors, no network beyond localhost: the GA machinery that needs
+the 0.5 GB vector matrix is replaced with a tiny stub graph, and the HTTP tests
+run the real server on an ephemeral port.
+
+Run: python3 -m unittest discover -s tools/distributed -p 'test_*.py' -v
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+from pathlib import Path
+
+# Importable from any cwd (e.g. `unittest discover` from the repo root).
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from c2_core import C2Error, C2State, EpochConfig, pool_seed_for
+from c2_server import build_server
+from client import GameClient
+
+# A synthetic "implemented" set — small enough to reason about, realistic enough
+# for DeckState repair and deck validation to behave like the real thing.
+IMPLEMENTED = {
+    "Lightning Bolt", "Lightning Strike", "Giant Growth", "Counterspell", "Mind Rot",
+    "Mountain", "Forest", "Island", "Plains", "Swamp",
+}
+NONBASIC = ["Lightning Bolt", "Lightning Strike", "Giant Growth", "Counterspell", "Mind Rot"]
+LANDS = {"Mountain", "Forest", "Island", "Plains", "Swamp"}
+
+
+class StubGraph:
+    """Stands in for CardGraph: mutation walks cycle through the nonbasic names."""
+
+    def __init__(self):
+        self.valid_stems = list(NONBASIC)
+
+    def name_for_stem(self, stem):
+        return stem
+
+    def neighbors(self, stem, budget):
+        return [n for n in NONBASIC if n != stem]
+
+
+def write_dck(path: Path, name: str, counts: dict) -> None:
+    lines = ["[metadata]", f"Name={name}", "[Main]"]
+    for card, n in sorted(counts.items()):
+        lines.append(f"{n} {card}")
+    path.write_text("\n".join(lines) + "\n")
+
+
+def make_decks(root: Path) -> tuple[list[str], list[str]]:
+    """Two seed decks and two pool decks, all 60 cards, all synthetic-implemented."""
+    root.mkdir(parents=True, exist_ok=True)
+    aggro = {"Lightning Bolt": 4, "Lightning Strike": 4, "Giant Growth": 4,
+             "Mountain": 20, "Forest": 28}
+    control = {"Counterspell": 4, "Mind Rot": 4, "Giant Growth": 4,
+               "Island": 24, "Plains": 24}
+    seeds = []
+    for i, deck in enumerate([aggro, control]):
+        p = root / f"seed{i}.dck"
+        write_dck(p, f"seed{i}", deck)
+        seeds.append(str(p))
+    pool = []
+    for i, deck in enumerate([aggro, control]):
+        p = root / f"pool{i}.dck"
+        write_dck(p, f"ref{i}", deck)
+        pool.append(str(p))
+    return seeds, pool
+
+
+def fake_row(unit: dict, winner_seat: int = 0) -> str:
+    """A syntactically valid results row for a leased work unit."""
+    deck_a, deck_b = unit["deck_a"], unit["deck_b"]
+    winner = deck_a["name"] if winner_seat == 0 else deck_b["name"]
+    return ",".join([
+        f"{deck_a['name']}-vs-{deck_b['name']}", "0",
+        deck_a["name"], deck_b["name"], str(unit["seed"]),
+        str(winner_seat), winner, "20", "180", "1000",
+        "13", "11", "true", "0", "", "", f"hash{unit['seed']}",
+    ])
+
+
+def drain_epoch(state: C2State, client: str = "drainer",
+                winner=lambda cand: True) -> None:
+    """Submit results for every pending unit until the queue is empty.
+
+    A generation that finishes mid-drain breeds the next one, whose units
+    appear as pending and are drained in the same pass — so this runs an epoch
+    to completion. `winner(candidate)` decides who wins; seat mirroring is
+    respected (the candidate may sit on either seat)."""
+    while True:
+        units = state.conn.execute(
+            "SELECT game_id, candidate, deck_a_json, deck_b_json, seed "
+            "FROM work_units WHERE state='pending'").fetchall()
+        if not units:
+            return
+        for game_id, cand, da, db_, seed in units:
+            unit = {"game_id": game_id, "seed": seed,
+                    "deck_a": json.loads(da), "deck_b": json.loads(db_)}
+            winner_seat = 0 if winner(cand) else 1
+            if unit["deck_a"]["name"] != cand:
+                winner_seat = 1 - winner_seat
+            state.submit_result(game_id, client, fake_row(unit, winner_seat))
+
+
+class CoreFixture(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="c2test-"))
+        self.seeds, self.pool = make_decks(self.tmp / "decks")
+        self.state = self.make_state()
+
+    def tearDown(self):
+        self.state.conn.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def make_state(self, **kw) -> C2State:
+        state = C2State(
+            self.tmp / "c2.db", self.tmp / "data",
+            implemented_names=IMPLEMENTED,
+            lease_sec=kw.pop("lease_sec", 600.0),
+            max_attempts=kw.pop("max_attempts", 3),
+        )
+        # Inject the GA machinery the real server would build from vectors/engine.
+        state._graph = StubGraph()
+        state._lands = LANDS
+        state._fill_universe = list(NONBASIC)
+        return state
+
+    def small_config(self, **over) -> EpochConfig:
+        base = dict(
+            seed_decks=self.seeds, pool=self.pool,
+            population=2, games_per_matchup=2, max_generations=1,
+            seed=4242, name="test-epoch",
+        )
+        base.update(over)
+        return EpochConfig(**base)
+
+    def fake_row(self, unit: dict, winner_seat: int = 0) -> str:
+        return fake_row(unit, winner_seat)
+
+
+class TestQueue(CoreFixture):
+    def test_create_epoch_enqueues_paired_games(self):
+        result = self.state.create_epoch(self.small_config(population=2, games_per_matchup=2))
+        epoch_id = result["epoch_id"]
+        units = self.state.conn.execute(
+            "SELECT game_id, candidate, opp_name, seed, deck_a_json, deck_b_json "
+            "FROM work_units WHERE epoch_id=? ORDER BY work_id", (epoch_id,),
+        ).fetchall()
+        # 2 candidates x 2 pool decks x 2 games = 8 units.
+        self.assertEqual(len(units), 8)
+        for i, (game_id, cand, opp, seed, da, db_) in enumerate(units):
+            self.assertIn(cand, ("g0_c00", "g0_c01"))
+            self.assertIn(opp, ("ref0", "ref1"))
+            # Seeds pair candidates: same (pool, game) -> same seed across candidates.
+            pi = int(opp[3:])
+            game = int(game_id.rsplit("-", 1)[1])
+            self.assertEqual(seed, pool_seed_for(4242, pi, game))
+            # Seat mirroring: even game -> candidate seat0 (deck_a), odd -> seat1.
+            deck_a = json.loads(da)
+            if game % 2 == 0:
+                self.assertEqual(deck_a["name"], cand)
+            else:
+                self.assertEqual(deck_a["name"], opp)
+            # Decks carry real card counts.
+            self.assertGreater(sum(json.loads(da)["cards"].values()), 0)
+            self.assertGreater(sum(json.loads(db_)["cards"].values()), 0)
+
+    def test_assign_leases_up_to_capacity_and_requeues_on_expiry(self):
+        self.state.create_epoch(self.small_config())
+        first = self.state.assign_work("client-a", 4)
+        self.assertEqual(len(first), 4)
+        second = self.state.assign_work("client-b", 4)
+        self.assertEqual(len(second), 4)
+        self.assertEqual({u["game_id"] for u in first} & {u["game_id"] for u in second}, set())
+        # Nothing left pending.
+        self.assertEqual(self.state.assign_work("client-c", 10), [])
+        # Expire client-a's lease -> its 4 units go back to the queue, attempts kept.
+        self.state.conn.execute(
+            "UPDATE work_units SET lease_until=? WHERE client_id='client-a'",
+            (time.time() - 1,),
+        )
+        self.state.conn.commit()
+        released = self.state.release_expired_leases()
+        self.assertEqual(released, 4)
+        again = self.state.assign_work("client-c", 4)
+        self.assertEqual(len(again), 4)
+        self.assertTrue(all(u["game_id"] in {x["game_id"] for x in first} for u in again))
+        # Attempts accumulate; after MAX_ATTEMPTS expiries the unit fails loudly.
+        for _ in range(self.state.MAX_ATTEMPTS):
+            self.state.assign_work("client-c", 4)
+            self.state.conn.execute(
+                "UPDATE work_units SET lease_until=? WHERE state='assigned'",
+                (time.time() - 1,),
+            )
+            self.state.conn.commit()
+            self.state.release_expired_leases()
+        failed = self.state.conn.execute(
+            "SELECT COUNT(*) FROM work_units WHERE state='failed'").fetchone()[0]
+        self.assertEqual(failed, 4)
+
+    def test_renew_leases_extends_only_own_units(self):
+        self.state.create_epoch(self.small_config())
+        units = self.state.assign_work("client-a", 4)
+        ids = [u["game_id"] for u in units]
+        self.state.conn.execute("UPDATE work_units SET lease_until=1.0")
+        self.state.conn.commit()
+        renewed = self.state.renew_leases("client-a", ids)
+        self.assertEqual(renewed, 4)
+        future = self.state.conn.execute(
+            "SELECT MIN(lease_until) FROM work_units WHERE client_id='client-a'").fetchone()[0]
+        self.assertGreater(future, time.time())
+        # Another client cannot renew someone else's leases.
+        self.assertEqual(self.state.renew_leases("client-b", ids), 0)
+
+    def test_submit_validates_row_against_unit(self):
+        self.state.create_epoch(self.small_config())
+        unit = self.state.assign_work("client-a", 1)[0]
+        # Wrong seed -> rejected.
+        bad = self.fake_row(unit).replace(str(unit["seed"]), "999999", 1)
+        with self.assertRaises(C2Error):
+            self.state.submit_result(unit["game_id"], "client-a", bad)
+        # Wrong bots -> rejected (replace every occurrence, seats included).
+        bad2 = self.fake_row(unit).replace(unit["deck_a"]["name"], "Bogus Deck")
+        with self.assertRaises(C2Error):
+            self.state.submit_result(unit["game_id"], "client-a", bad2)
+        # Unknown game -> 404.
+        with self.assertRaises(C2Error) as ctx:
+            self.state.submit_result("nope", "client-a", self.fake_row(unit))
+        self.assertEqual(ctx.exception.status, 404)
+        # Good row -> accepted, unit done, duplicate rejected.
+        self.assertTrue(self.state.submit_result(
+            unit["game_id"], "client-a", self.fake_row(unit))["accepted"])
+        self.assertEqual(
+            self.state.conn.execute(
+                "SELECT state FROM work_units WHERE game_id=?",
+                (unit["game_id"],)).fetchone()[0], "done")
+        outcome = self.state.submit_result(unit["game_id"], "client-a", self.fake_row(unit))
+        self.assertFalse(outcome["accepted"])
+
+
+class TestEpochFlow(CoreFixture):
+    def test_full_epoch_completes_with_fitness_and_champion(self):
+        epoch_id = self.state.create_epoch(
+            self.small_config(population=2, games_per_matchup=2, max_generations=1)
+        )["epoch_id"]
+        # Play every game with a deterministic pattern: g0_c00 wins its pool games,
+        # g0_c01 loses all — fitness must reflect that.
+        while True:
+            units = self.state.conn.execute(
+                "SELECT game_id, candidate, deck_a_json, deck_b_json, seed "
+                "FROM work_units WHERE state='pending'").fetchall()
+            if not units:
+                break
+            for game_id, cand, da, db_, seed in units:
+                unit = {"game_id": game_id, "seed": seed,
+                        "deck_a": json.loads(da), "deck_b": json.loads(db_)}
+                winner_seat = 0 if cand == "g0_c00" else 1
+                # Respect seat mirroring: the candidate may be on either seat.
+                if unit["deck_a"]["name"] != cand:
+                    winner_seat = 1 - winner_seat
+                self.state.submit_result(game_id, "client-x",
+                                         self.fake_row(unit, winner_seat))
+        epoch = self.state.epoch(epoch_id)
+        self.assertEqual(epoch["status"], "complete")
+        # Fitness: g0_c00 4/4 wins -> 1.0; g0_c01 0 wins -> 0.0.
+        db = self.state.conn
+        stats = dict(db.execute(
+            """SELECT c.name, c.fitness FROM candidates c
+               JOIN generations g ON g.gen_id=c.gen_id WHERE g.run_id=?""",
+            (epoch["run_id"],)).fetchall())
+        self.assertAlmostEqual(stats["g0_c00"], 1.0)
+        self.assertAlmostEqual(stats["g0_c01"], 0.0)
+        # Games landed in the tracking table.
+        games = db.execute(
+            "SELECT COUNT(*) FROM games gr JOIN generations g ON g.gen_id=gr.gen_id "
+            "WHERE g.run_id=?", (epoch["run_id"],)).fetchone()[0]
+        self.assertEqual(games, 8)
+        # Champion event + champion deck artifact.
+        champ = db.execute(
+            "SELECT fitness FROM champion_events WHERE run_id=?", (epoch["run_id"],)).fetchall()
+        self.assertEqual(len(champ), 1)
+        self.assertAlmostEqual(champ[0][0], 1.0)
+        champ_decks = list(Path(self.state.conn.execute(
+            "SELECT run_dir FROM runs WHERE run_id=?", (epoch["run_id"],)
+        ).fetchone()[0]).glob("champion-gen*.dck"))
+        self.assertEqual(len(champ_decks), 1)
+
+    def test_second_generation_breeds_from_results(self):
+        # population 3 with 1 elite forces the crossover-children path (the
+        # population==elites case never breeds children — that gap hid a bug
+        # where children accessed .deck on raw DeckStates).
+        epoch_id = self.state.create_epoch(
+            self.small_config(population=3, games_per_matchup=2, max_generations=2, elites=1)
+        )["epoch_id"]
+        # Complete generation 0.
+        self._drain_generation(epoch_id, 0)
+        epoch = self.state.epoch(epoch_id)
+        self.assertEqual(epoch["current_generation"], 1)
+        self.assertEqual(epoch["status"], "running")
+        # Generation 1 units exist, with lineage back to generation 0 names.
+        units = self.state.conn.execute(
+            "SELECT COUNT(*) FROM work_units WHERE epoch_id=? AND generation=1",
+            (epoch_id,)).fetchone()[0]
+        self.assertEqual(units, 12)  # 3 candidates x 2 pool x 2 games
+        lineage = self.state.conn.execute(
+            """SELECT c.parent_a, c.parent_b FROM candidates c JOIN generations g ON g.gen_id=c.gen_id
+               WHERE g.run_id=(SELECT run_id FROM epochs WHERE epoch_id=?) AND g.idx=1""",
+            (epoch_id,)).fetchall()
+        self.assertEqual(len(lineage), 3)
+        for parent, parent_b in lineage:
+            self.assertTrue(parent.startswith("g0_c"), f"bad lineage {parent}")
+        # At least one generation-1 candidate is a bred child (two parents),
+        # not an elite copy.
+        children = [row for row in lineage if row[1] is not None]
+        self.assertGreaterEqual(len(children), 1)
+        # Complete generation 1 -> epoch completes.
+        self._drain_generation(epoch_id, 1)
+        self.assertEqual(self.state.epoch(epoch_id)["status"], "complete")
+
+    def _drain_generation(self, epoch_id: int, gen: int) -> None:
+        while True:
+            units = self.state.conn.execute(
+                "SELECT game_id, candidate, deck_a_json, deck_b_json, seed "
+                "FROM work_units WHERE epoch_id=? AND state='pending' AND generation=?",
+                (epoch_id, gen)).fetchall()
+            if not units:
+                break
+            for game_id, cand, da, db_, seed in units:
+                unit = {"game_id": game_id, "seed": seed,
+                        "deck_a": json.loads(da), "deck_b": json.loads(db_)}
+                # Deterministic: candidate always wins.
+                winner_seat = 0 if unit["deck_a"]["name"] == cand else 1
+                self.state.submit_result(game_id, "client-x",
+                                         self.fake_row(unit, winner_seat))
+
+    def test_concurrent_final_submits_finish_generation_once(self):
+        # Two clients submit the generation's last units at the same instant.
+        # Exactly one must finish + breed it; the other's check_generations must
+        # see current_generation moved on and no-op (the claim guard).
+        epoch_id = self.state.create_epoch(
+            self.small_config(population=1, games_per_matchup=1, max_generations=2)
+        )["epoch_id"]
+        units = self.state.conn.execute(
+            "SELECT game_id, candidate, deck_a_json, deck_b_json, seed FROM work_units "
+            "WHERE epoch_id=? AND state='pending'", (epoch_id,)).fetchall()
+        self.assertEqual(len(units), 2)  # 1 candidate x 2 pool x 1 game
+        rows = []
+        for game_id, cand, da, db_, seed in units:
+            unit = {"game_id": game_id, "seed": seed,
+                    "deck_a": json.loads(da), "deck_b": json.loads(db_)}
+            winner_seat = 0 if unit["deck_a"]["name"] == cand else 1
+            rows.append((game_id, self.fake_row(unit, winner_seat)))
+
+        barrier = threading.Barrier(2)
+        errors = []
+
+        def submit(idx):
+            game_id, row = rows[idx]
+            barrier.wait()
+            try:
+                self.state.submit_result(game_id, "client-race", row)
+            except Exception as exc:  # noqa: BLE001 - surfaced in the assert below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=submit, args=(i,)) for i in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+        self.assertEqual([str(e) for e in errors], [])
+
+        epoch = self.state.epoch(epoch_id)
+        self.assertEqual(epoch["current_generation"], 1)
+        self.assertEqual(epoch["status"], "running")
+        # Generation 1 was bred exactly once: 1 candidate x 2 pool x 1 game.
+        g1 = self.state.conn.execute(
+            "SELECT COUNT(*) FROM work_units WHERE epoch_id=? AND generation=1",
+            (epoch_id,)).fetchone()[0]
+        self.assertEqual(g1, 2)
+        gens = self.state.conn.execute(
+            "SELECT COUNT(*) FROM generations WHERE run_id=? AND idx=0",
+            (epoch["run_id"],)).fetchone()[0]
+        self.assertEqual(gens, 1)
+
+    def test_stop_epoch_drops_pending_units(self):
+        epoch_id = self.state.create_epoch(self.small_config())["epoch_id"]
+        self.state.assign_work("client-a", 2)
+        self.state.stop_epoch(epoch_id)
+        epoch = self.state.epoch(epoch_id)
+        self.assertEqual(epoch["status"], "stopped")
+        pending = self.state.conn.execute(
+            "SELECT COUNT(*) FROM work_units WHERE epoch_id=? AND state='pending'",
+            (epoch_id,)).fetchone()[0]
+        self.assertEqual(pending, 0)
+        # In-flight units stay assigned (their results are still accepted).
+        assigned = self.state.conn.execute(
+            "SELECT COUNT(*) FROM work_units WHERE epoch_id=? AND state='assigned'",
+            (epoch_id,)).fetchone()[0]
+        self.assertEqual(assigned, 2)
+
+    def test_breed_strategy_validated_at_epoch_creation(self):
+        with self.assertRaises(C2Error) as ctx:
+            self.state.create_epoch(self.small_config(breed_strategy="nope"))
+        self.assertIn("available", str(ctx.exception))
+        with self.assertRaises(C2Error):
+            self.state.create_epoch(self.small_config(breed_params="not-a-dict"))
+
+    def test_champion_ladder_strategy_through_server(self):
+        # The ladder breeds around the single best deck: every generation-1
+        # candidate descends from the generation-0 champion.
+        epoch_id = self.state.create_epoch(
+            self.small_config(population=3, games_per_matchup=1, max_generations=2,
+                              elites=1, breed_strategy="champion-ladder",
+                              breed_params={"max_depth": 2}))["epoch_id"]
+        self._drain_generation(epoch_id, 0)
+        champ = self.state.conn.execute(
+            """SELECT c.name FROM candidates c JOIN generations g ON g.gen_id=c.gen_id
+               WHERE g.run_id=(SELECT run_id FROM epochs WHERE epoch_id=?) AND g.idx=0
+               ORDER BY c.fitness DESC, c.name LIMIT 1""", (epoch_id,)).fetchone()[0]
+        lineage = self.state.conn.execute(
+            """SELECT c.parent_a, c.parent_b FROM candidates c
+               JOIN generations g ON g.gen_id=c.gen_id
+               WHERE g.run_id=(SELECT run_id FROM epochs WHERE epoch_id=?) AND g.idx=1""",
+            (epoch_id,)).fetchall()
+        self.assertEqual(len(lineage), 3)  # 1 elite clone + 2 ladder children
+        for parent, parent_b in lineage:
+            self.assertEqual(parent, champ)  # all from the champion, none from the runner-up
+            self.assertIsNone(parent_b)
+        self._drain_generation(epoch_id, 1)
+        self.assertEqual(self.state.epoch(epoch_id)["status"], "complete")
+
+    def test_crowded_crossover_strategy_through_server(self):
+        # crowded-crossover: generation 1 = elite + crossover child + immigrant.
+        epoch_id = self.state.create_epoch(
+            self.small_config(population=3, games_per_matchup=1, max_generations=2,
+                              elites=1, breed_strategy="crowded-crossover",
+                              breed_params={"similarity_cap": 0.9,
+                                            "immigrants": 1}))["epoch_id"]
+        self._drain_generation(epoch_id, 0)
+        cands = self.state.conn.execute(
+            """SELECT c.parent_a, c.mutation_ops FROM candidates c
+               JOIN generations g ON g.gen_id=c.gen_id
+               WHERE g.run_id=(SELECT run_id FROM epochs WHERE epoch_id=?) AND g.idx=1""",
+            (epoch_id,)).fetchall()
+        self.assertEqual(len(cands), 3)
+        immigrants = [c for c in cands if "immigrant" in json.loads(c[1])]
+        self.assertEqual(len(immigrants), 1)
+        self.assertIsNone(immigrants[0][0])  # no parents — random deck
+        self._drain_generation(epoch_id, 1)
+        self.assertEqual(self.state.epoch(epoch_id)["status"], "complete")
+
+    def test_mutation_only_strategy_through_server(self):
+        # The server breeds through the same registry as the local driver:
+        # mutation-only children carry a single parent each.
+        epoch_id = self.state.create_epoch(
+            self.small_config(population=3, games_per_matchup=1, max_generations=2,
+                              elites=1, breed_strategy="mutation-only"))["epoch_id"]
+        self._drain_generation(epoch_id, 0)
+        lineage = self.state.conn.execute(
+            """SELECT c.parent_a, c.parent_b FROM candidates c
+               JOIN generations g ON g.gen_id=c.gen_id
+               WHERE g.run_id=(SELECT run_id FROM epochs WHERE epoch_id=?) AND g.idx=1""",
+            (epoch_id,)).fetchall()
+        self.assertEqual(len(lineage), 3)  # 1 elite + 2 single-parent children
+        for parent, parent_b in lineage:
+            self.assertIsNotNone(parent)
+            self.assertIsNone(parent_b)  # mutation-only never records a second parent
+        self._drain_generation(epoch_id, 1)
+        self.assertEqual(self.state.epoch(epoch_id)["status"], "complete")
+
+    def test_config_validation(self):
+        with self.assertRaises(C2Error):
+            self.state.create_epoch(EpochConfig(seed_decks=[], pool=self.pool))
+        with self.assertRaises(C2Error):
+            self.state.create_epoch(self.small_config(seed_decks=["/nope.dck"]))
+        with self.assertRaises(C2Error):
+            self.state.create_epoch(self.small_config(land_ratio=0.95))
+        # Unknown deck (not in implemented set) fails fast at creation.
+        bad = self.tmp / "decks" / "bad.dck"
+        write_dck(bad, "bad", {"Black Lotus": 4, "Mountain": 56})
+        with self.assertRaises(C2Error):
+            self.state.create_epoch(self.small_config(seed_decks=[str(bad)]))
+
+
+class _ServerFixture:
+    """Shared live-server fixture: real HTTP on an ephemeral port, token auth."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = Path(tempfile.mkdtemp(prefix="c2http-"))
+        cls.seeds, cls.pool = make_decks(cls.tmp / "decks")
+        cls.state = C2State(cls.tmp / "c2.db", cls.tmp / "data",
+                            implemented_names=IMPLEMENTED, lease_sec=60.0)
+        cls.state._graph = StubGraph()
+        cls.state._lands = LANDS
+        cls.state._fill_universe = list(NONBASIC)
+        card_list = cls.tmp / "card-list.txt"
+        card_list.write_text("\n".join(sorted(IMPLEMENTED)) + "\n")
+
+        import argparse
+        Args = argparse.Namespace(
+            db=str(cls.tmp / "c2.db"), data_dir=str(cls.tmp / "data"),
+            host="127.0.0.1", port=0, token="secret-token",
+            tick_sec=0.5, lease_sec=60.0, max_attempts=3,
+            vectors=None, engine=None, oracle=None,
+            card_list=str(card_list),
+        )
+
+        cls.httpd = build_server(Args)
+        cls.port = cls.httpd.server_address[1]
+        cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.httpd.shutdown()
+        cls.httpd.server_close()
+        cls.state.conn.close()
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _post(self, path, body=None, token="secret-token"):
+        import urllib.error
+        data = json.dumps(body).encode() if body is not None else b"{}"
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=data,
+                                     method="POST")
+        req.add_header("Content-Type", "application/json")
+        if token:
+            req.add_header("X-C2-Token", token)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    def _get(self, path, token="secret-token"):
+        import urllib.error
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}")
+        if token:
+            req.add_header("X-C2-Token", token)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    def _get_raw(self, path, token="secret-token"):
+        import urllib.error
+        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}")
+        if token:
+            req.add_header("X-C2-Token", token)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return r.status, r.read().decode(), r.headers.get("Content-Type", "")
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode(), exc.headers.get("Content-Type", "")
+
+
+class TestServerHTTP(_ServerFixture, unittest.TestCase):
+    """Live-server tests: full client cycle against the real HTTP server."""
+
+    def test_token_required_on_mutating_endpoints(self):
+        status, _ = self._post("/api/register", {"client_id": "x", "capacity": 1}, token=None)
+        self.assertEqual(status, 401)
+        status, _ = self._post("/api/epochs", {"seed_decks": [], "pool": []}, token="wrong")
+        self.assertEqual(status, 401)
+        # Health stays open.
+        status, body = self._get("/api/health")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+
+    def test_unknown_epoch_field_rejected(self):
+        status, body = self._post("/api/epochs", {"seed_decks": self.seeds,
+                                                  "pool": self.pool, "bogus": 1})
+        self.assertEqual(status, 400)
+        self.assertIn("bogus", body["error"])
+
+    def test_full_http_cycle_with_dry_run_client(self):
+        status, created = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "population": 2, "games_per_matchup": 2, "max_generations": 1,
+            "seed": 777, "name": "http-epoch",
+        })
+        self.assertEqual(status, 200)
+        epoch_id = created["epoch_id"]
+
+        client = GameClient(
+            f"http://127.0.0.1:{self.port}", "http-client", token="secret-token",
+            work_dir=self.tmp / "client", capacity=8, dry_run=True, verbose=False,
+        )
+        submitted = client.run_cycle()
+        self.assertEqual(submitted, 8)
+        # Second cycle: queue empty.
+        self.assertEqual(client.run_cycle(), 0)
+
+        status, epoch = self._get(f"/api/epochs/{epoch_id}")
+        self.assertEqual(status, 200)
+        self.assertEqual(epoch["status"], "complete")
+        self.assertEqual(epoch["queue"].get("done"), 8)
+        status, listing = self._get("/api/epochs")
+        self.assertEqual(status, 200)
+        self.assertTrue(any(e["epoch_id"] == epoch_id for e in listing["epochs"]))
+
+    def test_run_forever_survives_multiple_cycles(self):
+        # Regression: the keeper thread and the main loop shared one stop event,
+        # so run_forever exited (exit 0) right after the first cycle. Docker's
+        # restart policy masked it in E2E; this pins the fix.
+        status, created = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "population": 1, "games_per_matchup": 2, "max_generations": 1,
+        })
+        epoch_id = created["epoch_id"]
+        client = GameClient(
+            f"http://127.0.0.1:{self.port}", "loop-client", token="secret-token",
+            work_dir=self.tmp / "client2", capacity=8, dry_run=True,
+            poll_interval=0.05, verbose=False,
+        )
+        calls = []
+        orig = client.run_cycle
+
+        def counting_cycle():
+            calls.append(1)
+            return orig()
+
+        client.run_cycle = counting_cycle
+        client.run_forever(max_cycles=3)
+        self.assertGreaterEqual(len(calls), 2)
+        _s, epoch = self._get(f"/api/epochs/{epoch_id}")
+        self.assertEqual(epoch["queue"].get("done"), 4)  # 1 cand x 2 pool x 2 games
+
+    def test_results_endpoint_reports_rejections(self):
+        status, created = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "population": 1, "games_per_matchup": 1, "max_generations": 1,
+        })
+        epoch_id = created["epoch_id"]
+        _s, work = self._post("/api/work", {"client_id": "c1", "capacity": 4})
+        unit = work["games"][0]
+        # One good row, one unknown game, one malformed row.
+        good = ",".join([
+            f"{unit['deck_a']['name']}-vs-{unit['deck_b']['name']}", "0",
+            unit["deck_a"]["name"], unit["deck_b"]["name"], str(unit["seed"]),
+            "0", unit["deck_a"]["name"], "20", "180", "1000", "13", "11",
+            "true", "0", "", "", "h1",
+        ])
+        status, body = self._post("/api/results", {
+            "client_id": "c1",
+            "results": [
+                {"game_id": unit["game_id"], "row": good},
+                {"game_id": "ghost", "row": good},
+                {"game_id": unit["game_id"] + "-x", "row": "not,a,row"},
+            ],
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(body["accepted"], [unit["game_id"]])
+        self.assertEqual(len(body["rejected"]), 2)
+
+
+class TestAdminHTTP(_ServerFixture, unittest.TestCase):
+    """Admin panel endpoints against the live server: the page, token auth,
+    and the full data path (overview -> epoch -> lineage -> candidate)."""
+
+    def test_admin_page_served_without_token(self):
+        status, body, ctype = self._get_raw("/admin")
+        self.assertEqual(status, 200)
+        self.assertIn("text/html", ctype)
+        self.assertIn("C2 Admin Panel", body)
+
+    def test_admin_api_requires_token(self):
+        for path in ("/admin/api/overview", "/admin/api/epoch/1",
+                     "/admin/api/run/1/lineage", "/admin/api/candidate/1"):
+            status, _ = self._get(path, token=None)
+            self.assertEqual(status, 401, path)
+            status, _ = self._get(path, token="wrong")
+            self.assertEqual(status, 401, path)
+
+    def test_missing_ids_404(self):
+        for path in ("/admin/api/epoch/999", "/admin/api/run/999/lineage",
+                     "/admin/api/candidate/99999"):
+            status, body = self._get(path)
+            self.assertEqual(status, 404, path)
+            self.assertIn("error", body)
+
+    def test_full_admin_flow(self):
+        # An epoch through two generations, drained deterministically: the
+        # first seed candidate wins everything it plays.
+        status, body = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "population": 3, "games_per_matchup": 2, "max_generations": 2,
+            "elites": 1, "name": "admin-epoch"})
+        self.assertEqual(status, 200)
+        epoch_id, run_id = body["epoch_id"], body["run_id"]
+        self._post("/api/register", {"client_id": "admin-test", "capacity": 2,
+                                     "engine_commit": "deadbeef123"})
+        drain_epoch(self.state, winner=lambda cand: cand == "g0_c00")
+
+        # Overview: progress complete, strategy + client visible.
+        status, ov = self._get("/admin/api/overview")
+        self.assertEqual(status, 200)
+        ep = next(e for e in ov["epochs"] if e["epoch_id"] == epoch_id)
+        self.assertEqual(ep["status"], "complete")
+        self.assertEqual(ep["units"]["done"], ep["units"]["total"])
+        self.assertAlmostEqual(ep["progress"], 1.0)
+        self.assertEqual(ep["breed_strategy"], "elites-plus-crossover")
+        client = next(c for c in ov["clients"] if c["client_id"] == "admin-test")
+        self.assertEqual(client["engine_commit"], "deadbeef123")
+
+        # Epoch detail: two generations with fitness + a champion track.
+        status, det = self._get(f"/admin/api/epoch/{epoch_id}")
+        self.assertEqual(status, 200)
+        self.assertEqual([g["idx"] for g in det["generations"]], [0, 1])
+        gen1 = det["generations"][1]
+        self.assertEqual(gen1["candidates"], 3)  # 1 elite + 2 crossover children
+        self.assertIsNotNone(gen1["best"])
+        self.assertTrue(det["champions"])
+
+        # Lineage: 2 seeds + 3 children; the children carry both parents.
+        status, lin = self._get(f"/admin/api/run/{run_id}/lineage")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(lin["candidates"]), 5)
+        children = [c for c in lin["candidates"] if c["gen"] == 1 and c["parent_b"]]
+        self.assertEqual(len(children), 2)
+        self.assertTrue(all(c["mutation_ops"] for c in children))
+
+        # Candidate detail: decklist, per-game record, ancestors, children.
+        child = children[0]
+        status, det2 = self._get(f"/admin/api/candidate/{child['cand_id']}")
+        self.assertEqual(status, 200)
+        self.assertEqual(sum(x["count"] for x in det2["decklist"]),
+                         det2["candidate"]["total_cards"])
+        self.assertEqual(len(det2["games"]), 4)  # 2 pool decks x 2 games
+        self.assertEqual(len(det2["ancestors"]), 2)  # both gen-0 parents
+        self.assertEqual(det2["children"], [])  # final generation
+        # The ancestor walk reaches the seed candidates by name.
+        self.assertEqual(sorted(a["name"] for a in det2["ancestors"]),
+                         ["g0_c00", "g0_c01"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

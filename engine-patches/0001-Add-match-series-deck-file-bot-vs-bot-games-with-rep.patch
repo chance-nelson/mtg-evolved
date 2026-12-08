@@ -1,0 +1,1651 @@
+From 48ba8ae2355b4e7e8fcf8497b8b18ee46a4a59f3 Mon Sep 17 00:00:00 2001
+From: Chance Nelson <git@chancen.xyz>
+Date: Sun, 6 Dec 2026 01:29:51 -0700
+Subject: [PATCH 1/5] Add match series: deck-file bot-vs-bot games with
+ reproducible action logs
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+just match-series plays a configurable number of games between bots, where
+each bot is a supplied .dck/.json deck file (Forge, Moxfield, server, and
+flat-map shapes; every name validated against the full catalog before the
+first game). Every pair plays N games with seats swapped on odd games.
+
+Games run on TableGameRunner — the arena's single game loop — via two new
+observer hooks (initialized/processed) that carry the whole outcome: the
+serialized action or decision, the AI's response, the processor's verdict,
+and the engine's events. Each game writes games/<name>.jsonl (meta, setup
+events, every action, end) plus a results.csv row appended as it finishes,
+so a killed run keeps what it finished.
+
+Reproducibility: the same seed replays the same games byte-for-byte — the
+engine's randomness is seeded via GameConfig, the AI's rollout seeds derive
+from the root state, mulligans are skipped, and the logs carry no wall-clock
+data. MatchSeriesTest pins it; every row also carries an actionStreamHash
+for cheap cross-run comparison.
+
+just match-series-report reads a run back into per-bot records (win rates,
+game length, draw reasons) plus an action histogram counted from the
+serialized actions, written to analysis.json.
+
+Verified end to end on two pool decks (.dck + .json): two reruns at one seed
+produced byte-identical logs and identical rows minus duration; loop-gate
+passed.
+---
+ .../com/wingedsheep/ai/arena/DeckFiles.kt     | 206 +++++++++++
+ .../com/wingedsheep/ai/arena/DeckFilesTest.kt | 127 +++++++
+ .../com/wingedsheep/ai/arena/MatchSeries.kt   | 322 ++++++++++++++++++
+ .../ai/arena/MatchSeriesBenchmark.kt          | 131 +++++++
+ .../wingedsheep/ai/arena/MatchSeriesReport.kt | 301 ++++++++++++++++
+ .../wingedsheep/ai/arena/MatchSeriesTest.kt   | 188 ++++++++++
+ .../wingedsheep/ai/arena/TableGameRunner.kt   |  71 +++-
+ .../src/main/kotlin/kotlin-jvm.gradle.kts     |   5 +
+ docs/ai/match-series.md                       |  97 ++++++
+ justfile                                      |  30 ++
+ 10 files changed, 1475 insertions(+), 3 deletions(-)
+ create mode 100644 ai/src/test/kotlin/com/wingedsheep/ai/arena/DeckFiles.kt
+ create mode 100644 ai/src/test/kotlin/com/wingedsheep/ai/arena/DeckFilesTest.kt
+ create mode 100644 ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeries.kt
+ create mode 100644 ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesBenchmark.kt
+ create mode 100644 ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesReport.kt
+ create mode 100644 ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesTest.kt
+ create mode 100644 docs/ai/match-series.md
+
+diff --git a/ai/src/test/kotlin/com/wingedsheep/ai/arena/DeckFiles.kt b/ai/src/test/kotlin/com/wingedsheep/ai/arena/DeckFiles.kt
+new file mode 100644
+index 000000000..884a24f4c
+--- /dev/null
++++ b/ai/src/test/kotlin/com/wingedsheep/ai/arena/DeckFiles.kt
+@@ -0,0 +1,206 @@
++package com.wingedsheep.ai.arena
++
++import com.wingedsheep.engine.registry.CardRegistry
++import com.wingedsheep.sdk.model.Deck
++import kotlinx.serialization.json.Json
++import kotlinx.serialization.json.JsonArray
++import kotlinx.serialization.json.JsonObject
++import kotlinx.serialization.json.JsonPrimitive
++import kotlinx.serialization.json.int
++import kotlinx.serialization.json.jsonObject
++import kotlinx.serialization.json.jsonPrimitive
++import java.io.File
++
++/**
++ * One bot's decklist, read from a `.dck` or `.json` file.
++ *
++ * The list keeps its shape as written — main and sideboard, per-card counts — so a run can log
++ * exactly what was supplied. [toDeck] expands it into the engine's library (sideboard excluded:
++ * a Standard game has no sideboard phase, and the sideboard is logged, not played).
++ */
++data class DeckList(
++    /** Where the list came from — the file name, or the `Name=` metadata when a file carries one. */
++    val name: String,
++    val source: File,
++    val mainboard: Map<String, Int>,
++    val sideboard: Map<String, Int>,
++) {
++    val size: Int get() = mainboard.values.sum()
++
++    /** The library a game starts with: every mainboard card, duplicates included, in list order. */
++    fun toDeck(): Deck = Deck(mainboard.flatMap { (card, count) -> List(count) { card } })
++
++    /** `4x Name` lines, main and side, for logs and reports. */
++    fun describe(): String = buildString {
++        mainboard.entries.sortedBy { it.key }.forEach { (card, count) -> append("${count}x $card; ") }
++        if (sideboard.isNotEmpty()) {
++            append("| SB: ")
++            sideboard.entries.sortedBy { it.key }.forEach { (card, count) -> append("${count}x $card; ") }
++        }
++    }
++}
++
++/**
++ * Deck file reading for the match series: every card name must resolve in the [CardRegistry] the
++ * games run on, or the series fails before the first game with the full list of offenders — a
++ * deck that cannot be built is a configuration error, not a game result.
++ *
++ * Accepted shapes, detected per file:
++ *
++ * - **Forge `.dck`** — `[metadata]` / `[Main]` / `[Side]` sections, `4 Name` lines (the count is
++ *   optional and defaults to 1; repeated lines for one card are summed).
++ * - **Moxfield `.json`** — `{"name": ..., "cards": [{"name": ..., "quantity": N}], "sideboard": [...]}`.
++ * - **Server `.json`** — `{"name": ..., "mainboard": {"Name": N}, "sideboard": {...}}`, the shape
++ *   the game server's deck endpoints accept.
++ * - **Flat `.json`** — `{"Name": N, ...}`, a bare name-to-count map.
++ */
++object DeckFiles {
++
++    private val json = Json { ignoreUnknownKeys = true; isLenient = true }
++
++    private val MAIN_SECTIONS = setOf("main", "mainboard", "deck", "maindeck")
++    private val SIDE_SECTIONS = setOf("side", "sideboard")
++    private val META_SECTIONS = setOf("metadata", "meta")
++
++    /**
++     * Read and validate every deck in [paths]. Duplicate bot names are rejected — results are
++     * attributed by name, and two bots sharing one would merge their records.
++     */
++    fun loadAll(registry: CardRegistry, paths: List<File>): List<DeckList> {
++        require(paths.isNotEmpty()) { "No deck files supplied." }
++        val decks = paths.map { load(registry, it) }
++        val duplicates = decks.groupingBy { it.name }.eachCount().filterValues { it > 1 }.keys
++        require(duplicates.isEmpty()) {
++            "Duplicate bot name(s): ${duplicates.joinToString(", ")}. " +
++                "Bot names come from the file's Name metadata or file name and must be unique."
++        }
++        return decks
++    }
++
++    fun load(registry: CardRegistry, file: File): DeckList {
++        require(file.isFile) { "Deck file not found: ${file.path}" }
++        val text = file.readText()
++        val parsed = if (file.extension.lowercase() == "json" || text.trimStart().startsWith("{")) {
++            parseJson(text)
++        } else {
++            parseDck(text)
++        }
++        val name = parsed.name?.takeIf { it.isNotBlank() } ?: file.nameWithoutExtension
++        val deck = DeckList(name = name, source = file, mainboard = parsed.main, sideboard = parsed.side)
++        require(deck.mainboard.isNotEmpty()) { "${file.name}: deck has no mainboard cards." }
++        validate(registry, deck)
++        return deck
++    }
++
++    /** Every mainboard and sideboard name must exist in the registry the games run on. */
++    fun validate(registry: CardRegistry, deck: DeckList) {
++        val unknown = (deck.mainboard.keys + deck.sideboard.keys)
++            .filterNot { registry.hasCard(it) }
++            .distinct()
++            .sorted()
++        require(unknown.isEmpty()) {
++            "${deck.source.name} (${deck.name}): ${unknown.size} card name(s) are not implemented " +
++                "by the engine: ${unknown.joinToString(", ")}"
++        }
++    }
++
++    private data class ParsedDeck(
++        val name: String?,
++        val main: Map<String, Int>,
++        val side: Map<String, Int>,
++    )
++
++    // ── Forge .dck ──────────────────────────────────────────────────────────────
++
++    private fun parseDck(text: String): ParsedDeck {
++        var name: String? = null
++        val main = linkedMapOf<String, Int>()
++        val side = linkedMapOf<String, Int>()
++        var section: String? = null
++        text.lineSequence().forEachIndexed { lineNo, raw ->
++            val line = raw.trim()
++            if (line.isEmpty() || line.startsWith("#") || line.startsWith("//")) return@forEachIndexed
++            if (line.startsWith("[") && line.endsWith("]")) {
++                section = line.removeSurrounding("[", "]").trim().lowercase()
++                return@forEachIndexed
++            }
++            val target = when (section) {
++                null -> main // a file with no section header is all mainboard
++                in MAIN_SECTIONS -> main
++                in SIDE_SECTIONS -> side
++                in META_SECTIONS -> null
++                else -> error(
++                    "${lineNo + 1}: unknown deck section \"[$section]\" " +
++                        "(expected Main, Side, or Metadata)"
++                )
++            }
++            if (target == null) {
++                val key = line.substringBefore('=', "").trim()
++                if (key.equals("name", ignoreCase = true) && name == null) {
++                    name = line.substringAfter('=', "").trim()
++                }
++                return@forEachIndexed
++            }
++            val match = CARD_LINE.matchEntire(line)
++                ?: error("${lineNo + 1}: cannot read card line \"$line\" (expected \"4 Card Name\")")
++            val count = match.groupValues[1].toIntOrNull() ?: 1
++            val card = match.groupValues[2].trim()
++            require(card.isNotEmpty()) { "${lineNo + 1}: card line \"$line\" has no card name." }
++            target[card] = (target[card] ?: 0) + count
++        }
++        return ParsedDeck(name, main, side)
++    }
++
++    private val CARD_LINE = Regex("""(?:(\d+)\s+)?(.+?)\s*$""")
++
++    // ── JSON ────────────────────────────────────────────────────────────────────
++
++    private fun parseJson(text: String): ParsedDeck {
++        val root = json.parseToJsonElement(text).jsonObject
++        // Flat map: {"Name": 4, ...} — every value a number, no deck-shape keys.
++        if (root.isNotEmpty() && root.values.all { it is JsonPrimitive && it.isString.not() }) {
++            return ParsedDeck(null, countsFromMap(root), emptyMap())
++        }
++        val name = (root["name"] as? JsonPrimitive)?.content
++        // "cards" is the Moxfield shape; "mainboard" the server's. One of them must be present.
++        val main = when (val cards = root["cards"] ?: root["mainboard"]) {
++            is JsonArray -> cards.flatMap { entry ->
++                val obj = entry.jsonObject
++                val cardName = obj["name"]?.jsonPrimitive?.content
++                    ?: error("A \"cards\" entry has no \"name\": $entry")
++                val quantity = obj["quantity"]?.jsonPrimitive?.int ?: 1
++                listOf(cardName to quantity)
++            }.groupedCounts()
++            is JsonObject -> countsFromMap(cards)
++            null -> emptyMap()
++            else -> error("\"cards\" must be a list or an object, was: $cards")
++        }
++        val side = when (val sb = root["sideboard"]) {
++            is JsonArray -> sb.flatMap { entry ->
++                val obj = entry.jsonObject
++                val cardName = obj["name"]?.jsonPrimitive?.content
++                    ?: error("A \"sideboard\" entry has no \"name\": $entry")
++                val quantity = obj["quantity"]?.jsonPrimitive?.int ?: 1
++                listOf(cardName to quantity)
++            }.groupedCounts()
++            is JsonObject -> countsFromMap(sb)
++            null -> emptyMap()
++            else -> error("\"sideboard\" must be a list or an object, was: $sb")
++        }
++        return ParsedDeck(name, main, side)
++    }
++
++    private fun countsFromMap(obj: JsonObject): Map<String, Int> =
++        obj.entries.associate { (key, value) ->
++            key to (value.jsonPrimitive.intOrNull() ?: error("\"$key\" is not a count: $value"))
++        }
++
++    private fun kotlinx.serialization.json.JsonPrimitive.intOrNull(): Int? =
++        runCatching { int }.getOrNull()
++
++    private fun List<Pair<String, Int>>.groupedCounts(): Map<String, Int> {
++        val out = linkedMapOf<String, Int>()
++        for ((card, count) in this) out[card] = (out[card] ?: 0) + count
++        return out
++    }
++}
+diff --git a/ai/src/test/kotlin/com/wingedsheep/ai/arena/DeckFilesTest.kt b/ai/src/test/kotlin/com/wingedsheep/ai/arena/DeckFilesTest.kt
+new file mode 100644
+index 000000000..461019382
+--- /dev/null
++++ b/ai/src/test/kotlin/com/wingedsheep/ai/arena/DeckFilesTest.kt
+@@ -0,0 +1,127 @@
++package com.wingedsheep.ai.arena
++
++import com.wingedsheep.mtg.sets.MtgSetCatalog
++import io.kotest.assertions.throwables.shouldThrow
++import io.kotest.core.spec.style.FunSpec
++import io.kotest.matchers.shouldBe
++import java.nio.file.Files
++
++/**
++ * The deck-file readers behind `just match-series`: every accepted shape parses to the same
++ * [DeckList], and a deck the engine cannot build fails before the first game with the offenders
++ * named — never as a lost result mid-series.
++ */
++class DeckFilesTest : FunSpec({
++
++    val catalogRegistry = lazy { harnessRegistry(MtgSetCatalog.all) }
++
++    fun tempFile(name: String, content: String): java.io.File =
++        Files.createTempDirectory("deckfiles").resolve(name).toFile().also { it.writeText(content) }
++
++    test("Forge .dck: sections, optional counts, repeated lines, metadata name") {
++        val file = tempFile(
++            "aggro.dck",
++            """
++            [metadata]
++            Name=Budget Mono Green Infect
++            [Main]
++            4 Rancor
++            4 Blight Mamba
++            1 Become Immense
++            16 Forest
++            3 Pendelhaven
++            1 Pendelhaven
++
++            [Side]
++            2 Nature's Claim
++            """.trimIndent() + "\n",
++        )
++        val deck = DeckFiles.load(catalogRegistry.value, file)
++        deck.name shouldBe "Budget Mono Green Infect"
++        deck.mainboard["Rancor"] shouldBe 4
++        deck.mainboard["Pendelhaven"] shouldBe 4 // the repeated line sums
++        deck.mainboard["Become Immense"] shouldBe 1
++        deck.sideboard["Nature's Claim"] shouldBe 2
++        deck.size shouldBe 29
++        deck.toDeck().cards.count { it == "Pendelhaven" } shouldBe 4
++    }
++
++    test("Forge .dck: a file with no section header is all mainboard") {
++        val file = tempFile("plain.dck", "4 Lightning Bolt\n4 Mountain\n")
++        val deck = DeckFiles.load(catalogRegistry.value, file)
++        deck.name shouldBe "plain" // falls back to the file name
++        deck.mainboard["Lightning Bolt"] shouldBe 4
++        deck.mainboard["Mountain"] shouldBe 4
++        deck.sideboard.isEmpty() shouldBe true
++    }
++
++    test("Moxfield JSON: cards array with quantities, sideboard array") {
++        val file = tempFile(
++            "moxfield.json",
++            """
++            {"name": "Mono Green Infect", "moxfield_id": "abc",
++             "cards": [{"name": "Rancor", "quantity": 4}, {"name": "Blight Mamba", "quantity": 4}],
++             "sideboard": [{"name": "Nature's Claim", "quantity": 2}]}
++            """.trimIndent(),
++        )
++        val deck = DeckFiles.load(catalogRegistry.value, file)
++        deck.name shouldBe "Mono Green Infect"
++        deck.mainboard["Rancor"] shouldBe 4
++        deck.sideboard["Nature's Claim"] shouldBe 2
++    }
++
++    test("Server JSON: mainboard and sideboard as name-to-count maps") {
++        val file = tempFile(
++            "server.json",
++            """
++            {"name": "Server Deck", "mainboard": {"Lightning Bolt": 4, "Mountain": 18},
++             "sideboard": {"Nature's Claim": 3}}
++            """.trimIndent(),
++        )
++        val deck = DeckFiles.load(catalogRegistry.value, file)
++        deck.name shouldBe "Server Deck"
++        deck.mainboard["Mountain"] shouldBe 18
++        deck.sideboard["Nature's Claim"] shouldBe 3
++    }
++
++    test("Flat JSON: a bare name-to-count map") {
++        val file = tempFile("flat.json", """{"Lightning Bolt": 4, "Mountain": 20}""")
++        val deck = DeckFiles.load(catalogRegistry.value, file)
++        deck.mainboard["Lightning Bolt"] shouldBe 4
++        deck.mainboard["Mountain"] shouldBe 20
++    }
++
++    test("A card the engine does not implement fails the load, naming every offender") {
++        val file = tempFile(
++            "broken.dck",
++            """
++            [Main]
++            4 Lightning Bolt
++            2 Card That Does Not Exist
++            1 Also Missing
++            """.trimIndent(),
++        )
++        val e = shouldThrow<IllegalArgumentException> {
++            DeckFiles.load(catalogRegistry.value, file)
++        }
++        ("Card That Does Not Exist" in (e.message ?: "")) shouldBe true
++        ("Also Missing" in (e.message ?: "")) shouldBe true
++        ("not implemented" in (e.message ?: "")) shouldBe true
++    }
++
++    test("A missing file and an empty deck fail loudly; duplicate bot names fail at loadAll") {
++        shouldThrow<IllegalArgumentException> {
++            DeckFiles.load(catalogRegistry.value, java.io.File("/no/such/deck.dck"))
++        }
++        val empty = tempFile("empty.dck", "[metadata]\nName=Nothing\n")
++        shouldThrow<IllegalArgumentException> { DeckFiles.load(catalogRegistry.value, empty) }
++
++        val registry = catalogRegistry.value
++        val one = tempFile("one.dck", "[metadata]\nName=SameName\n[Main]\n4 Lightning Bolt\n")
++        val two = tempFile("two.dck", "[metadata]\nName=SameName\n[Main]\n4 Mountain\n")
++        val e = shouldThrow<IllegalArgumentException> {
++            DeckFiles.loadAll(registry, listOf(one, two))
++        }
++        ("SameName" in (e.message ?: "")) shouldBe true
++    }
++})
+diff --git a/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeries.kt b/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeries.kt
+new file mode 100644
+index 000000000..e29182b46
+--- /dev/null
++++ b/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeries.kt
+@@ -0,0 +1,322 @@
++package com.wingedsheep.ai.arena
++
++import com.wingedsheep.engine.core.GameEvent
++import com.wingedsheep.engine.core.engineSerializersModule
++import com.wingedsheep.engine.registry.CardRegistry
++import com.wingedsheep.mtg.sets.MtgSetCatalog
++import kotlinx.serialization.json.Json
++import kotlinx.serialization.json.JsonNull
++import kotlinx.serialization.json.JsonObject
++import kotlinx.serialization.json.JsonPrimitive
++import kotlinx.serialization.json.buildJsonObject
++import kotlinx.serialization.json.encodeToJsonElement
++import kotlinx.serialization.json.put
++import kotlinx.serialization.json.putJsonArray
++import kotlinx.serialization.json.putJsonObject
++import java.io.BufferedWriter
++import java.io.File
++import java.util.Properties
++import java.util.concurrent.Executors
++import java.util.concurrent.Future
++import java.util.concurrent.atomic.AtomicInteger
++import kotlin.time.Duration
++
++/**
++ * What a match series run was asked to play — everything a report needs, recoverable from the
++ * `run.properties` a run writes at startup (the [ArenaResultsFile] convention).
++ */
++data class MatchSeriesConfig(
++    /** Bots in supply order; results attribute wins by these names. */
++    val bots: List<DeckList>,
++    /** Games per unordered bot pair (seats swapped on odd games). */
++    val gamesPerMatchup: Int,
++    /** Base seed. Game seeds derive from it by [seedFor] — same config, same games, always. */
++    val seed: Long,
++    val agentName: String,
++    val maxTurns: Int,
++    val threads: Int,
++    val outDir: File,
++    /** Wall-clock cap per game; null for none. A game the cap ends is NOT reproducible from its
++     *  seed (the same trade-off the arena makes — see [TableGameRunner.play]'s `gameTimeout`). */
++    val gameTimeout: Duration?,
++) {
++    val agent: ArenaAgent get() = ArenaAgents.resolve(agentName)
++
++    /** Every unordered bot pair, in supply order. A single bot plays itself (a mirror series). */
++    val matchups: List<Pair<Int, Int>> = run {
++        val n = bots.size
++        if (n == 1) listOf(0 to 0) else (0 until n).flatMap { i -> (i + 1 until n).map { j -> i to j } }
++    }
++
++    val plannedGames: Int get() = matchups.size * gamesPerMatchup
++
++    companion object {
++        /** Injective-per-(i,j,g) derivation, so two games of one series never share a seed. */
++        fun seedFor(base: Long, i: Int, j: Int, game: Int): Long =
++            base * 31 + i.toLong() * 7919 + j.toLong() * 104729 + game.toLong()
++    }
++}
++
++/**
++ * Runs a configured match series: every bot pair plays [MatchSeriesConfig.gamesPerMatchup] games
++ * through [TableGameRunner] — the arena's single game loop, so stuck detection, draw taxonomy and
++ * illegal-action recovery are the ones every other harness has vetted — and records, per game:
++ *
++ * - `games/game-<matchup>-<g>.jsonl` — **every action and decision**, serialized in full, with the
++ *   AI's decision response, the engine's response events, the processor's verdict, and the setup
++ *   events (shuffles, opening draws). One JSON object per line; nothing in it depends on the wall
++ *   clock, so the same seed writes the same bytes — which is what `MatchSeriesTest` pins.
++ * - `results.csv` — one row per finished game, appended and flushed as games complete, so a killed
++ *   run keeps everything it finished (the [ArenaResultsFile] convention).
++ * - `run.properties` — the config, written before the first game.
++ *
++ * Reproducibility rests on three legs, all already true of the arena: the engine's [GameConfig]
++ * seed drives turn order, shuffles, coin flips and every "at random" choice; the AI's rollout
++ * seeds derive from the root state rather than a clock; and mulligans are skipped so no decision
++ * depends on information the seat order chose. A game ended by [MatchSeriesConfig.gameTimeout] is
++ * the one exception, and every such game is counted in its row and in the summary.
++ */
++object MatchSeries {
++
++    const val RESULTS = "results.csv"
++    const val META = "run.properties"
++    const val GAMES_DIR = "games"
++
++    const val HEADER =
++        "matchup,game,seat0Bot,seat1Bot,seed,winnerSeat,winnerBot,turns,actions,durationMs," +
++            "seat0Life,seat1Life,completed,illegalCount,drawReason,exception,actionStreamHash"
++
++    private val logJson = Json {
++        serializersModule = engineSerializersModule
++        encodeDefaults = true
++        explicitNulls = false
++        ignoreUnknownKeys = true
++    }
++
++    fun run(
++        config: MatchSeriesConfig,
++        /** Pre-built registry (tests build the full catalog once); null builds the harness one. */
++        registry: CardRegistry? = null,
++        onGameDone: (done: Int, total: Int, row: String) -> Unit = { _, _, _ -> },
++    ) {
++        val registry = registry ?: harnessRegistry(MtgSetCatalog.all)
++        config.bots.forEach { DeckFiles.validate(registry, it) }
++
++        val out = config.outDir.apply { mkdirs() }
++        File(out, GAMES_DIR).mkdirs()
++        writeMeta(config)
++        val results = File(out, RESULTS).bufferedWriter()
++        results.write(HEADER + "\n")
++        results.flush()
++
++        val pool = Executors.newFixedThreadPool(config.threads.coerceAtLeast(1))
++        val done = AtomicInteger()
++        try {
++            val futures = mutableListOf<Future<*>>()
++            for ((matchupIndex, matchup) in config.matchups.withIndex()) {
++                val (i, j) = matchup
++                for (g in 0 until config.gamesPerMatchup) {
++                    // Seats swap on odd games: neither deck is systematically on the play.
++                    val seat0 = if (g % 2 == 0) i else j
++                    val seat1 = if (g % 2 == 0) j else i
++                    val seed = MatchSeriesConfig.seedFor(config.seed, i, j, g)
++                    futures.add(
++                        pool.submit {
++                            val row = playOneGame(config, registry, matchupIndex, seat0, seat1, seed, g)
++                            synchronized(results) {
++                                results.write(row + "\n")
++                                results.flush()
++                            }
++                            val n = done.incrementAndGet()
++                            onGameDone(n, config.plannedGames, row)
++                        }
++                    )
++                }
++            }
++            futures.forEach { it.get() }
++        } finally {
++            pool.shutdown()
++            results.close()
++        }
++    }
++
++    /** One game, fully logged. Returns its `results.csv` row. */
++    private fun playOneGame(
++        config: MatchSeriesConfig,
++        registry: CardRegistry,
++        matchupIndex: Int,
++        seat0: Int,
++        seat1: Int,
++        seed: Long,
++        gameIndex: Int,
++    ): String {
++        val bot0 = config.bots[seat0]
++        val bot1 = config.bots[seat1]
++        val logName = "game-%02d-%s-vs-%s-%d.jsonl".format(
++            matchupIndex, safe(bot0.name), safe(bot1.name), gameIndex
++        )
++        val outcome: TableGameOutcome
++        val logFile = File(config.outDir, "$GAMES_DIR/$logName")
++        logFile.bufferedWriter().use { writer ->
++            writer.logLine(
++                buildJsonObject {
++                    put("type", "meta")
++                    put("matchupIndex", matchupIndex)
++                    put("game", gameIndex)
++                    put("seed", seed)
++                    putJsonObject("seat0") {
++                        put("bot", bot0.name)
++                        put("deckFile", bot0.source.path)
++                        put("size", bot0.size)
++                        put("deck", bot0.describe())
++                    }
++                    putJsonObject("seat1") {
++                        put("bot", bot1.name)
++                        put("deckFile", bot1.source.path)
++                        put("size", bot1.size)
++                        put("deck", bot1.describe())
++                    }
++                    put("agent", config.agentName)
++                    put("maxTurns", config.maxTurns)
++                    put("gameTimeoutSec", config.gameTimeout?.inWholeSeconds ?: 0)
++                }.toString()
++            )
++            val observer = JsonlGameLogWriter(writer, bot0.name, bot1.name)
++            outcome = TableGameRunner.play(
++                registry = registry,
++                setup = TableSetup.HEADS_UP,
++                agents = listOf(config.agent.copy(name = bot0.name), config.agent.copy(name = bot1.name)),
++                decks = listOf(bot0.toDeck(), bot1.toDeck()),
++                seed = seed,
++                groupId = matchupIndex,
++                rotation = gameIndex,
++                maxTurns = config.maxTurns,
++                recordActionStream = true,
++                trainingObserver = observer,
++                gameTimeout = config.gameTimeout,
++            )
++            // The end line carries no wall-clock duration — the row in results.csv does, and the
++            // log itself must stay byte-identical across reruns of the same seed.
++            writer.logLine(
++                buildJsonObject {
++                    put("type", "end")
++                    put("winnerSeat", outcome.winnerSeat?.let { JsonPrimitive(it) } ?: JsonNull)
++                    put("turns", outcome.turns)
++                    put("actions", outcome.actions)
++                    putJsonArray("life") { outcome.lifeBySeat.forEach { add(JsonPrimitive(it)) } }
++                    put("completed", outcome.completed)
++                    put("drawReason", outcome.drawReason)
++                    outcome.exception?.let { put("exception", it) }
++                    put(
++                        "illegalActions",
++                        outcome.illegalActions.entries.joinToString("; ") { "${it.key} x${it.value}" }
++                    )
++                    put("actionStreamHash", outcome.actionStreamHash ?: "")
++                }.toString()
++            )
++        }
++        val winnerBot = outcome.winnerSeat?.let { if (it == 0) bot0.name else bot1.name } ?: ""
++        return listOf(
++            "${safe(bot0.name)}-vs-${safe(bot1.name)}",
++            gameIndex.toString(),
++            quoteCsv(bot0.name), quoteCsv(bot1.name),
++            seed.toString(),
++            outcome.winnerSeat?.toString() ?: "",
++            quoteCsv(winnerBot),
++            outcome.turns.toString(),
++            outcome.actions.toString(),
++            outcome.durationMs.toString(),
++            outcome.lifeBySeat.getOrNull(0)?.toString() ?: "",
++            outcome.lifeBySeat.getOrNull(1)?.toString() ?: "",
++            outcome.completed.toString(),
++            outcome.illegalActions.values.sum().toString(),
++            quoteCsv(outcome.drawReason),
++            quoteCsv(outcome.exception ?: ""),
++            outcome.actionStreamHash ?: "",
++        ).joinToString(",")
++    }
++
++    private fun writeMeta(config: MatchSeriesConfig) {
++        val props = Properties().apply {
++            setProperty("kind", "match-series")
++            setProperty("bots", config.bots.joinToString("|") { it.name })
++            setProperty("deckFiles", config.bots.joinToString("|") { it.source.path })
++            setProperty("gamesPerMatchup", config.gamesPerMatchup.toString())
++            setProperty("seed", config.seed.toString())
++            setProperty("agent", config.agentName)
++            setProperty("maxTurns", config.maxTurns.toString())
++            setProperty("threads", config.threads.toString())
++            setProperty("gameTimeoutSec", (config.gameTimeout?.inWholeSeconds ?: 0).toString())
++            setProperty("plannedGames", config.plannedGames.toString())
++            setProperty("startedAtEpochMs", System.currentTimeMillis().toString())
++        }
++        File(config.outDir, META).outputStream().use {
++            props.store(it, "match series run — see docs/ai/match-series.md")
++        }
++    }
++
++    /** CSV-safe: no commas or newlines can tear the fixed-column format. */
++    internal fun quoteCsv(s: String): String =
++        s.replace(',', ';').replace('\n', ' ').replace('\r', ' ')
++
++    /** File-name-safe bot name. */
++    private fun safe(name: String): String =
++        name.map { if (it.isLetterOrDigit() || it in "-_.") it else '_' }.joinToString("")
++
++    private fun BufferedWriter.logLine(line: String) {
++        write(line)
++        write("\n")
++    }
++
++    /**
++     * The per-game action log: every processed action and decision, serialized whole, plus the
++     * engine's response events. Serialization failures degrade to a named stub rather than killing
++     * the game — a log gap must never become a lost result.
++     */
++    private class JsonlGameLogWriter(
++        private val writer: BufferedWriter,
++        private val bot0: String,
++        private val bot1: String,
++    ) : ArenaTrainingObserver {
++        private var seq = 0
++
++        override fun initialized(events: List<GameEvent>) {
++            writer.logLine(
++                buildJsonObject {
++                    put("type", "setup")
++                    put("seq", ++seq)
++                    putJsonArray("events") { events.forEach { add(encode(it)) } }
++                }.toString()
++            )
++        }
++
++        override fun processed(processed: ProcessedAction) {
++            val bot = if (processed.seat == 0) bot0 else bot1
++            writer.logLine(
++                buildJsonObject {
++                    put("type", "action")
++                    put("seq", ++seq)
++                    put("turn", processed.turn)
++                    put("step", processed.step)
++                    put("seat", processed.seat)
++                    put("bot", bot)
++                    put("action", processed.action?.let { encode(it) } ?: JsonNull)
++                    put("decision", processed.decision?.let { encode(it) } ?: JsonNull)
++                    put("response", processed.response?.let { encode(it) } ?: JsonNull)
++                    put("error", processed.error?.let { JsonPrimitive(it) } ?: JsonNull)
++                    putJsonArray("events") { processed.events.forEach { add(encode(it)) } }
++                }.toString()
++            )
++        }
++
++        /** Encode through the engine's polymorphic serializers; degrade to a named stub on failure. */
++        private inline fun <reified T : Any> encode(value: T): JsonObject =
++            runCatching { logJson.encodeToJsonElement(value) as JsonObject }
++                .getOrElse {
++                    buildJsonObject {
++                        put("type", "<serialization-failed:${value::class.simpleName}>")
++                        put("error", it.message ?: "")
++                    }
++                }
++    }
++}
+diff --git a/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesBenchmark.kt b/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesBenchmark.kt
+new file mode 100644
+index 000000000..b59c605fd
+--- /dev/null
++++ b/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesBenchmark.kt
+@@ -0,0 +1,131 @@
++package com.wingedsheep.ai.arena
++
++import io.kotest.core.spec.style.FunSpec
++import java.io.File
++import kotlin.time.Duration
++import kotlin.time.Duration.Companion.seconds
++import kotlin.time.Duration.Companion.hours
++import kotlin.time.TimeSource
++
++/**
++ * The match series' command-line entry point. Both modes are off unless explicitly switched on,
++ * so a normal `:ai:test` run never pays for them.
++ *
++ * ```
++ * # A series: one .dck/.json deck file per bot, N games per bot pair
++ * just match-series my-decks/aggro.dck my-decks/control.json --games 10 --seed 7
++ *
++ * # Analyse a finished (or killed) run directory
++ * just match-series-report ai/build/match-series
++ * ```
++ *
++ * System properties (the [justfile](../../../justfile) recipes map flags onto these):
++ * - `matchSeries=true` — required to run a series
++ * - `matchSeriesBots` — `name=path` pairs, comma-separated; `name` optional (defaults to the
++ *   file's `Name=` metadata or the file name). At least one bot; one bot plays a mirror series.
++ * - `matchSeriesGames` — games per bot pair, seats swapped on odd games (default 4)
++ * - `matchSeriesSeed` — base seed; game seeds derive from it, so a rerun replays exactly
++ *   (default 20260101)
++ * - `matchSeriesAgent` — arena agent every seat plays (default `live`, what players face)
++ * - `matchSeriesMaxTurns` — turns per seat before a draw (default 50)
++ * - `matchSeriesThreads` — concurrent games (default min(8, cores))
++ * - `matchSeriesDir` — output directory (default `build/match-series` under `:ai`, i.e.
++ *   `ai/build/match-series` from the repo root)
++ * - `matchSeriesGameTimeoutSec` — per-game wall-clock cap (default 900, 0 = off). A game the cap
++ *   ends is not reproducible from its seed; the run counts them.
++ * - `matchSeriesReport=DIR` — instead of playing, analyse the run directory and write
++ *   `analysis.json` beside its results.
++ */
++class MatchSeriesBenchmark : FunSpec({
++
++    val runSeries = System.getProperty("matchSeries") == "true"
++    val reportPath = System.getProperty("matchSeriesReport")?.takeIf { it.isNotBlank() }
++
++    test("match series: play a deck-file series").config(
++        enabled = runSeries,
++        timeout = 8.hours,
++    ) {
++        val botSpecs = System.getProperty("matchSeriesBots")?.trim().orEmpty()
++            .split(',').map { it.trim() }.filter { it.isNotEmpty() }
++        require(botSpecs.isNotEmpty()) { "matchSeriesBots is empty — supply at least one name=path deck file." }
++        val bots = botSpecs.map { spec ->
++            val eq = spec.indexOf('=')
++            require(eq > 0) {
++                "Bot spec \"$spec\" must be name=path (or just a path to a .dck/.json file)."
++            }
++            val name = spec.substring(0, eq).trim()
++            val path = spec.substring(eq + 1).trim()
++            require(name.isNotEmpty() && path.isNotEmpty()) { "Bot spec \"$spec\" has an empty name or path." }
++            BotSpec(name, path)
++        }
++        // Names must be unique before any game is played — results attribute wins by name.
++        val dupes = bots.groupingBy { it.name }.eachCount().filterValues { it > 1 }.keys
++        require(dupes.isEmpty()) { "Duplicate bot name(s): ${dupes.joinToString(", ")}." }
++
++        val games = System.getProperty("matchSeriesGames")?.toIntOrNull() ?: 4
++        val seed = System.getProperty("matchSeriesSeed")?.toLongOrNull() ?: 20260101L
++        val agentName = System.getProperty("matchSeriesAgent") ?: "live"
++        val maxTurns = System.getProperty("matchSeriesMaxTurns")?.toIntOrNull() ?: 50
++        val threads = System.getProperty("matchSeriesThreads")?.toIntOrNull()
++            ?: Runtime.getRuntime().availableProcessors().coerceAtMost(8)
++        val outDir = File(System.getProperty("matchSeriesDir") ?: "build/match-series")
++        val gameTimeout: Duration? = (System.getProperty("matchSeriesGameTimeoutSec")?.toLongOrNull()
++            ?: 900L).takeIf { it > 0 }?.seconds
++        ArenaAgents.resolve(agentName) // fail before the first game if the agent name is wrong
++
++        // Load through the harness registry the games will run on, so a deck naming a card the
++        // engine does not implement fails here — a configuration error, not a game result.
++        val registry = harnessRegistry(com.wingedsheep.mtg.sets.MtgSetCatalog.all)
++        val deckLists = bots.map { spec ->
++            val file = File(spec.path)
++            val deck = runCatching { DeckFiles.load(registry, file) }.getOrElse {
++                throw IllegalArgumentException("Bot \"${spec.name}\": ${it.message}", it)
++            }
++            // The explicit name wins over the file's metadata.
++            deck.copy(name = spec.name)
++        }
++
++        val config = MatchSeriesConfig(
++            bots = deckLists,
++            gamesPerMatchup = games,
++            seed = seed,
++            agentName = agentName,
++            maxTurns = maxTurns,
++            threads = threads,
++            outDir = outDir,
++            gameTimeout = gameTimeout,
++        )
++
++        println("=== MATCH SERIES: ${deckLists.joinToString(" / ") { "${it.name} (${it.size} cards, ${it.source.name})" }} ===")
++        println("  ${config.plannedGames} games (${config.matchups.size} matchups x $games), agent $agentName, " +
++            "seed $seed, $threads threads, maxTurns $maxTurns, " +
++            "game timeout ${gameTimeout?.inWholeSeconds ?: "off"}s")
++        println("  Output: ${outDir.absolutePath}")
++        println()
++
++        val clock = TimeSource.Monotonic.markNow()
++        MatchSeries.run(config) { n, total, row ->
++            val f = row.split(',')
++            // matchup,game,seat0Bot,seat1Bot,seed,winnerSeat,winnerBot,turns,actions,durationMs,
++            // seat0Life,seat1Life,completed,illegalCount,drawReason,exception,actionStreamHash
++            val summary = if (f[6].isNotEmpty()) "winner ${f[6]}" else "draw (${f[14].substringBefore('(')})"
++            println("  [$n/$total] $row -> $summary  [${clock.elapsedNow().inWholeSeconds}s elapsed]")
++        }
++
++        println()
++        val analysis = MatchSeriesReport.analyze(outDir)
++        println(MatchSeriesReport.table(analysis))
++        println()
++        println("Analysis written to: ${File(outDir, MatchSeriesReport.ANALYSIS).absolutePath}")
++    }
++
++    test("match series: report").config(enabled = reportPath != null) {
++        val dir = File(reportPath!!)
++        val analysis = MatchSeriesReport.analyze(dir)
++        println(MatchSeriesReport.table(analysis))
++        println()
++        println("Analysis written to: ${File(dir, MatchSeriesReport.ANALYSIS).absolutePath}")
++    }
++})
++
++private data class BotSpec(val name: String, val path: String)
+diff --git a/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesReport.kt b/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesReport.kt
+new file mode 100644
+index 000000000..9dc293fce
+--- /dev/null
++++ b/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesReport.kt
+@@ -0,0 +1,301 @@
++package com.wingedsheep.ai.arena
++
++import kotlinx.serialization.json.Json
++import kotlinx.serialization.json.JsonObject
++import kotlinx.serialization.json.jsonObject
++import java.io.File
++
++/**
++ * The analysis half of a match series: reads a run directory — the `results.csv` rows, the
++ * `run.properties` a run writes at startup, and every `games/<name>.jsonl` action log — and answers
++ * the three questions a series run is for:
++ *
++ * 1. **Who won how much** — per-bot games, wins, losses, draws, win rate, averaged over every
++ *    seat and matchup the bot appeared in.
++ * 2. **How the games went** — turns, actions, duration, illegal actions, exceptions, and the
++ *    draw-reason histogram (a `maxTurns`-heavy series says the decks stall each other; a
++ *    `timeout`-heavy one is machine-bound, not deck-bound).
++ * 3. **What the bots actually did** — an action-type histogram across every game log, counted
++ *    from the serialized actions themselves, so a deck's play pattern is readable without
++ *    opening a single log by hand.
++ *
++ * The report works on a killed or partial run: rows are whole games only, and the header says
++ * PARTIAL when the run finished fewer games than it planned. Writes `analysis.json` beside the
++ * results and returns the printable table.
++ */
++object MatchSeriesReport {
++
++    private val json = Json { ignoreUnknownKeys = true }
++
++    const val ANALYSIS = "analysis.json"
++
++    /** One bot's aggregated record over the games it appeared in. */
++    data class BotStats(
++        val name: String,
++        val games: Int,
++        val wins: Int,
++        val losses: Int,
++        val draws: Int,
++        val avgTurns: Double,
++        val avgActions: Double,
++        val avgDurationMs: Long,
++        val illegalActions: Int,
++        val exceptions: Int,
++        val timeouts: Int,
++    ) {
++        /** Wins as a share of games that reached a result; draws count against the bot. */
++        val winRate: Double get() = if (games == 0) 0.0 else wins.toDouble() / games
++    }
++
++    /** The whole analysis of one run directory. */
++    data class Analysis(
++        val dir: File,
++        val partial: Boolean,
++        val plannedGames: Int,
++        val gamesPlayed: Int,
++        val bots: List<BotStats>,
++        val drawReasons: Map<String, Int>,
++        val actionHistogram: Map<String, Int>,
++        val decisionHistogram: Map<String, Int>,
++        val mismatches: List<String>,
++    )
++
++    fun analyze(dir: File): Analysis {
++        val results = if (dir.isDirectory) File(dir, MatchSeries.RESULTS) else dir
++        require(results.isFile) { "No ${MatchSeries.RESULTS} at ${results.path} — not a match-series run directory." }
++        val runDir = results.absoluteFile.parentFile
++        val props = Properties0.load(runDir)
++        val rows = results.readLines().filter { it.isNotBlank() }.drop(1).mapNotNull(::parseRow)
++
++        val planned = props.getProperty("plannedGames")?.toIntOrNull() ?: rows.size
++        val bots = props.getProperty("bots")?.split('|')?.filter { it.isNotEmpty() } ?: emptyList()
++
++        // Per-bot aggregation, keyed by the name in the row (the log is authoritative even if
++        // run.properties is missing or stale).
++        val byBot = LinkedHashMap<String, MutableBotAcc>()
++        fun acc(name: String) = byBot.getOrPut(name) { MutableBotAcc(name) }
++        for (row in rows) {
++            acc(row.seat0Bot).games++
++            acc(row.seat1Bot).games++
++            if (row.winnerBot.isNotEmpty()) acc(row.winnerBot).wins++
++            if (row.winnerBot.isEmpty()) {
++                acc(row.seat0Bot).draws++
++                acc(row.seat1Bot).draws++
++            } else {
++                // The loss belongs to the seat that did not win — not to both.
++                if (row.seat0Bot != row.winnerBot) acc(row.seat0Bot).losses++
++                if (row.seat1Bot != row.winnerBot) acc(row.seat1Bot).losses++
++            }
++            for (seat in listOf(row.seat0Bot to row, row.seat1Bot to row)) {
++                val a = acc(seat.first)
++                a.turns += row.turns
++                a.actions += row.actions
++                a.durationMs += row.durationMs
++                a.illegal += row.illegalCount
++                if (row.exception.isNotEmpty()) a.exceptions++
++                if (row.drawReason.startsWith(TableGameRunner.TIMEOUT_REASON)) a.timeouts++
++            }
++        }
++
++        val drawReasons = rows.groupingBy { row ->
++            row.drawReason.substringBefore('(').ifEmpty { "completed" }
++        }.eachCount().toSortedMap()
++
++        // Action histograms from the game logs — the serialized actions themselves.
++        val actionHistogram = LinkedHashMap<String, Int>()
++        val decisionHistogram = LinkedHashMap<String, Int>()
++        val mismatches = mutableListOf<String>()
++        val gamesDir = File(runDir, MatchSeries.GAMES_DIR)
++        val logFiles = gamesDir.listFiles()?.filter { it.isFile && it.name.endsWith(".jsonl") }
++            ?.sortedBy { it.name } ?: emptyList()
++        for (file in logFiles) {
++            file.forEachLine { line ->
++                if (line.isBlank()) return@forEachLine
++                val obj = runCatching { json.parseToJsonElement(line).jsonObject }.getOrNull()
++                if (obj == null) {
++                    mismatches.add("${file.name}: unparseable log line")
++                    return@forEachLine
++                }
++                when (obj.string("type")) {
++                    "action" -> {
++                        count(obj.objectOrNull("action"), actionHistogram)
++                        count(obj.objectOrNull("decision"), decisionHistogram)
++                    }
++                    "setup", "end", "meta" -> Unit
++                    else -> mismatches.add("${file.name}: unknown log line type " + obj.string("type"))
++                }
++            }
++        }
++
++        val botStats = byBot.values.map { it.toStats() }.sortedByDescending { it.winRate }
++        val analysis = Analysis(
++            dir = runDir,
++            partial = rows.size < planned,
++            plannedGames = planned,
++            gamesPlayed = rows.size,
++            bots = botStats,
++            drawReasons = drawReasons,
++            actionHistogram = actionHistogram.entries.sortedByDescending { it.value }
++                .associate { it.toPair() },
++            decisionHistogram = decisionHistogram.entries.sortedByDescending { it.value }
++                .associate { it.toPair() },
++            mismatches = mismatches,
++        )
++        writeJson(runDir, analysis)
++        return analysis
++    }
++
++    /** The printable table — what the console shows and what a human reads. */
++    fun table(analysis: Analysis): String = buildString {
++        appendLine("=== MATCH SERIES ANALYSIS — ${analysis.dir.name} ===")
++        appendLine(
++            if (analysis.partial) "PARTIAL — ${analysis.gamesPlayed} of ${analysis.plannedGames} planned games finished"
++            else "${analysis.gamesPlayed} games, all planned games finished"
++        )
++        appendLine()
++        appendLine("%-24s %6s %5s %5s %5s %8s %7s %7s %8s %6s".format(
++            "bot", "games", "W", "L", "D", "win%", "avgTurn", "avgAct", "avgSec", "illegal"
++        ))
++        for (b in analysis.bots) {
++            appendLine("%-24s %6d %5d %5d %5d %7.1f%% %7.1f %7.1f %8.1f %6d".format(
++                b.name, b.games, b.wins, b.losses, b.draws, b.winRate * 100,
++                b.avgTurns, b.avgActions, b.avgDurationMs / 1000.0, b.illegalActions
++            ))
++        }
++        if (analysis.drawReasons.isNotEmpty()) {
++            appendLine()
++            appendLine("Draw / end reasons:")
++            analysis.drawReasons.entries.sortedByDescending { it.value }.forEach { (reason, count) ->
++                appendLine("  %4d  %s".format(count, reason))
++            }
++        }
++        if (analysis.actionHistogram.isNotEmpty()) {
++            appendLine()
++            appendLine("Actions across all game logs (top 15):")
++            analysis.actionHistogram.entries.take(15).forEach { (action, count) ->
++                appendLine("  %6d  %s".format(count, action))
++            }
++            if (analysis.decisionHistogram.isNotEmpty()) {
++                appendLine()
++                appendLine("Decisions answered (top 10):")
++                analysis.decisionHistogram.entries.take(10).forEach { (decision, count) ->
++                    appendLine("  %6d  %s".format(count, decision))
++                }
++            }
++        }
++        if (analysis.mismatches.isNotEmpty()) {
++            appendLine()
++            appendLine("Log mismatches (${analysis.mismatches.size}):")
++            analysis.mismatches.take(10).forEach { appendLine("  $it") }
++        }
++    }
++
++    private fun writeJson(dir: File, analysis: Analysis) {
++        val obj = buildString {
++            append("{")
++            append("\"dir\":").append(analysis.dir.path.quoteForJson()).append(",")
++            append("\"partial\":").append(analysis.partial).append(",")
++            append("\"plannedGames\":").append(analysis.plannedGames).append(",")
++            append("\"gamesPlayed\":").append(analysis.gamesPlayed).append(",")
++            append("\"bots\":[")
++            append(analysis.bots.joinToString(",") { b ->
++                "{\"name\":${b.name.quoteForJson()},\"games\":${b.games},\"wins\":${b.wins}," +
++                    "\"losses\":${b.losses},\"draws\":${b.draws},\"winRate\":${b.winRate}," +
++                    "\"avgTurns\":${b.avgTurns},\"avgActions\":${b.avgActions}," +
++                    "\"avgDurationMs\":${b.avgDurationMs},\"illegalActions\":${b.illegalActions}," +
++                    "\"exceptions\":${b.exceptions},\"timeouts\":${b.timeouts}}"
++            })
++            append("],")
++            append("\"drawReasons\":").append(mapToJson(analysis.drawReasons)).append(",")
++            append("\"actionHistogram\":").append(mapToJson(analysis.actionHistogram)).append(",")
++            append("\"decisionHistogram\":").append(mapToJson(analysis.decisionHistogram)).append(",")
++            append("\"mismatches\":[").append(
++                analysis.mismatches.joinToString(",") { it.quoteForJson() }
++            ).append("]")
++            append("}")
++        }
++        File(dir, MatchSeriesReport.ANALYSIS).writeText(obj)
++    }
++
++    private fun mapToJson(map: Map<String, Int>): String =
++        map.entries.joinToString(",", "{", "}") { "${it.key.quoteForJson()}:${it.value}" }
++
++    // ── results.csv rows ────────────────────────────────────────────────────────
++
++    private data class Row(
++        val matchup: String, val game: Int,
++        val seat0Bot: String, val seat1Bot: String,
++        val seed: Long, val winnerSeat: Int?, val winnerBot: String,
++        val turns: Int, val actions: Int, val durationMs: Long,
++        val seat0Life: Int, val seat1Life: Int,
++        val completed: Boolean, val illegalCount: Int,
++        val drawReason: String, val exception: String, val actionStreamHash: String,
++    )
++
++    private fun parseRow(line: String): Row? = runCatching {
++        val f = line.split(',')
++        require(f.size == MatchSeries.HEADER.split(',').size) { "expected ${MatchSeries.HEADER.split(',').size} columns, got ${f.size}" }
++        Row(
++            matchup = f[0], game = f[1].toInt(),
++            seat0Bot = f[2], seat1Bot = f[3],
++            seed = f[4].toLong(), winnerSeat = f[5].toIntOrNull(), winnerBot = f[6],
++            turns = f[7].toInt(), actions = f[8].toInt(), durationMs = f[9].toLong(),
++            seat0Life = f[10].toIntOrNull() ?: 0, seat1Life = f[11].toIntOrNull() ?: 0,
++            completed = f[12].toBooleanStrict(), illegalCount = f[13].toInt(),
++            drawReason = f[14], exception = f[15], actionStreamHash = f[16],
++        )
++    }.getOrNull()
++
++    private class MutableBotAcc(val name: String) {
++        var games = 0; var wins = 0; var losses = 0; var draws = 0
++        var turns = 0L; var actions = 0L; var durationMs = 0L
++        var illegal = 0; var exceptions = 0; var timeouts = 0
++        fun toStats() = BotStats(
++            name = name, games = games, wins = wins, losses = losses, draws = draws,
++            avgTurns = if (games == 0) 0.0 else turns.toDouble() / games,
++            avgActions = if (games == 0) 0.0 else actions.toDouble() / games,
++            avgDurationMs = if (games == 0) 0L else durationMs / games,
++            illegalActions = illegal, exceptions = exceptions, timeouts = timeouts,
++        )
++    }
++
++    // ── small helpers ───────────────────────────────────────────────────────────
++
++    private fun JsonObject.string(key: String): String =
++        (this[key] as? kotlinx.serialization.json.JsonPrimitive)?.content ?: ""
++
++    private fun JsonObject.objectOrNull(key: String): JsonObject? = this[key] as? JsonObject
++
++    /** The action/decision kind a serialized engine object identifies by: its polymorphic "type". */
++    private fun count(obj: JsonObject?, histogram: MutableMap<String, Int>) {
++        if (obj == null) return
++        val type = obj.string("type").ifEmpty { "<unknown>" }
++        histogram[type] = (histogram[type] ?: 0) + 1
++    }
++
++    private object Properties0 {
++        fun load(dir: File): java.util.Properties {
++            val props = java.util.Properties()
++            val meta = File(dir, MatchSeries.META)
++            if (meta.isFile) meta.inputStream().use { props.load(it) }
++            return props
++        }
++    }
++
++    private fun String.quoteForJson(): String =
++        buildString {
++            append('"')
++            for (c in this@quoteForJson) {
++                when {
++                    c == '"' -> append("\\\"")
++                    c == '\\' -> append("\\\\")
++                    c == '\n' -> append("\\n")
++                    c == '\r' -> append("\\r")
++                    c == '\t' -> append("\\t")
++                    c < ' ' -> append("\\u%04x".format(c.code))
++                    else -> append(c)
++                }
++            }
++            append('"')
++        }
++}
+diff --git a/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesTest.kt b/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesTest.kt
+new file mode 100644
+index 000000000..a0d1027ae
+--- /dev/null
++++ b/ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesTest.kt
+@@ -0,0 +1,188 @@
++package com.wingedsheep.ai.arena
++
++import com.wingedsheep.mtg.sets.MtgSetCatalog
++import io.kotest.assertions.withClue
++import io.kotest.core.spec.style.FunSpec
++import io.kotest.matchers.shouldBe
++import kotlinx.serialization.json.Json
++import kotlinx.serialization.json.jsonObject
++import java.io.File
++import java.nio.file.Files
++import kotlin.time.Duration.Companion.minutes
++
++/**
++ * The match series' two promises, end to end on real games:
++ *
++ * 1. **Reproducible** — the same config replays the same games: every action log byte-identical
++ *    and every results row identical but for its wall-clock duration. This is the guarantee the
++ *    `actionStreamHash` in every row lets a user check on their own runs, pinned here so no
++ *    change to the loop, the AI wiring, or the log writer can silently break it.
++ * 2. **Analyzable** — the report reads a run directory back into per-bot records that agree with
++ *    the rows they came from.
++ *
++ * Portal cards and the v0 agent keep it in the always-on suite: cheap games, no rollouts.
++ */
++class MatchSeriesTest : FunSpec({
++
++    val registry = lazy { harnessRegistry(MtgSetCatalog.all) }
++    val json = Json { ignoreUnknownKeys = true }
++
++    /** Two deck files in one shared directory, so two runs log the same deck paths. */
++    val deckDir: File by lazy {
++        val dir = Files.createTempDirectory("match-series-decks").toFile()
++        val set = MtgSetCatalog.requireByCode("POR")
++        val nonBasic = set.cards.filter { !it.typeLine.isBasicLand }.map { it.name }.distinct()
++        require(nonBasic.size >= 16) { "POR should offer at least 16 non-basic cards, got ${nonBasic.size}" }
++        fun deckFile(name: String, cards: List<String>, land: String): File {
++            val counts = StringBuilder("[metadata]\nName=$name\n[Main]\n")
++            cards.forEach { counts.append("2 $it\n") }
++            counts.append("8 $land\n")
++            dir.resolve("$name.dck").writeText(counts.toString())
++            return dir.resolve("$name.dck")
++        }
++        val land = listOf("Forest", "Island", "Plains", "Mountain", "Swamp")
++            .first { registry.value.hasCard(it) }
++        val secondLand = listOf("Island", "Forest", "Swamp", "Mountain", "Plains")
++            .first { registry.value.hasCard(it) && it != land }
++        deckFile("aggro", nonBasic.take(8), land)
++        deckFile("control", nonBasic.drop(8).take(8), secondLand)
++        dir
++    }
++
++    fun config(outDir: File, seed: Long) = MatchSeriesConfig(
++        bots = deckDir.listFiles()?.filter { it.extension == "dck" }!!
++            .sortedBy { it.name }
++            .map { DeckFiles.load(registry.value, it) },
++        gamesPerMatchup = 2,
++        seed = seed,
++        agentName = "v0",
++        // Enough turns for the 24-card decks to actually run each other out — a series where
++        // every game is a maxTurns draw would compare logs but never exercise win attribution.
++        maxTurns = 25,
++        threads = 1,
++        outDir = outDir,
++        gameTimeout = null,
++    )
++
++    fun runDir(name: String): File = Files.createTempDirectory(name).toFile()
++
++    test("matchups and seed derivation are stable for any bot count").config(timeout = 1.minutes) {
++        fun cfg(botCount: Int) = MatchSeriesConfig(
++            bots = List(botCount) { i ->
++                DeckList("bot$i", File("bot$i.dck"), mapOf("Forest" to 1), emptyMap())
++            },
++            gamesPerMatchup = 3,
++            seed = 5,
++            agentName = "v0",
++            maxTurns = 1,
++            threads = 1,
++            outDir = File("build/unused"),
++            gameTimeout = null,
++        )
++        // One bot plays itself; every larger field is a full round robin, in supply order.
++        cfg(1).matchups shouldBe listOf(0 to 0)
++        cfg(2).matchups shouldBe listOf(0 to 1)
++        cfg(3).matchups shouldBe listOf(0 to 1, 0 to 2, 1 to 2)
++        cfg(4).matchups shouldBe listOf(0 to 1, 0 to 2, 0 to 3, 1 to 2, 1 to 3, 2 to 3)
++        cfg(3).plannedGames shouldBe 9
++
++        // No two games of one series share a seed.
++        val seeds = (0 until 4).flatMap { i ->
++            (0 until 4).flatMap { j -> (0 until 3).map { g -> MatchSeriesConfig.seedFor(5, i, j, g) } }
++        }
++        seeds.distinct().size shouldBe seeds.size
++        // The same config derives the same seeds — the rerun needs nothing but the same flags.
++        MatchSeriesConfig.seedFor(5, 2, 3, 1) shouldBe MatchSeriesConfig.seedFor(5, 2, 3, 1)
++    }
++
++    test("the same seed replays the same games — logs byte-identical, rows identical but for duration").config(
++        timeout = 30.minutes,
++    ) {
++        val dirA = runDir("match-series-a")
++        val dirB = runDir("match-series-b")
++        MatchSeries.run(config(dirA, seed = 777L), registry = registry.value)
++        MatchSeries.run(config(dirB, seed = 777L), registry = registry.value)
++
++        val logsA = File(dirA, MatchSeries.GAMES_DIR).listFiles()!!.sortedBy { it.name }
++        val logsB = File(dirB, MatchSeries.GAMES_DIR).listFiles()!!.sortedBy { it.name }
++        logsA.map { it.name } shouldBe logsB.map { it.name }
++        (logsA.isNotEmpty()) shouldBe true
++        for ((a, b) in logsA.zip(logsB)) {
++            withClue("log ${a.name}") { a.readText() shouldBe b.readText() }
++        }
++
++        val rowsA = File(dirA, MatchSeries.RESULTS).readLines().filter { it.isNotBlank() }
++        val rowsB = File(dirB, MatchSeries.RESULTS).readLines().filter { it.isNotBlank() }
++        rowsA.size shouldBe rowsB.size
++        // Column 9 is durationMs — the only field allowed to differ between two runs.
++        fun withoutDuration(rows: List<String>) =
++            rows.drop(1).map { it.split(',').toMutableList().also { f -> f.removeAt(9) }.joinToString(",") }
++        withoutDuration(rowsA) shouldBe withoutDuration(rowsB)
++
++        // And the logs really are action logs, not empty shells.
++        val lines = logsA.first().readLines().filter { it.isNotBlank() }
++        json.parseToJsonElement(lines.first()).jsonObject["type"].toString() shouldBe "\"meta\""
++        json.parseToJsonElement(lines.last()).jsonObject["type"].toString() shouldBe "\"end\""
++        val actions = lines.count { line ->
++            runCatching {
++                json.parseToJsonElement(line).jsonObject["type"].toString() == "\"action\""
++            }.getOrDefault(false)
++        }
++        (actions > 0) shouldBe true
++    }
++
++    test("a different seed plays different games").config(timeout = 30.minutes) {
++        val dirA = runDir("match-series-seed-a")
++        val dirC = runDir("match-series-seed-c")
++        MatchSeries.run(config(dirA, seed = 1L), registry = registry.value)
++        MatchSeries.run(config(dirC, seed = 2L), registry = registry.value)
++
++        fun hashes(dir: File) = File(dir, MatchSeries.RESULTS).readLines()
++            .drop(1).map { it.split(',')[16] }
++        val hA = hashes(dirA)
++        val hC = hashes(dirC)
++        (hA.isNotEmpty()) shouldBe true
++        withClue("two seeds should not replay the same games: $hA vs $hC") {
++            hA.zip(hC).any { (a, c) -> a != c } shouldBe true
++        }
++    }
++
++    test("the report reads a run back into per-bot records that agree with its rows").config(
++        timeout = 10.minutes,
++    ) {
++        val dir = runDir("match-series-report")
++        MatchSeries.run(config(dir, seed = 99L), registry = registry.value)
++
++        val analysis = MatchSeriesReport.analyze(dir)
++        analysis.gamesPlayed shouldBe 2
++        analysis.partial shouldBe false
++        analysis.bots.size shouldBe 2
++        for (bot in analysis.bots) {
++            withClue("bot ${bot.name}") {
++                bot.games shouldBe 2
++                bot.wins + bot.losses + bot.draws shouldBe bot.games
++            }
++        }
++        // Every game is a win for one bot and a loss for the other, or a draw for both:
++        // sum(wins) and sum(losses) each count decided games once, sum(draws) counts drawn
++        // games twice.
++        val drawnGames = analysis.bots.sumOf { it.draws } / 2
++        analysis.bots.sumOf { it.wins } + drawnGames shouldBe analysis.gamesPlayed
++        analysis.bots.sumOf { it.losses } shouldBe analysis.gamesPlayed - drawnGames
++        // These decks run each other out well inside the cap — if they ever stop doing so, the
++        // win/loss attribution above would only be tested against draws, and this says so loudly.
++        (analysis.bots.sumOf { it.wins } > 0) shouldBe true
++        (analysis.actionHistogram.isNotEmpty()) shouldBe true
++        analysis.mismatches shouldBe emptyList<String>()
++
++        val analysisFile = File(dir, MatchSeriesReport.ANALYSIS)
++        analysisFile.isFile shouldBe true
++        val parsed = json.parseToJsonElement(analysisFile.readText()).jsonObject
++        parsed["gamesPlayed"].toString() shouldBe "2"
++
++        // The printable table names both bots and carries the win-rate column.
++        val table = MatchSeriesReport.table(analysis)
++        table.contains("win%") shouldBe true
++        analysis.bots.forEach { bot -> table.contains(bot.name) shouldBe true }
++    }
++})
+diff --git a/ai/src/test/kotlin/com/wingedsheep/ai/arena/TableGameRunner.kt b/ai/src/test/kotlin/com/wingedsheep/ai/arena/TableGameRunner.kt
+index 43c6b3d85..b3c235ca8 100644
+--- a/ai/src/test/kotlin/com/wingedsheep/ai/arena/TableGameRunner.kt
++++ b/ai/src/test/kotlin/com/wingedsheep/ai/arena/TableGameRunner.kt
+@@ -8,6 +8,8 @@ import com.wingedsheep.engine.core.PlayerConfig
+ import com.wingedsheep.engine.core.SubmitDecision
+ import com.wingedsheep.engine.core.DecisionResponse
+ import com.wingedsheep.engine.core.GameAction
++import com.wingedsheep.engine.core.GameEvent
++import com.wingedsheep.engine.core.PendingDecision
+ import com.wingedsheep.engine.core.CastSpell
+ import com.wingedsheep.engine.core.ActivateAbility
+ import com.wingedsheep.engine.legalactions.LegalActionEnumerator
+@@ -129,12 +131,39 @@ data class TableGameOutcome(
+     fun seatWon(seat: Int): Boolean = winnerTeam != null && setup.teamOfSeat[seat] == winnerTeam
+ }
+ 
++/**
++ * One action or decision after the processor has run it — the whole outcome, so a log sink can
++ * record what was proposed, what the engine made of it, and what happened as a result, in one line.
++ *
++ * [action] and [decision] are mutually exclusive: exactly one is null. [response] is the AI's
++ * answer when [decision] is set. [error] is the processor's rejection message when the action was
++ * illegal (the runner then recovers with a safe fallback and reports the fallback through a second
++ * [ProcessedAction]). [events] are the engine's response to the action, and [turn]/[step] are read
++ * from the state the action was taken **in**.
++ */
++data class ProcessedAction(
++    val seat: Int,
++    val turn: Int,
++    val step: String,
++    val action: GameAction?,
++    val decision: PendingDecision?,
++    val response: DecisionResponse?,
++    val error: String?,
++    val events: List<GameEvent>,
++)
++
+ /** Optional offline observer. The production/ordinary arena path passes null and allocates nothing. */
+ interface ArenaTrainingObserver {
+     fun gameStarted(state: GameState, seats: List<EntityId>) {}
+     fun quietRoot(state: GameState, actingPlayer: EntityId) {}
+     fun action(action: GameAction) {}
+     fun decision(playerId: EntityId, response: DecisionResponse) {}
++
++    /** The events of game setup — shuffles, opening draws — before the first turn. Default no-op. */
++    fun initialized(events: List<GameEvent>) {}
++
++    /** Every processed action and decision, with its outcome. Default no-op. */
++    fun processed(processed: ProcessedAction) {}
+ }
+ 
+ /**
+@@ -250,6 +279,7 @@ object TableGameRunner {
+ 
+         var state: GameState = processor.beginGame(init.state, init.events).state
+         trainingObserver?.gameStarted(state, seatIds)
++        trainingObserver?.initialized(init.events)
+         var actionCount = 0
+         val illegalActions = mutableMapOf<String, Int>()
+         var lastActivePlayer: EntityId? = null
+@@ -294,6 +324,18 @@ object TableGameRunner {
+                         trainingObserver?.decision(decision.playerId, response)
+                         record("D$actionCount|${seatOf(decision.playerId)}|${decision::class.simpleName}|$response\n")
+                         val r = processor.process(state, SubmitDecision(decision.playerId, response)).result
++                        trainingObserver?.processed(
++                            ProcessedAction(
++                                seat = seatOf(decision.playerId),
++                                turn = state.turnNumber,
++                                step = state.step.name,
++                                action = null,
++                                decision = decision,
++                                response = response,
++                                error = r.error,
++                                events = r.events,
++                            )
++                        )
+                         if (r.error != null) {
+                             drawReason = "decisionError(${r.error})"
+                             break
+@@ -320,6 +362,18 @@ object TableGameRunner {
+                     trainingObserver?.action(action)
+                     record("A$actionCount|${seatOf(priorityPlayer)}|${state.step.name}|$action\n")
+                     val r = processor.process(state, action).result
++                    trainingObserver?.processed(
++                        ProcessedAction(
++                            seat = seatOf(priorityPlayer),
++                            turn = state.turnNumber,
++                            step = state.step.name,
++                            action = action,
++                            decision = null,
++                            response = null,
++                            error = r.error,
++                            events = r.events,
++                        )
++                    )
+                     val next = if (r.error != null) {
+                         val subjectId = when (action) {
+                             is CastSpell -> action.cardId
+@@ -329,9 +383,20 @@ object TableGameRunner {
+                         val subject = subjectId?.let { state.getEntity(it)?.get<com.wingedsheep.engine.state.components.identity.CardComponent>()?.name }
+                         val key = "${action::class.simpleName}${subject?.let { "[$it]" }.orEmpty()}: ${r.error}"
+                         illegalActions[key] = (illegalActions[key] ?: 0) + 1
+-                        val fallback = processor
+-                            .process(state, safeFallbackAction(state, priorityPlayer, enumerator))
+-                            .result
++                        val fallbackAction = safeFallbackAction(state, priorityPlayer, enumerator)
++                        val fallback = processor.process(state, fallbackAction).result
++                        trainingObserver?.processed(
++                            ProcessedAction(
++                                seat = seatOf(priorityPlayer),
++                                turn = state.turnNumber,
++                                step = state.step.name,
++                                action = fallbackAction,
++                                decision = null,
++                                response = null,
++                                error = fallback.error,
++                                events = fallback.events,
++                            )
++                        )
+                         if (fallback.error != null) {
+                             drawReason = "error(${r.error}; fallback: ${fallback.error})"
+                             null
+diff --git a/buildSrc/src/main/kotlin/kotlin-jvm.gradle.kts b/buildSrc/src/main/kotlin/kotlin-jvm.gradle.kts
+index 4d92858db..7b84a235e 100644
+--- a/buildSrc/src/main/kotlin/kotlin-jvm.gradle.kts
++++ b/buildSrc/src/main/kotlin/kotlin-jvm.gradle.kts
+@@ -65,6 +65,11 @@ tasks.withType<Test>().configureEach {
+         "arenaGames", "arenaSeed", "arenaSet", "arenaMaxTurns", "arenaThreads", "arenaGameTimeoutSec",
+         "arenaReport",
+         "gameLog", "gameLogGames", "gameLogSeed", "gameLogAgent", "gameLogSeats", "gameLogAttackMode", "gameLogDir",
++        // Match series (`just match-series` / `just match-series-report`):
++        // deck-file bot-vs-bot series with per-action logs (ai/.../arena/MatchSeriesBenchmark).
++        "matchSeries", "matchSeriesBots", "matchSeriesGames", "matchSeriesSeed", "matchSeriesAgent",
++        "matchSeriesMaxTurns", "matchSeriesThreads", "matchSeriesDir", "matchSeriesGameTimeoutSec",
++        "matchSeriesReport",
+         // game-server's ReplayLogExport (`just ai-replay-logs`): server replays → AI-review logs.
+         "replayLog", "replayLogDir",
+         // `just ai-reading-audit`: the AI card-reading audit (ai/.../audit/AiReadingAuditBenchmark);
+diff --git a/docs/ai/match-series.md b/docs/ai/match-series.md
+new file mode 100644
+index 000000000..0ef587a52
+--- /dev/null
++++ b/docs/ai/match-series.md
+@@ -0,0 +1,97 @@
++# Match Series — Bot-vs-Bot Games From Deck Files
++
++`just match-series` plays a configurable number of games between bots, where each bot **is a deck
++file**: a Forge `.dck` or a JSON decklist supplied per bot. Every action in every game is logged,
++every run is reproducible from its seed, and every finished (or killed) run is analyzable after
++the fact.
++
++```bash
++# One .dck and one .json deck, 10 games, seats swapped (positional: BOTS GAMES SEED)
++just match-series "aggro=deck_database/dck/3Tjs.dck,control=deck_database/json/8aYz.json" 10 7
++
++# Three bots: every pair plays GAMES games (3 matchups x GAMES total)
++just match-series "a=d1.dck,b=d2.dck,c=d3.json" 6
++
++# Read a run back — win rates, game length, draw reasons, action histogram
++just match-series-report ai/build/match-series
++```
++
++Both entry points are `MatchSeriesBenchmark` (`ai/src/test/.../arena/`); the `just` recipes map
++flags onto the system properties documented in its KDoc. Beyond `GAMES` and `SEED`, the recipe
++takes `AGENT` (any arena agent; `live` by default — the profile real players face), `OUT` (run
++directory, default `ai/build/match-series`), `MAX_TURNS`, `THREADS` (concurrent games), and
++`TIMEOUT_SEC` (per-game wall-clock cap, 0 to disable).
++
++## Deck files
++
++| Shape | Example |
++|---|---|
++| Forge `.dck` | `[metadata]` / `[Main]` / `[Side]` sections, `4 Card Name` lines |
++| Moxfield `.json` | `{"name": ..., "cards": [{"name": ..., "quantity": N}], "sideboard": [...]}` |
++| Server `.json` | `{"name": ..., "mainboard": {"Name": N}, "sideboard": {...}}` |
++| Flat `.json` | `{"Name": N, ...}` |
++
++The bot's name is the `name=path` prefix, else the file's `Name=` metadata, else the file name.
++Names must be unique. Every card name is validated against the full card catalog **before the
++first game** — a deck naming a card the engine does not implement is a configuration error that
++fails the run with the offenders listed, never a lost result mid-series.
++
++## What a run writes
++
++Into `matchSeriesDir` (default `ai/build/match-series`):
++
++- `run.properties` — the whole config, written before the first game.
++- `results.csv` — one row per finished game, appended and flushed as games complete: matchup,
++  seat bots, seed, winner, turns, actions, duration, life totals, illegal-action count, draw
++  reason, exception, and the game's `actionStreamHash`. A killed run keeps every game it
++  finished; the report says PARTIAL when fewer games than planned are present.
++- `games/game-<matchup>-<g>.jsonl` — the full action log, one JSON object per line:
++  - `meta` — seed, both deck files and lists, agent, caps;
++  - `setup` — the engine's initialization events (shuffles, opening draws);
++  - `action` — every processed action **and** decision: the serialized `GameAction` or
++    `PendingDecision`, the AI's `DecisionResponse`, the processor's verdict (`error`), and the
++    engine's response events;
++  - `end` — winner, turns, actions, life, draw reason, illegal actions, `actionStreamHash`.
++- `analysis.json` — written by the report (see below).
++
++## Reproducibility
++
++The same config replays the same games. Three things make that true, and `MatchSeriesTest` pins
++them byte-for-byte (same seed → identical logs; different seed → different games):
++
++1. **The engine's randomness is seeded.** `GameConfig.seed` drives turn order, library shuffles,
++   coin flips, and every "at random" choice. Game seeds derive from the series seed by a fixed
++   formula, so a rerun needs nothing but the same flags.
++2. **The AI does not read a clock.** Rollout seeds derive from the root state
++   (`RolloutCandidateEvaluator`), the same property the arena's thread-count invariance rests on.
++3. **Mulligans are skipped** (as everywhere in the arena harness), so no decision depends on
++   information the seat order chose.
++
++The one exception is `TIMEOUT_SEC`: a game ended by its wall-clock cap depends on machine load
++and is **not** reproducible from its seed. The default cap is 900s so one runaway game cannot
++hold a run hostage; every capped game is a `timeout(...)` draw, counted in its row and in the
++report. Pass `TIMEOUT_SEC=0` for a strictly reproducible run.
++
++The `actionStreamHash` on every row is a SHA-256 over the game's action/decision stream — compare
++two runs' hashes to confirm they replayed the same games without diffing whole logs.
++
++## Analysis
++
++`just match-series-report DIR` reads `results.csv` + the game logs and writes `analysis.json`
++beside them, printing:
++
++- a per-bot table — games, W/L/D, win rate, average turns/actions/duration, illegal actions;
++- the draw/end-reason histogram (a `maxTurns`-heavy series says the decks stall each other;
++  a `timeout`-heavy one is machine-bound, not deck-bound);
++- an action-type histogram counted from the serialized actions themselves, plus the decisions
++  answered — a deck's play pattern without opening a single log by hand.
++
++Win rate counts draws against the bot (`wins / games`), the conservative reading.
++
++## Relationship to the arena
++
++The series runs on `TableGameRunner` — the arena's single game loop — so stuck detection, draw
++taxonomy, and illegal-action recovery are the ones every other harness has vetted. Where the
++arena compares **agents** over generated sealed pools, the match series compares **decks** over
++supplied files; where the arena reports win shares with confidence intervals, the series reports
++raw per-bot records plus the action logs behind them.
+diff --git a/justfile b/justfile
+index 6c9cf5967..f467bb2c5 100644
+--- a/justfile
++++ b/justfile
+@@ -199,6 +199,36 @@ ai-replay-logs DIR:
+     scripts/gradle-locked :game-server:test --tests "*.ReplayLogExport" -Dbenchmark=true -DreplayLog=true \
+         -DreplayLogDir="$(cd "{{DIR}}" && pwd)"
+ 
++# Bot-vs-bot match series: one .dck/.json deck file per bot, a configurable number of games per
++# bot pair, every action logged. BOTS is a comma-separated list of name=path specs (name optional —
++# it defaults to the file's Name metadata or the file name); every pair plays GAMES games with
++# seats swapped on odd games, so a 3-bot series is 3 matchups x GAMES. The same SEED replays the
++# same games exactly: engine randomness is seeded, AI rollout seeds derive from the board, and the
++# per-game action logs carry no wall-clock data — `MatchSeriesTest` pins that byte-for-byte.
++# Each game writes games/game-*.jsonl (every action, decision response, and engine event) plus a
++# results.csv row appended as it finishes; a killed run keeps what it finished.
++# e.g. just match-series "aggro=decks/aggro.dck,control=decks/control.json" 10 7
++#      (positional: BOTS GAMES SEED — then AGENT OUT MAX_TURNS THREADS TIMEOUT_SEC in order)
++[group: 'ai']
++match-series BOTS GAMES="4" SEED="20260101" AGENT="live" OUT="ai/build/match-series" MAX_TURNS="50" THREADS="8" TIMEOUT_SEC="900":
++    scripts/gradle-locked :ai:test --tests "*.MatchSeriesBenchmark" -Dbenchmark=true -DmatchSeries=true \
++        -DmatchSeriesBots={{BOTS}} -DmatchSeriesGames={{GAMES}} -DmatchSeriesSeed={{SEED}} \
++        -DmatchSeriesAgent={{AGENT}} -DmatchSeriesMaxTurns={{MAX_TURNS}} -DmatchSeriesThreads={{THREADS}} \
++        -DmatchSeriesGameTimeoutSec={{TIMEOUT_SEC}} -DmatchSeriesDir={{justfile_directory()}}/{{OUT}}
++
++# Analyse a match-series run directory (finished or killed): per-bot win rates, game length,
++# draw reasons, and an action histogram read back from the game logs. Writes analysis.json beside
++# the results and prints the table.
++[group: 'ai']
++match-series-report DIR:
++    scripts/gradle-locked :ai:test --tests "*.MatchSeriesBenchmark" -Dbenchmark=true \
++        -DmatchSeriesReport="$(cd "{{invocation_directory()}}" && realpath "{{DIR}}")"
++
++# The match-series machinery's own tests: deck-file parsing and the reproducibility guarantee.
++[group: 'ai']
++test-match-series:
++    scripts/gradle-locked :ai:test --tests "*.DeckFilesTest" --tests "*.MatchSeriesTest"
++
+ # Which cards can't the AI read? Runs the AI's static card readers (target polarity, card intent,
+ # combat reach, end-of-turn timing, escalate pickers) over every card in the corpus and groups what
+ # they miss by SDK effect type. Writes ai/build/reports/ai-reading-audit/{report.md,summary.tsv,cards.tsv}.
+-- 
+2.56.1
+

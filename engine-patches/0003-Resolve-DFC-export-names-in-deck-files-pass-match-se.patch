@@ -1,0 +1,154 @@
+From 72b6102a3eabac88e286e27bae0b3b2205be05f1 Mon Sep 17 00:00:00 2001
+From: Chance Nelson <git@chancen.xyz>
+Date: Sun, 6 Dec 2026 10:15:11 -0700
+Subject: [PATCH 3/5] Resolve DFC export names in deck files; pass match-series
+ OUT through as-is
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Deck exports (Moxfield, Forge) name double-faced cards "Front // Back"; the
+registry knows the definition under one face. DeckFiles now resolves each entry
+full-name-then-any-face (the rule tools/argentum_coverage.py matches by) and
+sums entries that resolve together, so real export files load as-is.
+
+The just recipes joined justfile_directory() onto OUT, which mangled absolute
+paths — tools/deck_ga.py in mtg-bot passes absolute run directories. OUT is now
+passed through: relative still resolves under :ai (default lands in
+ai/build/match-series), absolute lands exactly where pointed.
+---
+ .../com/wingedsheep/ai/arena/DeckFiles.kt     | 27 ++++++++++++++++++-
+ .../com/wingedsheep/ai/arena/DeckFilesTest.kt | 17 ++++++++++++
+ docs/ai/match-series.md                       |  6 +++--
+ justfile                                      | 12 +++++----
+ 4 files changed, 54 insertions(+), 8 deletions(-)
+
+diff --git a/ai/src/test/kotlin/com/wingedsheep/ai/arena/DeckFiles.kt b/ai/src/test/kotlin/com/wingedsheep/ai/arena/DeckFiles.kt
+index 884a24f4c..2af526b8c 100644
+--- a/ai/src/test/kotlin/com/wingedsheep/ai/arena/DeckFiles.kt
++++ b/ai/src/test/kotlin/com/wingedsheep/ai/arena/DeckFiles.kt
+@@ -86,12 +86,37 @@ object DeckFiles {
+             parseDck(text)
+         }
+         val name = parsed.name?.takeIf { it.isNotBlank() } ?: file.nameWithoutExtension
+-        val deck = DeckList(name = name, source = file, mainboard = parsed.main, sideboard = parsed.side)
++        val deck = DeckList(
++            name = name,
++            source = file,
++            mainboard = resolveNames(registry, parsed.main),
++            sideboard = resolveNames(registry, parsed.side),
++        )
+         require(deck.mainboard.isNotEmpty()) { "${file.name}: deck has no mainboard cards." }
+         validate(registry, deck)
+         return deck
+     }
+ 
++    /**
++     * Printed deck exports name double-faced cards "Questing Druid // Seek the Beast"; the
++     * registry knows the definition under one of its faces. Resolve each entry the way
++     * tools/argentum_coverage.py matches printed cards — full name first, then any face —
++     * and sum entries that resolve to the same card. An unresolvable name passes through
++     * and [validate] reports it.
++     */
++    private fun resolveNames(registry: CardRegistry, counts: Map<String, Int>): Map<String, Int> {
++        val out = linkedMapOf<String, Int>()
++        for ((card, count) in counts) {
++            val resolved = when {
++                registry.hasCard(card) -> card
++                "//" in card -> card.split("//").map { it.trim() }.firstOrNull { registry.hasCard(it) } ?: card
++                else -> card
++            }
++            out[resolved] = (out[resolved] ?: 0) + count
++        }
++        return out
++    }
++
+     /** Every mainboard and sideboard name must exist in the registry the games run on. */
+     fun validate(registry: CardRegistry, deck: DeckList) {
+         val unknown = (deck.mainboard.keys + deck.sideboard.keys)
+diff --git a/ai/src/test/kotlin/com/wingedsheep/ai/arena/DeckFilesTest.kt b/ai/src/test/kotlin/com/wingedsheep/ai/arena/DeckFilesTest.kt
+index 461019382..7ae00d0fe 100644
+--- a/ai/src/test/kotlin/com/wingedsheep/ai/arena/DeckFilesTest.kt
++++ b/ai/src/test/kotlin/com/wingedsheep/ai/arena/DeckFilesTest.kt
+@@ -91,6 +91,23 @@ class DeckFilesTest : FunSpec({
+         deck.mainboard["Mountain"] shouldBe 20
+     }
+ 
++    test("DFC export names resolve to the registered face, and merge with it") {
++        // "Questing Druid" is a declared double-faced card; exports name it "Front // Back".
++        val file = tempFile(
++            "dfc.dck",
++            """
++            [Main]
++            4 Questing Druid // Seek the Beast
++            2 Questing Druid
++            4 Forest
++            """.trimIndent(),
++        )
++        val deck = DeckFiles.load(catalogRegistry.value, file)
++        deck.mainboard["Questing Druid"] shouldBe 6 // the export name and the face name merge
++        deck.mainboard.containsKey("Questing Druid // Seek the Beast") shouldBe false
++        deck.mainboard["Forest"] shouldBe 4
++    }
++
+     test("A card the engine does not implement fails the load, naming every offender") {
+         val file = tempFile(
+             "broken.dck",
+diff --git a/docs/ai/match-series.md b/docs/ai/match-series.md
+index cc411f2c4..4e5ebd7c0 100644
+--- a/docs/ai/match-series.md
++++ b/docs/ai/match-series.md
+@@ -34,8 +34,10 @@ records `mode=vs-pool` plus the pool names and paths.
+ Both entry points are `MatchSeriesBenchmark` (`ai/src/test/.../arena/`); the `just` recipes map
+ flags onto the system properties documented in its KDoc. Beyond `GAMES` and `SEED`, the recipe
+ takes `AGENT` (any arena agent; `live` by default — the profile real players face), `OUT` (run
+-directory, default `ai/build/match-series`), `MAX_TURNS`, `THREADS` (concurrent games), and
+-`TIMEOUT_SEC` (per-game wall-clock cap, 0 to disable).
++directory; relative paths resolve under `:ai`, so the default lands in `ai/build/match-series`;
++an absolute path is passed through as-is — `tools/deck_ga.py` in mtg-bot relies on that),
++`MAX_TURNS`, `THREADS` (concurrent games), and `TIMEOUT_SEC` (per-game wall-clock cap, 0 to
++disable).
+ 
+ ## Deck files
+ 
+diff --git a/justfile b/justfile
+index b09d0818a..ed1f2fbf5 100644
+--- a/justfile
++++ b/justfile
+@@ -208,13 +208,15 @@ ai-replay-logs DIR:
+ # Each game writes games/game-*.jsonl (every action, decision response, and engine event) plus a
+ # results.csv row appended as it finishes; a killed run keeps what it finished.
+ # e.g. just match-series "aggro=decks/aggro.dck,control=decks/control.json" 10 7
+-#      (positional: BOTS GAMES SEED — then AGENT OUT MAX_TURNS THREADS TIMEOUT_SEC in order)
++#      (positional: BOTS GAMES SEED — then AGENT OUT MAX_TURNS THREADS TIMEOUT_SEC in order.
++#       OUT is passed through as-is: relative paths resolve under :ai (ai/), so the default
++#       lands in ai/build/match-series; an absolute path lands exactly where you point it.)
+ [group: 'ai']
+-match-series BOTS GAMES="4" SEED="20260101" AGENT="live" OUT="ai/build/match-series" MAX_TURNS="50" THREADS="8" TIMEOUT_SEC="900":
++match-series BOTS GAMES="4" SEED="20260101" AGENT="live" OUT="build/match-series" MAX_TURNS="50" THREADS="8" TIMEOUT_SEC="900":
+     scripts/gradle-locked :ai:test --tests "*.MatchSeriesBenchmark" -Dbenchmark=true -DmatchSeries=true \
+         -DmatchSeriesBots={{BOTS}} -DmatchSeriesGames={{GAMES}} -DmatchSeriesSeed={{SEED}} \
+         -DmatchSeriesAgent={{AGENT}} -DmatchSeriesMaxTurns={{MAX_TURNS}} -DmatchSeriesThreads={{THREADS}} \
+-        -DmatchSeriesGameTimeoutSec={{TIMEOUT_SEC}} -DmatchSeriesDir={{justfile_directory()}}/{{OUT}}
++        -DmatchSeriesGameTimeoutSec={{TIMEOUT_SEC}} -DmatchSeriesDir={{OUT}}
+ 
+ # Analyse a match-series run directory (finished or killed): per-bot win rates, game length,
+ # draw reasons, and an action histogram read back from the game logs. Writes analysis.json beside
+@@ -230,12 +232,12 @@ match-series-report DIR:
+ # seed noise cancels. e.g.
+ #   just match-series-vs-pool "cand1=d1.dck,cand2=d2.dck" "ref1=r1.dck,ref2=r2.json" 6 7
+ [group: 'ai']
+-match-series-vs-pool BOTS POOL GAMES="4" SEED="20260101" AGENT="live" OUT="ai/build/match-series" MAX_TURNS="50" THREADS="8" TIMEOUT_SEC="900":
++match-series-vs-pool BOTS POOL GAMES="4" SEED="20260101" AGENT="live" OUT="build/match-series" MAX_TURNS="50" THREADS="8" TIMEOUT_SEC="900":
+     scripts/gradle-locked :ai:test --tests "*.MatchSeriesBenchmark" -Dbenchmark=true -DmatchSeries=true \
+         -DmatchSeriesVsPool=true -DmatchSeriesBots={{BOTS}} -DmatchSeriesPool={{POOL}} \
+         -DmatchSeriesGames={{GAMES}} -DmatchSeriesSeed={{SEED}} \
+         -DmatchSeriesAgent={{AGENT}} -DmatchSeriesMaxTurns={{MAX_TURNS}} -DmatchSeriesThreads={{THREADS}} \
+-        -DmatchSeriesGameTimeoutSec={{TIMEOUT_SEC}} -DmatchSeriesDir={{justfile_directory()}}/{{OUT}}
++        -DmatchSeriesGameTimeoutSec={{TIMEOUT_SEC}} -DmatchSeriesDir={{OUT}}
+ 
+ # The match-series machinery's own tests: deck-file parsing and the reproducibility guarantee.
+ [group: 'ai']
+-- 
+2.56.1
+

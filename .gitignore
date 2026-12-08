@@ -1,0 +1,31 @@
+# ── large data assets ──────────────────────────────────────────────────────
+# These live in the data workspace (default: ../mtg-bot) and are linked in by
+# scripts/link-data.sh. See README.md § Data assets for how to obtain or
+# regenerate each one. Never commit them. (No trailing slash: these are
+# symlinks on a linked machine, directories on a fresh one — match both.)
+/vectors
+/card_database
+/card
+/env
+/forge
+/forge-runtime
+/forge-installer-*.jar
+/match_logs
+/edgelist_*.csv
+/mtg_metadata_edgelist.csv
+
+# ── generated artifacts and caches ─────────────────────────────────────────
+/runs
+/reports
+/match/*.png
+.ruff_cache/
+__pycache__/
+*.pyc
+
+# ── secrets and local configuration ────────────────────────────────────────
+distributed/docker/.env
+
+# ── databases (experiment records live in runs/, never in the repo) ────────
+*.db
+*.db-wal
+*.db-shm

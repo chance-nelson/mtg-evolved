@@ -1,0 +1,65 @@
+# Distributed deck-GA stack: one C2 server + N scalable game workers.
+#
+#   cd distributed/docker   (from the repo root)
+#   cp .env.example .env        # fill in host paths + a token
+#   docker compose up --build -d
+#   docker compose up --scale client=3 -d    # more workers, any time
+#
+# What each service mounts:
+#   c2      — the tracking DB + artifacts live in the c2-data volume; the vector
+#             corpus, oracle dump, deck database and engine checkout are read-only
+#             inputs (mutation graph, land classification, deck validation).
+#   client  — the engine checkout is baked into its image (pre-built); the client
+#             script is bind-mounted, so client changes need no image rebuild.
+#
+# Create epochs from the host (decks must live under DECK_DB_DIR, or pass
+# container paths):  ./create-epoch.sh --seeds ... --pool ...
+# Watch the queue:   curl -s localhost:${C2_PORT:-8080}/api/health
+
+services:
+  c2:
+    build:
+      context: ../..
+      dockerfile: distributed/docker/Dockerfile.c2
+    environment:
+      C2_TOKEN: ${C2_TOKEN:?set C2_TOKEN in .env}
+      C2_VECTORS: /vectors
+      C2_ENGINE: /engine
+      C2_ORACLE: /oracle.jsonl.gz
+      C2_TICK_SEC: "10"
+      C2_LEASE_SEC: ${C2_LEASE_SEC:-900}
+      C2_MAX_ATTEMPTS: ${C2_MAX_ATTEMPTS:-3}
+    volumes:
+      - c2-data:/data
+      - ${VECTORS_DIR:?set VECTORS_DIR in .env}:/vectors:ro
+      - ${DECK_DB_DIR:?set DECK_DB_DIR in .env}:/deck_database:ro
+      - ${ENGINE_DIR:?set ENGINE_DIR in .env}:/engine:ro
+      - ${ORACLE_FILE:?set ORACLE_FILE in .env}:/oracle.jsonl.gz:ro
+    ports:
+      - "${C2_PORT:-8080}:8080"
+    restart: unless-stopped
+
+  client:
+    build:
+      context: ${ENGINE_DIR:?set ENGINE_DIR in .env}
+      dockerfile: docker/Dockerfile.worker
+      args:
+        ENGINE_COMMIT: ${ENGINE_COMMIT:-unknown}
+    environment:
+      C2_URL: http://c2:8080
+      C2_TOKEN: ${C2_TOKEN:?set C2_TOKEN in .env}
+      CLIENT_CONCURRENCY: ${CLIENT_CONCURRENCY:-8}
+      CLIENT_POLL_SEC: ${CLIENT_POLL_SEC:-5}
+      ENGINE_DIR: /engine
+      CLIENT_WORK_DIR: /work
+    command: ["python3", "/client/client.py"]
+    volumes:
+      - ${REPO_DIR:?set REPO_DIR in .env}/tools/distributed:/client:ro
+      - worker-work:/work
+    depends_on:
+      - c2
+    restart: unless-stopped
+
+volumes:
+  c2-data:
+  worker-work:

@@ -1,0 +1,473 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C2 Admin Panel</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7' fill='%2358a6ff'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #0d1117; --panel: #161b22; --border: #30363d; --text: #c9d1d9;
+    --muted: #8b949e; --accent: #58a6ff; --green: #2ea043; --amber: #d29922;
+    --orange: #db6d28; --red: #f85149; --gray: #30363d;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 ui-monospace, "Cascadia Mono", "JetBrains Mono", Menlo, monospace; }
+  header { display: flex; align-items: center; gap: 12px; padding: 10px 16px;
+           background: var(--panel); border-bottom: 1px solid var(--border);
+           position: sticky; top: 0; z-index: 10; }
+  header h1 { font-size: 15px; margin: 0; color: var(--accent); white-space: nowrap; }
+  #loginbar { margin-left: auto; display: flex; gap: 8px; align-items: center; }
+  #loginbar input { background: var(--bg); border: 1px solid var(--border); color: var(--text);
+                    padding: 5px 8px; border-radius: 6px; width: 220px; font: inherit; }
+  button { background: #21262d; color: var(--text); border: 1px solid var(--border);
+           padding: 5px 12px; border-radius: 6px; cursor: pointer; font: inherit; }
+  button:hover { border-color: var(--accent); color: var(--accent); }
+  button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  button.primary:hover { background: #388bfd; color: #fff; }
+  #autolabel { display: flex; gap: 5px; align-items: center; color: var(--muted);
+               font-size: 12px; white-space: nowrap; }
+  #statusdot { font-size: 12px; color: var(--muted); white-space: nowrap; }
+  #layout { display: flex; min-height: calc(100vh - 49px); }
+  #sidebar { width: 250px; min-width: 250px; border-right: 1px solid var(--border);
+             padding: 12px; background: var(--panel); }
+  #sidebar h2 { font-size: 11px; text-transform: uppercase; letter-spacing: .08em;
+                color: var(--muted); margin: 14px 0 6px; }
+  #sidebar h2:first-child { margin-top: 0; }
+  .sideitem { padding: 6px 8px; border-radius: 6px; cursor: pointer; margin-bottom: 3px;
+              border: 1px solid transparent; }
+  .sideitem:hover { background: #21262d; }
+  .sideitem.active { border-color: var(--accent); background: #1c2128; }
+  .sideitem .sub { color: var(--muted); font-size: 11px; }
+  #main { flex: 1; padding: 16px; overflow-x: auto; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
+          padding: 14px; margin-bottom: 14px; }
+  .card h3 { margin: 0 0 10px; font-size: 13px; color: var(--accent); }
+  table { border-collapse: collapse; width: 100%; }
+  th { text-align: left; color: var(--muted); font-size: 11px; text-transform: uppercase;
+       letter-spacing: .05em; padding: 4px 10px 4px 0; border-bottom: 1px solid var(--border); }
+  td { padding: 5px 10px 5px 0; border-bottom: 1px solid #21262d; vertical-align: top; }
+  tr.clickable { cursor: pointer; }
+  tr.clickable:hover td { background: #1c2128; }
+  .badge { display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 11px;
+           border: 1px solid var(--border); white-space: nowrap; }
+  .badge.running { color: var(--accent); border-color: var(--accent); }
+  .badge.complete { color: var(--green); border-color: var(--green); }
+  .badge.failed, .badge.stopped { color: var(--red); border-color: var(--red); }
+  .bar { background: var(--gray); border-radius: 4px; height: 8px; width: 130px;
+         display: inline-block; vertical-align: middle; overflow: hidden; }
+  .bar > div { height: 100%; background: var(--accent); }
+  .fit { font-weight: bold; }
+  .muted { color: var(--muted); }
+  .chip { display: inline-block; background: #21262d; border: 1px solid var(--border);
+          border-radius: 6px; padding: 2px 8px; margin: 2px 3px 2px 0; font-size: 12px;
+          cursor: pointer; }
+  .chip:hover { border-color: var(--accent); }
+  .chip.static { cursor: default; }
+  .win { color: var(--green); } .loss { color: var(--red); } .draw { color: var(--amber); }
+  #drawer { position: fixed; top: 0; right: 0; width: 460px; max-width: 92vw; height: 100vh;
+            background: var(--panel); border-left: 1px solid var(--border); z-index: 20;
+            overflow-y: auto; padding: 16px; display: none; box-shadow: -8px 0 24px #0008; }
+  #drawer.open { display: block; }
+  #drawer .close { float: right; }
+  #drawer h3 { color: var(--accent); margin: 0 0 4px; }
+  .deckcols { columns: 2; column-gap: 18px; font-size: 12.5px; }
+  .deckcols div { break-inside: avoid; }
+  .cnt { color: var(--accent); font-weight: bold; }
+  #treewrap { overflow: auto; background: var(--panel); border: 1px solid var(--border);
+              border-radius: 8px; padding: 8px; }
+  svg text { font-family: inherit; }
+  .node { cursor: pointer; }
+  .node:hover rect { stroke: var(--accent); stroke-width: 2; }
+  .legend { display: flex; gap: 14px; flex-wrap: wrap; color: var(--muted); font-size: 12px;
+            margin: 8px 2px; }
+  .swatch { display: inline-block; width: 11px; height: 11px; border-radius: 3px;
+            vertical-align: -1px; margin-right: 4px; }
+  .err { color: var(--red); }
+  .kv { display: grid; grid-template-columns: 170px 1fr; gap: 3px 12px; font-size: 13px; }
+  .kv .k { color: var(--muted); }
+  .scroll { max-height: 260px; overflow-y: auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>&#x2b21; C2 Admin Panel</h1>
+  <span id="statusdot"></span>
+  <div id="loginbar">
+    <input id="token" type="password" placeholder="X-C2-Token" autocomplete="off">
+    <button id="loginbtn" class="primary">Login</button>
+  </div>
+  <label id="autolabel" style="display:none"><input id="autochk" type="checkbox" checked> auto 5s</label>
+</header>
+<div id="layout">
+  <nav id="sidebar">
+    <h2>Epochs</h2>
+    <div id="epochlist" class="muted">—</div>
+    <h2>Clients</h2>
+    <div id="clientlist" class="muted">—</div>
+    <h2>Queue</h2>
+    <div id="queuestats" class="muted">—</div>
+  </nav>
+  <main id="main"><div class="card muted">Log in with the server token to load data.</div></main>
+</div>
+<div id="drawer"></div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let TOKEN = sessionStorage.getItem("c2-token") || "";
+let VIEW = null;            // {kind:"overview"} | {kind:"epoch", id} | {kind:"lineage", runId, name}
+let AUTO_TIMER = null;
+
+// ---------- api ----------
+async function api(path) {
+  const r = await fetch(path, { headers: TOKEN ? { "X-C2-Token": TOKEN } : {} });
+  if (r.status === 401) { showLogin("token rejected"); throw new Error("401"); }
+  if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error(e.error || r.status); }
+  return r.json();
+}
+
+function showLogin(msg) {
+  $("loginbar").style.display = "flex";
+  $("autolabel").style.display = "none";
+  $("statusdot").innerHTML = msg ? `<span class="err">${msg}</span>` : "";
+  stopAuto();
+}
+
+async function tryLogin() {
+  TOKEN = $("token").value.trim();
+  if (!TOKEN) { showLogin("enter the token"); return; }
+  try {
+    const ov = await api("/admin/api/overview");
+    sessionStorage.setItem("c2-token", TOKEN);
+    $("loginbar").style.display = "none";
+    $("autolabel").style.display = "flex";
+    $("statusdot").textContent = "connected";
+    OVERVIEW = ov;
+    renderSidebar();
+    openOverview();
+    startAuto();
+  } catch (e) { if (e.message !== "401") showLogin("error: " + e.message); }
+}
+
+$("loginbtn").onclick = tryLogin;
+$("token").addEventListener("keydown", (e) => { if (e.key === "Enter") tryLogin(); });
+
+// ---------- helpers ----------
+function fitColor(f) {
+  if (f == null) return "var(--gray)";
+  if (f >= 0.85) return "var(--green)";
+  if (f >= 0.70) return "var(--amber)";
+  if (f >= 0.55) return "var(--orange)";
+  return "var(--red)";
+}
+function fitText(f) { return f == null ? "—" : f.toFixed(3); }
+function esc(s) { return String(s ?? "").replace(/[&<>"']/g,
+  (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+function relSec(s) {
+  if (s == null) return "?";
+  if (s < 90) return Math.round(s) + "s ago";
+  if (s < 5400) return Math.round(s / 60) + "m ago";
+  if (s < 172800) return (s / 3600).toFixed(1) + "h ago";
+  return (s / 86400).toFixed(1) + "d ago";
+}
+function markers(c) {
+  const m = [];
+  if (c.is_seed) m.push("S");
+  if ((c.mutation_ops || []).includes("elite")) m.push("E");
+  if ((c.mutation_ops || []).includes("immigrant")) m.push("I");
+  if (c.is_champion) m.push("★");
+  else if (c.is_gen_best) m.push("◆");
+  return m.join("");
+}
+
+// ---------- sidebar / overview ----------
+let OVERVIEW = null;
+
+function renderSidebar() {
+  const ov = OVERVIEW;
+  $("epochlist").innerHTML = ov.epochs.length ? ov.epochs.map((e) => `
+    <div class="sideitem" data-epoch="${e.epoch_id}" onclick="openEpoch(${e.epoch_id})">
+      #${e.epoch_id} ${esc(e.name || "(unnamed)")}
+      <div class="sub">${esc(e.breed_strategy)} ·
+        <span class="badge ${e.status}">${e.status}</span>
+        gen ${e.current_generation < 0 ? "—" : e.current_generation}/${e.max_generations - 1}
+      </div>
+    </div>`).join("") : `<div class="muted">no epochs</div>`;
+  $("clientlist").innerHTML = ov.clients.length ? ov.clients.map((c) => `
+    <div class="sideitem">
+      ${esc(c.client_id)} <span class="muted">×${c.capacity}</span>
+      <div class="sub">hb ${relSec(c.age_sec)}${c.engine_commit ? " · " + esc(c.engine_commit.slice(0, 9)) : ""}</div>
+    </div>`).join("") : `<div class="muted">no clients</div>`;
+  const q = ov.queue;
+  $("queuestats").innerHTML = `
+    <span class="chip static">pending ${q.pending ?? 0}</span>
+    <span class="chip static">assigned ${q.assigned ?? 0}</span>
+    <span class="chip static">done ${q.done ?? 0}</span>
+    <span class="chip static">failed ${q.failed ?? 0}</span>`;
+  document.querySelectorAll("[data-epoch]").forEach((el) => {
+    if (VIEW && VIEW.kind === "epoch" && +el.dataset.epoch === VIEW.id) el.classList.add("active");
+  });
+}
+
+async function refreshOverview() {
+  try {
+    OVERVIEW = await api("/admin/api/overview");
+    $("statusdot").textContent = "connected";
+    renderSidebar();
+    if (!VIEW || VIEW.kind === "overview") renderOverviewBody();
+    else if (VIEW.kind === "epoch") openEpoch(VIEW.id, true);
+  } catch (e) { $("statusdot").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+}
+
+function openOverview() {
+  VIEW = { kind: "overview" };
+  renderSidebar();
+  renderOverviewBody();
+}
+
+function renderOverviewBody() {
+  const ov = OVERVIEW;
+  $("main").innerHTML = `
+    <div class="card">
+      <h3>Epochs</h3>
+      ${ov.epochs.length ? `<table>
+        <tr><th>#</th><th>name</th><th>strategy</th><th>status</th>
+            <th>progress</th><th>generation</th><th>agent</th><th>created</th></tr>
+        ${ov.epochs.map((e) => `
+        <tr class="clickable" onclick="openEpoch(${e.epoch_id})">
+          <td>${e.epoch_id}</td><td>${esc(e.name || "")}</td>
+          <td>${esc(e.breed_strategy)}</td>
+          <td><span class="badge ${e.status}">${e.status}</span></td>
+          <td><span class="bar"><div style="width:${(e.progress * 100).toFixed(1)}%"></div></span>
+              <span class="muted"> ${e.units.done}/${e.units.total}</span></td>
+          <td>${e.current_generation < 0 ? "—" : e.current_generation} / ${e.max_generations - 1}</td>
+          <td>${esc(e.agent)}</td>
+          <td class="muted">${esc((e.created_at || "").replace("T", " ").slice(0, 19))}</td>
+        </tr>`).join("")}
+      </table>` : `<div class="muted">No epochs yet — POST /api/epochs to create one.</div>`}
+    </div>
+    <div class="card">
+      <h3>Clients</h3>
+      ${ov.clients.length ? `<table>
+        <tr><th>client</th><th>capacity</th><th>engine</th><th>last heartbeat</th><th>first seen</th></tr>
+        ${ov.clients.map((c) => `
+        <tr><td>${esc(c.client_id)}</td><td>${c.capacity}</td>
+            <td class="muted">${esc(c.engine_commit || "?").slice(0, 12)}</td>
+            <td>${relSec(c.age_sec)}</td>
+            <td class="muted">${esc((c.first_seen || "").replace("T", " ").slice(0, 19))}</td></tr>`).join("")}
+      </table>` : `<div class="muted">No clients registered.</div>`}
+    </div>`;
+}
+
+// ---------- epoch detail ----------
+async function openEpoch(id, keepDrawer) {
+  try {
+    const d = await api(`/admin/api/epoch/${id}`);
+    VIEW = { kind: "epoch", id };
+    renderSidebar();
+    const g = d.generations;
+    $("main").innerHTML = `
+      <div class="card">
+        <h3>Epoch #${d.epoch_id} — ${esc(d.name || "")}
+          <span class="badge ${d.status}">${d.status}</span>
+          <button style="float:right" onclick="openLineage(${d.run_id}, '${esc(d.name || "")}')">View lineage ▸</button>
+        </h3>
+        <div class="kv">
+          <span class="k">run / run_dir</span><span>${d.run_id} · ${esc(d.run_dir || "")}</span>
+          <span class="k">breed strategy</span><span>${esc(d.config.breed_strategy || "elites-plus-crossover")}</span>
+          <span class="k">breed params</span><span>${esc(JSON.stringify(d.config.breed_params || {}))}</span>
+          <span class="k">population</span><span>${d.config.population} · ${d.config.games_per_matchup} games/matchup · agent ${esc(d.config.agent)}</span>
+          <span class="k">seed / breeding_seed</span><span>${d.config.seed} / ${d.config.breeding_seed ?? 0}</span>
+          <span class="k">elites / mutations</span><span>${d.config.elites} / ${d.config.mutations_per_child}</span>
+          <span class="k">seed decks</span><span>${d.seed_decks.map((s) => esc(s.split("/").pop())).join(", ")}</span>
+          <span class="k">pool</span><span>${d.pool.map((s) => esc(s.split("/").pop())).join(", ")}</span>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Generations</h3>
+        ${g.length ? `<table>
+          <tr><th>gen</th><th>units</th><th>candidates</th><th>best</th><th>mean</th><th>games</th></tr>
+          ${g.map((x) => `
+          <tr><td>${x.idx}</td>
+              <td><span class="bar"><div style="width:${x.total_units ? (x.units.done / x.total_units * 100).toFixed(1) : 0}%"></div></span>
+                  <span class="muted"> ${x.units.done}/${x.total_units}</span>
+                  ${x.units.failed ? ` <span class="loss">✗${x.units.failed}</span>` : ""}</td>
+              <td>${x.candidates}</td>
+              <td class="fit" style="color:${fitColor(x.best)}">${fitText(x.best)}</td>
+              <td class="fit" style="color:${fitColor(x.mean)}">${fitText(x.mean)}</td>
+              <td class="muted">${x.games_recorded}</td></tr>`).join("")}
+        </table>` : `<div class="muted">No generations recorded yet.</div>`}
+      </div>
+      <div class="card">
+        <h3>Champion track</h3>
+        ${d.champions.length ? d.champions.map((c) =>
+          `<span class="chip static">gen ${c.gen}: ${esc(c.name)} —
+           <b style="color:${fitColor(c.fitness)}">${fitText(c.fitness)}</b></span>`).join("")
+          : `<div class="muted">No champion yet.</div>`}
+      </div>`;
+    if (!keepDrawer) closeDrawer();
+  } catch (e) { $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`; }
+}
+
+// ---------- lineage tree ----------
+async function openLineage(runId, name) {
+  try {
+    const d = await api(`/admin/api/run/${runId}/lineage`);
+    VIEW = { kind: "lineage", runId, name };
+    renderSidebar();
+    const cands = d.candidates;
+    const maxGen = Math.max(...cands.map((c) => c.gen), 0);
+    const byGen = {};
+    for (const c of cands) (byGen[c.gen] ||= []).push(c);
+    for (const k in byGen) byGen[k].sort((a, b) => a.cand_id - b.cand_id);
+    const NW = 150, NH = 40, GX = 210, GY = 56, PAD = 30;
+    const width = PAD * 2 + maxGen * GX + NW;
+    const height = PAD * 2 + Math.max(...Object.values(byGen).map((a) => a.length)) * GY + 40;
+    const pos = {};
+    for (const c of cands) {
+      pos[c.name] = { x: PAD + c.gen * GX, y: PAD + (byGen[c.gen].indexOf(c)) * GY };
+    }
+    let edges = "";
+    for (const c of cands) {
+      const cp = pos[c.name];
+      for (const p of [c.parent_a, c.parent_b]) {
+        if (!p || !pos[p]) continue;
+        const pp = pos[p];
+        const x1 = pp.x + NW, y1 = pp.y + NH / 2, x2 = cp.x, y2 = cp.y + NH / 2;
+        edges += `<path d="M ${x1} ${y1} C ${x1 + 70} ${y1}, ${x2 - 70} ${y2}, ${x2} ${y2}"
+                   fill="none" stroke="#3d4450" stroke-width="1.6" opacity="0.85"/>`;
+      }
+    }
+    let nodes = "";
+    for (const c of cands) {
+      const p = pos[c.name];
+      const fill = fitColor(c.fitness);
+      const dark = c.fitness != null && c.fitness >= 0.55;
+      const fg = dark ? "#0d1117" : "#c9d1d9";
+      nodes += `<g class="node" transform="translate(${p.x},${p.y})" onclick="openCandidate(${c.cand_id})">
+        <rect width="${NW}" height="${NH}" rx="7" fill="${fill}" stroke="#0d1117" stroke-width="1.5"/>
+        <text x="9" y="16" font-size="12" font-weight="bold" fill="${fg}">${esc(c.name)}</text>
+        <text x="9" y="31" font-size="11" fill="${fg}">${fitText(c.fitness)}
+          <tspan opacity="0.75">${c.wins ?? 0}-${c.losses ?? 0}${c.draws ? "-" + c.draws : ""}</tspan></text>
+        <text x="${NW - 8}" y="16" font-size="12" text-anchor="end" fill="${fg}">${markers(c)}</text>
+      </g>`;
+    }
+    let genlabels = "";
+    for (let g = 0; g <= maxGen; g++) {
+      genlabels += `<text x="${PAD + g * GX + NW / 2}" y="${PAD - 10}" font-size="11"
+                    text-anchor="middle" fill="#8b949e">gen ${g}</text>`;
+    }
+    $("main").innerHTML = `
+      <div class="card">
+        <h3>Lineage — ${esc(d.name)} (run ${d.run_id})
+          <span class="muted" style="font-weight:normal">${cands.length} candidates</span>
+          <button style="float:right" onclick="openEpoch(${d.epoch_id})">▸ epoch</button>
+          <button style="float:right" onclick="openLineage(${d.run_id}, '${esc(d.name)}')">refresh</button>
+        </h3>
+        <div class="legend">
+          <span><span class="swatch" style="background:var(--green)"></span>≥0.85</span>
+          <span><span class="swatch" style="background:var(--amber)"></span>≥0.70</span>
+          <span><span class="swatch" style="background:var(--orange)"></span>≥0.55</span>
+          <span><span class="swatch" style="background:var(--red)"></span>&lt;0.55</span>
+          <span>S seed · E elite · I immigrant · ★ champion · ◆ gen-best — click a node for details</span>
+        </div>
+        <div id="treewrap"><svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
+          ${edges}${nodes}${genlabels}
+        </svg></div>
+      </div>`;
+    closeDrawer();
+  } catch (e) { $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`; }
+}
+
+// ---------- candidate drawer ----------
+async function openCandidate(candId) {
+  try {
+    const d = await api(`/admin/api/candidate/${candId}`);
+    const c = d.candidate;
+    const nonlands = d.decklist.filter((x) => !x.is_land);
+    const lands = d.decklist.filter((x) => x.is_land);
+    const outcomes = { win: "win", loss: "loss", draw: "draw" };
+    $("drawer").innerHTML = `
+      <button class="close" onclick="closeDrawer()">✕</button>
+      <h3>${esc(c.name)}
+        <span class="fit" style="color:${fitColor(c.fitness)}">${fitText(c.fitness)}</span>
+        <span class="muted" style="font-weight:normal">${markers(c)}</span></h3>
+      <div class="muted">run ${c.run_id} · gen ${c.gen} ·
+        ${c.wins}-${c.losses}${c.draws ? "-" + c.draws : ""} in ${c.games} games
+        ${c.incomplete ? '<span class="draw"> (incomplete)</span>' : ""}</div>
+      <div style="margin:8px 0">
+        parents:
+        ${c.parent_a || c.parent_b
+          ? [c.parent_a, c.parent_b].filter(Boolean).map((p) =>
+              `<span class="chip static">${esc(p)}</span>`).join("")
+          : '<span class="muted">none (seed/immigrant)</span>'}
+      </div>
+      <div class="card" style="padding:10px">
+        <h3>Deck (${c.total_cards} cards, ${c.lands} lands)</h3>
+        <div class="deckcols">
+          ${nonlands.map((x) => `<div><span class="cnt">${x.count}</span> ${esc(x.card)}</div>`).join("")}
+        </div>
+        <div class="muted" style="margin:6px 0 2px">lands</div>
+        <div class="deckcols">
+          ${lands.map((x) => `<div><span class="cnt">${x.count}</span> ${esc(x.card)}</div>`).join("")}
+        </div>
+      </div>
+      <div class="card" style="padding:10px">
+        <h3>Mutation trail</h3>
+        ${(c.mutation_ops || []).length
+          ? (c.mutation_ops || []).map((o) => `<div style="font-size:12.5px">• ${esc(o)}</div>`).join("")
+          : '<span class="muted">—</span>'}
+      </div>
+      ${d.ancestors.length ? `<div class="card" style="padding:10px">
+        <h3>Ancestors</h3>
+        ${d.ancestors.map((a) => `<span class="chip" onclick="openCandidate(${a.cand_id})">
+          ${esc(a.name)} <b style="color:${fitColor(a.fitness)}">${fitText(a.fitness)}</b></span>`).join("")}
+      </div>` : ""}
+      ${d.children.length ? `<div class="card" style="padding:10px">
+        <h3>Children</h3>
+        ${d.children.map((ch) => `<span class="chip" onclick="openCandidate(${ch.cand_id})">
+          ${esc(ch.name)} <b style="color:${fitColor(ch.fitness)}">${fitText(ch.fitness)}</b></span>`).join("")}
+      </div>` : ""}
+      <div class="card" style="padding:10px">
+        <h3>Games (${d.games.length})</h3>
+        <div class="scroll"><table>
+          <tr><th>opp</th><th>seed</th><th>seat</th><th>result</th><th>turns</th></tr>
+          ${d.games.map((g) => `
+          <tr><td>${esc(g.opp_name)}</td><td class="muted">${g.seed}</td><td>${g.seat}</td>
+              <td class="${outcomes[g.outcome] || ""}">${esc(g.outcome || "?")}${g.draw_reason ? " (" + esc(g.draw_reason) + ")" : ""}</td>
+              <td class="muted">${g.turns ?? "?"}</td></tr>`).join("")}
+        </table></div>
+      </div>
+      <div class="muted" style="font-size:11px;word-break:break-all">${esc(c.deck_hash)}<br>${esc(c.deck_file || "")}</div>`;
+    $("drawer").classList.add("open");
+  } catch (e) { /* keep drawer as-is */ }
+}
+
+function closeDrawer() { $("drawer").classList.remove("open"); }
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
+
+// ---------- auto refresh ----------
+function startAuto() {
+  stopAuto();
+  AUTO_TIMER = setInterval(() => { if ($("autochk").checked) refreshOverview(); }, 5000);
+}
+function stopAuto() { if (AUTO_TIMER) clearInterval(AUTO_TIMER); }
+
+// ---------- boot ----------
+(async function boot() {
+  if (!TOKEN) { showLogin(""); return; }
+  try {
+    const ov = await api("/admin/api/overview");
+    $("loginbar").style.display = "none";
+    $("autolabel").style.display = "flex";
+    OVERVIEW = ov;
+    renderSidebar();
+    openOverview();
+    startAuto();
+  } catch (e) { showLogin(""); }
+})();
+</script>
+</body>
+</html>

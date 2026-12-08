@@ -1,0 +1,984 @@
+#!/usr/bin/env python3
+"""
+Deck genetic-algorithm testbed: evolves 60-card decks against a fixed opponent
+pool using the engine's match-series runner.
+
+    python3 tools/deck_ga.py --generations 5 --population 8 --games 4
+
+Each generation:
+  1. writes the candidate decks as .dck files,
+  2. evaluates every candidate against the fixed pool in ONE
+     `just match-series-vs-pool` invocation — the engine's vs-pool mode seeds
+     each game from the *pool deck alone*, so every candidate faces the same
+     shuffled games and fitness differences are paired, not seed noise,
+  3. ranks by fitness = (wins + 0.5 * draws) / games,
+  4. keeps the elites and breeds the rest with the selected offspring
+     criterion (--breed-strategy; see BREED_STRATEGIES — default
+     elites-plus-crossover: crossover children of the top half, mutated).
+     Mutation is a pure random walk over the card similarity graph
+     (vectors/*.mtgvec, cosine distance): a card is replaced by a graph
+     neighbour inside the distance budget. Lands stay at a fixed fraction of
+     the deck; colour identity drifts freely.
+
+Artifacts land in runs/<timestamp>/: config.json, history.csv (one row per
+candidate per generation), and per generation the candidate .dck files, the
+raw series run directory, fitness.csv, and champion.dck. Every run also writes
+into ONE tracking database — runs/ga.db by default (--db overrides): run
+config, generations, candidates with deck contents + parentage + mutation
+trail + fitness, per-game results, and champion changes. Query it with
+tools/deck_ga_db.py.
+
+Inputs it relies on (all existing repo pieces):
+  - vectors/*.mtgvec              the card embedding graph (1056-d float32)
+  - reports/scryfall-cache/oracle-cards.jsonl.gz   type lines (land detection)
+  - the engine checkout (reports/engine-checkout) for `just match-series-vs-pool`
+    and for the implemented-card list (tools/argentum_coverage.py)
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import gzip
+import json
+import os
+import random
+import re
+import subprocess
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parent
+sys.path.insert(0, str(HERE))
+
+import argentum_coverage  # noqa: E402
+import argentum_target  # noqa: E402
+import deck_ga_db  # noqa: E402
+
+BASIC_LANDS = ["Plains", "Island", "Swamp", "Mountain", "Forest", "Wastes"]
+
+
+# ── name mapping ────────────────────────────────────────────────────────────
+
+def norm_name(s: str) -> str:
+    """Engine card name -> vector-file stem convention: ice cream kitty -> ice_cream_kitty."""
+    return re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_")
+
+
+# ── the card graph ──────────────────────────────────────────────────────────
+
+class CardGraph:
+    """The .mtgvec embedding space, restricted to cards the engine implements.
+
+    Neighbour search is a normalised dot product against the whole matrix
+    (34k x 1056 floats = 146 MB, loaded once, cached as .npy). A "neighbour"
+    is any implemented card within `budget` cosine distance.
+    """
+
+    def __init__(self, vectors_dir: Path, implemented: set[str], cache_path: Path | None = None):
+        self.implemented = implemented
+        self.stem_to_name: dict[str, str] = {}
+        for name in sorted(implemented):
+            self.stem_to_name.setdefault(norm_name(name), name)
+
+        cache = cache_path if cache_path is not None else REPO / "reports" / "deck_ga_matrix.npy"
+        names_file = cache.with_suffix(".names")
+        if cache.is_file() and names_file.is_file():
+            self.matrix = np.load(cache)
+            self.stems = names_file.read_text().split("\n")
+        else:
+            self._load(vectors_dir, cache, names_file)
+
+        # L2-normalise once; cosine distance = 1 - dot.
+        norms = np.linalg.norm(self.matrix, axis=1, keepdims=True)
+        norms[norms == 0] = 1e-9
+        self.unit = self.matrix / norms
+        self.stem_index = {s: i for i, s in enumerate(self.stems)}
+        # Stems that are both vectorised and engine-implemented — the only
+        # legal mutation targets.
+        self.valid_stems = sorted(set(self.stem_index) & set(self.stem_to_name))
+        self._neighbor_cache: dict[str, list[str]] = {}
+
+    def _load(self, vectors_dir: Path, cache: Path, names_file: Path) -> None:
+        stems, vecs = [], []
+        dim = None
+        for path in sorted(vectors_dir.glob("*.mtgvec")):
+            vec = np.frombuffer(path.read_bytes(), dtype=np.float32)
+            if vec.size == 0:
+                continue
+            if dim is None:
+                dim = vec.size
+            elif vec.size != dim:
+                raise SystemExit(f"{path.name}: vector dim {vec.size} != {dim}")
+            stems.append(path.stem)
+            vecs.append(vec)
+        self.matrix = np.vstack(vecs)
+        self.stems = stems
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        np.save(cache, self.matrix)
+        names_file.write_text("\n".join(stems))
+
+    def neighbors(self, stem: str, budget: float) -> list[str]:
+        """Implemented stems within `budget` cosine distance of `stem`, nearest first.
+
+        Callers sample uniformly from the list, so the order carries no bias —
+        it is only here so a reader can see how far the walk reached.
+        """
+        if stem in self._neighbor_cache:
+            return self._neighbor_cache[stem]
+        idx = self.stem_index.get(stem)
+        if idx is None:
+            result: list[str] = []
+        else:
+            sims = self.unit @ self.unit[idx]
+            close = np.nonzero(1.0 - sims <= budget)[0]
+            valid = set(self.valid_stems)
+            close = [int(i) for i in close if self.stems[i] in valid]
+            close.sort(key=lambda i: float(1.0 - sims[i]))
+            result = [self.stems[i] for i in close]
+        self._neighbor_cache[stem] = result
+        return result
+
+    def name_for_stem(self, stem: str) -> str:
+        return self.stem_to_name[stem]
+
+
+# ── land classification ─────────────────────────────────────────────────────
+
+def land_names(oracle_gz: Path) -> set[str]:
+    """Every card whose Scryfall type line says Land (authoritative, incl. non-basics)."""
+    lands = set()
+    with gzip.open(oracle_gz, "rt") as fp:
+        for line in fp:
+            obj = json.loads(line)
+            if "Land" in obj.get("type_line", ""):
+                lands.add(obj["name"])
+    return lands
+
+
+# ── decks ───────────────────────────────────────────────────────────────────
+
+def resolve_to_engine(card: str, implemented: set[str]) -> str:
+    """A printed card name -> the name the engine declares it under.
+
+    Deck exports name double-faced cards "Questing Druid // Seek the Beast";
+    the engine declares the definition under one of its faces (the same rule
+    tools/argentum_coverage.py matches by). An unresolvable name is returned
+    unchanged so the engine's own deck validation is the one that rejects it.
+    """
+    if card in implemented:
+        return card
+    if "//" in card:
+        for face in (face.strip() for face in card.split("//")):
+            if face in implemented:
+                return face
+    return card
+
+
+def read_dck(path: Path, implemented: set[str] | None = None) -> tuple[str, dict[str, int]]:
+    """Forge .dck -> (name, mainboard counts). Sideboard is ignored: games don't use it."""
+    name, section, counts = path.stem, None, {}
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or line.startswith("//"):
+            continue
+        if line.startswith("["):
+            section = line.strip("[]").lower()
+            continue
+        if section in (None, "main", "mainboard", "deck"):
+            m = re.match(r"^(?:(\d+)\s+)?(.+)$", line)
+            if m:
+                count = int(m.group(1)) if m.group(1) else 1
+                card = m.group(2).strip()
+                if implemented is not None:
+                    card = resolve_to_engine(card, implemented)
+                counts[card] = counts.get(card, 0) + count
+        if line.startswith("Name="):
+            name = line[5:].strip()
+    return name, counts
+
+
+def write_dck(path: Path, name: str, counts: dict[str, int]) -> None:
+    lines = [f"[metadata]", f"Name={name}", "[Main]"]
+    for card in sorted(counts):
+        if counts[card] > 0:
+            lines.append(f"{counts[card]} {card}")
+    path.write_text("\n".join(lines) + "\n")
+
+
+class DeckState:
+    """A deck individual: mainboard counts plus the invariants repair() enforces."""
+
+    def __init__(self, counts: dict[str, int], size: int, land_target: int, max_copies: int = 4):
+        self.counts = {c: n for c, n in counts.items() if n > 0}
+        self.size = size
+        self.land_target = land_target
+        self.max_copies = max_copies
+
+    def clone(self) -> "DeckState":
+        return DeckState(dict(self.counts), self.size, self.land_target, self.max_copies)
+
+    def total(self) -> int:
+        return sum(self.counts.values())
+
+    def lands(self, lands: set[str]) -> int:
+        return sum(n for c, n in self.counts.items() if c in lands)
+
+    def repair(self, lands: set[str], rng: random.Random, fill_universe: list[str]) -> None:
+        """Enforce the copy cap, the size, and the land fraction.
+
+        Order matters: cap first, then size down, then move the land count to
+        its target with size-neutral swaps, then size up without ever breaking
+        the land target (a land is added only while lands are under target).
+        """
+        for card in list(self.counts):
+            self.counts[card] = min(self.counts[card], self.max_copies)
+        self.counts = {c: n for c, n in self.counts.items() if n > 0}
+
+        while self.total() > self.size:
+            card = rng.choice(list(self.counts))
+            self.counts[card] -= 1
+            if self.counts[card] == 0:
+                del self.counts[card]
+
+        def nonlands() -> list[str]:
+            return [c for c in self.counts if c not in lands]
+
+        def add_universe_nonland() -> bool:
+            for card in fill_universe:
+                if card not in lands and self.counts.get(card, 0) < self.max_copies:
+                    self.counts[card] = self.counts.get(card, 0) + 1
+                    return True
+            return False
+
+        def add_land() -> None:
+            # Lowest count first: keeps the mana base balanced and stays under
+            # the copy cap whenever the target is feasible at all.
+            land = min(BASIC_LANDS, key=lambda b: (self.counts.get(b, 0), b))
+            self.counts[land] = self.counts.get(land, 0) + 1
+
+        current = self.lands(lands)
+        while current > self.land_target:
+            nl = nonlands()
+            if nl:
+                card = rng.choice(nl)
+            elif not add_universe_nonland():
+                break  # nowhere to put the margin — deck is all lands
+            land = rng.choice([c for c in self.counts if c in lands])
+            self.counts[land] -= 1
+            if self.counts[land] == 0:
+                del self.counts[land]
+            current -= 1
+        while current < self.land_target:
+            add_land()
+            current += 1
+            nl = nonlands()
+            if nl:
+                card = rng.choice(nl)
+                self.counts[card] -= 1
+                if self.counts[card] == 0:
+                    del self.counts[card]
+
+        while self.total() < self.size:
+            if self.lands(lands) < self.land_target:
+                add_land()
+            elif not add_universe_nonland():
+                break
+
+        self.counts = {c: n for c, n in self.counts.items() if n > 0}
+
+
+# ── mutation (the random walk) ──────────────────────────────────────────────
+
+class Mutator:
+    """The three mutation operators. `lands` comes from the Scryfall type lines;
+    everything about a swap's target comes from the graph walk."""
+
+    def __init__(self, graph: CardGraph, lands: set[str], budget: float, rng: random.Random):
+        self.graph = graph
+        self.lands = lands
+        self.budget = budget
+        self.rng = rng
+
+    def mutate(self, deck: DeckState) -> str:
+        """One operator; returns its name for the artifact trail."""
+        roll = self.rng.random()
+        if roll < 0.7:
+            return self._swap(deck)
+        if roll < 0.9:
+            return self._count(deck)
+        return self._land_identity(deck)
+
+    def swap_card(self, deck: DeckState, card: str) -> str:
+        """Substitute one copy of `card` with a copy of a random graph
+        neighbour — never the card itself (a self-swap is a wasted child).
+        Returns the op label for the artifact trail."""
+        stem = norm_name(card)
+        neighbors = [s for s in self.graph.neighbors(stem, self.budget) if s != stem]
+        if not neighbors:
+            return "swap(no-neighbors)"
+        for _ in range(10):
+            name = self.graph.name_for_stem(self.rng.choice(neighbors))
+            if name in self.lands:
+                continue  # a land neighbour is not a spell swap; the land knob handles lands
+            if deck.counts.get(name, 0) < deck.max_copies:
+                deck.counts[card] -= 1
+                if deck.counts[card] == 0:
+                    del deck.counts[card]
+                deck.counts[name] = deck.counts.get(name, 0) + 1
+                return f"swap({card}->{name})"
+        return "swap(no-target)"
+
+    def _swap(self, deck: DeckState) -> str:
+        entries = [c for c in deck.counts if c not in self.lands]
+        if not entries:
+            return "swap(no-op)"
+        return self.swap_card(deck, self.rng.choice(entries))
+
+    def _count(self, deck: DeckState) -> str:
+        card = self.rng.choice(list(deck.counts))
+        if deck.counts[card] < deck.max_copies:
+            deck.counts[card] += 1
+            return f"count+({card})"
+        if deck.counts[card] > 1:
+            deck.counts[card] -= 1
+            return f"count-({card})"
+        return "count(no-op)"
+
+    def _land_identity(self, deck: DeckState) -> str:
+        land_cards = [c for c in deck.counts if c in self.lands]
+        if not land_cards:
+            return "land(no-op)"
+        card = self.rng.choice(land_cards)
+        target = self.rng.choice(BASIC_LANDS)
+        deck.counts[card] -= 1
+        if deck.counts[card] == 0:
+            del deck.counts[card]
+        deck.counts[target] = deck.counts.get(target, 0) + 1
+        return f"land({card}->{target})"
+
+
+def crossover(a: DeckState, b: DeckState, rng: random.Random) -> DeckState:
+    """Per card entry, take the copy from a random parent; repair fixes the rest."""
+    counts: dict[str, int] = {}
+    for card in sorted(set(a.counts) | set(b.counts)):
+        source = a if rng.random() < 0.5 else b
+        if card in source.counts:
+            counts[card] = counts.get(card, 0) + source.counts[card]
+    return DeckState(counts, a.size, a.land_target, a.max_copies)
+
+
+class Individual:
+    """A deck individual plus its lineage: who bred it and what was done to it.
+
+    `name` is assigned when the generation starts; `parent_a`/`parent_b` are
+    the previous generation's candidate names (seeds carry `seed:<file>`), and
+    `ops` is the mutation trail from the Mutator — both land in the tracking
+    database so any deck can be walked back to its seed decks.
+    """
+
+    __slots__ = ("deck", "name", "parent_a", "parent_b", "ops", "is_seed")
+
+    def __init__(self, deck: DeckState, name: str | None = None, parent_a: str | None = None,
+                 parent_b: str | None = None, ops: list[str] | None = None, is_seed: bool = False):
+        self.deck = deck
+        self.name = name
+        self.parent_a = parent_a
+        self.parent_b = parent_b
+        self.ops = ops or []
+        self.is_seed = is_seed
+
+
+# ── breeding strategies ─────────────────────────────────────────────────
+#
+# The offspring criterion is pluggable: a strategy is a plain function
+#   (BreedContext) -> list[Individual]
+# registered in BREED_STRATEGIES below. Both entry points — this driver's main
+# loop (--breed-strategy) and the distributed C2 server (EpochConfig.breed_strategy)
+# — breed through the same registry, so adding a strategy here makes it
+# available everywhere. A strategy owns the lineage fields (parent_a/parent_b/ops):
+# they are what lets any deck be walked back to its seed decks.
+
+class BreedContext:
+    """Everything a breeding strategy needs to produce the next population.
+
+    `ranked` is the previous generation as (name, Individual) pairs, best
+    fitness first. Strategies may return fewer individuals than
+    `population_size` (pure-selection criteria shrink the population; gen 0
+    from few seed decks does the same).
+    """
+
+    __slots__ = ("ranked", "population_size", "elites", "mutations_per_child",
+                 "budget", "graph", "lands", "fill_universe", "rng", "strategy_params")
+
+    def __init__(self, ranked: list[tuple[str, "Individual"]], population_size: int,
+                 elites: int, mutations_per_child: int, budget: float, graph: "CardGraph",
+                 lands: set[str], fill_universe: list[str], rng: random.Random,
+                 strategy_params: dict | None = None):
+        self.ranked = ranked
+        self.population_size = population_size
+        self.elites = elites
+        self.mutations_per_child = mutations_per_child
+        self.budget = budget
+        self.graph = graph
+        self.lands = lands
+        self.fill_universe = fill_universe
+        self.rng = rng
+        #: Strategy-specific knobs (see each strategy's docstring). Empty for
+        #: strategies that live entirely off the shared fields.
+        self.strategy_params = strategy_params or {}
+
+
+def breed_elites_plus_crossover(ctx: BreedContext) -> list[Individual]:
+    """Default criterion: the top `elites` survive unchanged; the rest of the
+    population are crossover children of the top half, each carrying
+    `mutations_per_child` graph-walk mutations. With fewer than two breedable
+    candidates (a one-seed-deck start), children fall back to single-parent
+    mutation instead of failing."""
+    if not ctx.ranked:
+        return []
+    by_name = dict(ctx.ranked)
+    children = [Individual(by_name[n].deck.clone(), parent_a=n, ops=["elite"])
+                for n, _ in ctx.ranked[: ctx.elites]]
+    parents = ctx.ranked[: max(2, len(ctx.ranked) // 2)]
+    mutator = Mutator(ctx.graph, ctx.lands, ctx.budget, ctx.rng)
+    while len(children) < ctx.population_size:
+        if len(parents) >= 2:
+            (name_a, ind_a), (name_b, ind_b) = ctx.rng.sample(parents, 2)
+            child_deck = crossover(ind_a.deck, ind_b.deck, ctx.rng)
+            parent_b = name_b
+        else:
+            name_a, ind_a = ctx.rng.choice(parents)
+            child_deck = ind_a.deck.clone()
+            parent_b = None
+        ops = [mutator.mutate(child_deck) for _ in range(ctx.mutations_per_child)]
+        child_deck.repair(ctx.lands, ctx.rng, ctx.fill_universe)
+        children.append(Individual(child_deck, parent_a=name_a, parent_b=parent_b, ops=ops))
+    return children[: ctx.population_size]
+
+
+def breed_mutation_only(ctx: BreedContext) -> list[Individual]:
+    """Elites survive; every child is a single-parent mutant — recombination off.
+    Use to measure how much crossover actually contributes."""
+    if not ctx.ranked:
+        return []
+    by_name = dict(ctx.ranked)
+    children = [Individual(by_name[n].deck.clone(), parent_a=n, ops=["elite"])
+                for n, _ in ctx.ranked[: ctx.elites]]
+    mutator = Mutator(ctx.graph, ctx.lands, ctx.budget, ctx.rng)
+    while len(children) < ctx.population_size:
+        name_a, ind_a = ctx.rng.choice(ctx.ranked)
+        child_deck = ind_a.deck.clone()
+        ops = [mutator.mutate(child_deck) for _ in range(ctx.mutations_per_child)]
+        child_deck.repair(ctx.lands, ctx.rng, ctx.fill_universe)
+        children.append(Individual(child_deck, parent_a=name_a, parent_b=None, ops=ops))
+    return children[: ctx.population_size]
+
+
+def breed_elites_only(ctx: BreedContext) -> list[Individual]:
+    """Pure selection: only the top `elites` survive, no variation. The next
+    population is min(elites, len(ranked)) individuals."""
+    return [Individual(ind.deck.clone(), parent_a=n, ops=["elite"])
+            for n, ind in ctx.ranked[: ctx.elites]]
+
+
+def breed_champion_ladder(ctx: BreedContext) -> list[Individual]:
+    """Champion-focused local search with a mutation-depth ladder.
+
+    The top `elites` survive unchanged. The remaining slots are filled with
+    children of the best deck (ranked[0]):
+
+    - depth-1 children each substitute ONE DISTINCT non-land card with a
+      random graph neighbour — a systematic sweep of the one-substitution
+      neighbourhood, one child per card as long as slots allow (a partial
+      sweep samples a random subset of the champion's cards);
+    - depth-d children (d = 2, 3, ...) chain d random substitutions, so the
+      search escapes one-step local optima without leaving the champion's
+      neighbourhood;
+    - `structural_fraction` of the slots instead gets a random substitution
+      with an UNRELATED implemented card. Under the 60-card constraint that
+      is what "remove a card" / "add a new card" amounts to: a removed copy
+      must be replaced, and the graph only offers near neighbours.
+
+    Params (ctx.strategy_params):
+      max_depth            int, default 3 — deepest ladder rung.
+      structural_fraction  float, default 0.25 — share of slots given to the
+                           unrelated-card operator (0..1).
+      depth_weights        list[float], default geometric (1, 1/2, 1/4, ...) —
+                           how ladder slots split across depths 1..max_depth;
+                           the remainder lands on depth 1.
+    """
+    if not ctx.ranked:
+        return []
+    params = ctx.strategy_params
+    by_name = dict(ctx.ranked)
+    champion_name, champion = ctx.ranked[0]
+    children = [Individual(by_name[n].deck.clone(), parent_a=n, ops=["elite"])
+                for n, _ in ctx.ranked[: ctx.elites]]
+    slots = ctx.population_size - len(children)
+    if slots <= 0:
+        return children[: ctx.population_size]
+
+    max_depth = max(1, int(params.get("max_depth", 3)))
+    structural_fraction = min(1.0, max(0.0, float(params.get("structural_fraction", 0.25))))
+    structural_slots = int(round(slots * structural_fraction))
+    ladder_slots = slots - structural_slots
+
+    weights = params.get("depth_weights")
+    if not weights:
+        weights = [0.5 ** (d - 1) for d in range(1, max_depth + 1)]
+    weights = [max(0.0, float(w)) for w in weights][:max_depth]
+    if not weights or sum(weights) <= 0:
+        weights = [1.0]
+    total_w = sum(weights)
+    per_depth = [int(ladder_slots * w / total_w) for w in weights]
+    per_depth += [0] * (max_depth - len(per_depth))
+    per_depth[0] += ladder_slots - sum(per_depth)  # remainder to the shallowest rung
+
+    mutator = Mutator(ctx.graph, ctx.lands, ctx.budget, ctx.rng)
+    champion_deck = champion.deck
+    types = sorted(c for c in champion_deck.counts if c not in ctx.lands)
+    ctx.rng.shuffle(types)  # a partial sweep then samples a random subset
+
+    def ladder_child(depth: int, sweep_card: str | None) -> Individual:
+        child = Individual(champion_deck.clone())
+        ops: list[str] = []
+        if sweep_card is not None:
+            ops.append(mutator.swap_card(child.deck, sweep_card))
+        else:
+            for _ in range(depth):
+                entries = [c for c in child.deck.counts if c not in ctx.lands]
+                if not entries:
+                    break
+                ops.append(mutator.swap_card(child.deck, ctx.rng.choice(entries)))
+        child.deck.repair(ctx.lands, ctx.rng, ctx.fill_universe)
+        return Individual(child.deck, parent_a=champion_name, ops=ops)
+
+    for depth in range(1, max_depth + 1):
+        for i in range(per_depth[depth - 1]):
+            sweep_card = types[i % len(types)] if types else None
+            children.append(ladder_child(depth, sweep_card))
+    for _ in range(structural_slots):
+        children.append(_structural_child(ctx, champion_deck, champion_name))
+    return children[: ctx.population_size]
+
+
+def _structural_child(ctx: BreedContext, champion_deck: DeckState,
+                      champion_name: str) -> Individual:
+    """One random substitution with an unrelated implemented card — the
+    60-card-constraint form of removing/adding a card."""
+    child = Individual(champion_deck.clone())
+    deck = child.deck
+    entries = [c for c in deck.counts if c not in ctx.lands]
+    ops: list[str] = []
+    if not entries:
+        ops.append("rsub(no-op)")
+    else:
+        card = ctx.rng.choice(entries)
+        universe = [c for c in ctx.fill_universe if c not in ctx.lands and c != card]
+        if not universe:
+            ops.append("rsub(no-target)")
+        else:
+            new = ctx.rng.choice(universe)
+            deck.counts[card] -= 1
+            if deck.counts[card] == 0:
+                del deck.counts[card]
+            deck.counts[new] = deck.counts.get(new, 0) + 1
+            ops.append(f"rsub({card}->{new})")
+    deck.repair(ctx.lands, ctx.rng, ctx.fill_universe)
+    return Individual(deck, parent_a=champion_name, ops=ops)
+
+
+def deck_similarity(a: dict[str, int], b: dict[str, int]) -> float:
+    """Shared card mass of two decklists, 0..1: the fraction of the smaller
+    deck that could be matched card-for-card. Genotype-level, so noise-free
+    unlike fitness. Note: repaired decks all carry the same balanced land
+    base, so the practical floor is land_target/size (0.4 at the defaults) —
+    similarity caps must sit above it."""
+    if not a or not b:
+        return 0.0
+    shared = sum(min(n, b.get(c, 0)) for c, n in a.items())
+    return shared / min(sum(a.values()), sum(b.values()))
+
+
+def breed_crowded_crossover(ctx: BreedContext) -> list[Individual]:
+    """Diversity-preserving crossover (crowding).
+
+    Selection walks the fitness ranking and admits a deck to the elite /
+    breeding-pool set only if it is dissimilar to everything already admitted
+    (`deck_similarity` <= `similarity_cap`) — a "top K" that is top K
+    *mutually distinct*, so near-clones stop consuming pairing slots and the
+    population cannot collapse into copies of the champion. Children are
+    crossovers of random pool pairs, mutated as usual; a child too similar to
+    an already-placed deck is retried against a fresh pair (a few attempts,
+    then accepted anyway — a slot is worth more than a perfect cap). Finally,
+    `immigrants` slots take fully random decks from the implemented-card
+    universe: cheap insurance against total stagnation.
+
+    Quality is not at stake: the best deck is always admitted first (it passes
+    the cap against an empty set), elites survive unchanged, and the C2 driver
+    records champions in a separate table regardless of population composition.
+
+    Params (ctx.strategy_params):
+      similarity_cap   float, default 0.6 — two decks may not share more card
+                       mass than this (floor 0.4 at default land ratio).
+      parent_pool      int, default 10 — target size of the diverse pool.
+      immigrants       int, default 1 — random decks injected per generation.
+    """
+    if not ctx.ranked:
+        return []
+    params = ctx.strategy_params
+    cap = float(params.get("similarity_cap", 0.6))
+    parent_pool = max(2, int(params.get("parent_pool", 10)))
+    n_immigrants = max(0, int(params.get("immigrants", 1)))
+
+    by_name = dict(ctx.ranked)
+    selected: list[tuple[str, Individual]] = []
+    for name, ind in ctx.ranked:
+        if len(selected) >= max(ctx.elites, parent_pool):
+            break
+        if all(deck_similarity(ind.deck.counts, s.deck.counts) <= cap
+               for _, s in selected):
+            selected.append((name, ind))
+    elites = [Individual(by_name[n].deck.clone(), parent_a=n, ops=["elite"])
+              for n, _ in selected[: ctx.elites]]
+
+    slots = max(0, ctx.population_size - len(elites) - n_immigrants)
+    mutator = Mutator(ctx.graph, ctx.lands, ctx.budget, ctx.rng)
+    placed = [ind.deck for _, ind in selected[: ctx.elites]]
+    children: list[Individual] = []
+    while len(children) < slots:
+        for _ in range(10):  # crowding retries; the last child is accepted anyway
+            if len(selected) >= 2:
+                (name_a, ind_a), (name_b, ind_b) = ctx.rng.sample(selected, 2)
+                child_deck = crossover(ind_a.deck, ind_b.deck, ctx.rng)
+                parent_b = name_b
+            else:
+                name_a, ind_a = selected[0]
+                child_deck = ind_a.deck.clone()
+                parent_b = None
+            ops = [mutator.mutate(child_deck) for _ in range(ctx.mutations_per_child)]
+            child_deck.repair(ctx.lands, ctx.rng, ctx.fill_universe)
+            if all(deck_similarity(child_deck.counts, p.counts) <= cap for p in placed):
+                break
+        children.append(Individual(child_deck, parent_a=name_a, parent_b=parent_b, ops=ops))
+        placed.append(child_deck)
+
+    for _ in range(n_immigrants):
+        if len(elites) + len(children) >= ctx.population_size:
+            break
+        # A random deck: the champion's size/land target, a shuffled fill
+        # universe so immigrants differ from each other, repair does the rest.
+        universe = ctx.fill_universe[:]
+        ctx.rng.shuffle(universe)
+        champion_deck = ctx.ranked[0][1].deck
+        deck = DeckState({}, champion_deck.size, champion_deck.land_target)
+        deck.repair(ctx.lands, ctx.rng, universe)
+        children.append(Individual(deck, parent_a=None, ops=["immigrant"]))
+    return (elites + children)[: ctx.population_size]
+
+
+BREED_STRATEGIES: dict[str, object] = {
+    "elites-plus-crossover": breed_elites_plus_crossover,
+    "mutation-only": breed_mutation_only,
+    "elites-only": breed_elites_only,
+    "champion-ladder": breed_champion_ladder,
+    "crowded-crossover": breed_crowded_crossover,
+}
+
+
+def breed_population(strategy: str, ctx: BreedContext) -> list[Individual]:
+    """Run the named breeding strategy; SystemExit on an unknown name."""
+    fn = BREED_STRATEGIES.get(strategy)
+    if fn is None:
+        raise SystemExit(
+            f"unknown breed strategy {strategy!r}; "
+            f"available: {', '.join(sorted(BREED_STRATEGIES))}")
+    return fn(ctx)  # type: ignore[operator]
+
+
+# ── evaluation through the engine ───────────────────────────────────────────
+
+def evaluate(engine_root: Path, gen_dir: Path, candidates: list[tuple[str, Path]],
+             pool: list[Path], games: int, seed: int, agent: str, threads: int,
+             max_turns: int) -> list[str]:
+    """One `just match-series-vs-pool` run for the whole generation. Returns the results rows."""
+    # Absolute paths everywhere: the test JVM's working directory is the :ai module dir,
+    # so anything relative would resolve against the engine tree, not this repo.
+    bot_specs = ",".join(f"{name}={Path(path).resolve()}" for name, path in candidates)
+    pool_specs = ",".join(f"ref{i}={Path(p).resolve()}" for i, p in enumerate(pool))
+    out_dir = (gen_dir / "series").resolve()
+    cmd = [
+        "just", "match-series-vs-pool", bot_specs, pool_specs,
+        str(games), str(seed), agent, str(out_dir), str(max_turns), str(threads), "900",
+    ]
+    log_path = gen_dir / "series.log"
+    print(f"  running: {' '.join(cmd[:4])} ... (log: {log_path})")
+    with open(log_path, "w") as log:
+        proc = subprocess.run(cmd, cwd=engine_root, stdout=log, stderr=subprocess.STDOUT)
+    if proc.returncode != 0:
+        tail = log_path.read_text().splitlines()[-15:]
+        raise SystemExit(f"match-series failed (exit {proc.returncode}):\n" + "\n".join(tail))
+    results = out_dir / "results.csv"
+    if not results.is_file():
+        raise SystemExit(f"no results.csv under {out_dir}")
+    return results.read_text().splitlines()[1:]  # drop header
+
+
+def fitness_from_rows(rows: list[str], candidates: list[str],
+                      expected_per_candidate: int) -> dict[str, dict]:
+    """Parse results.csv rows into per-candidate W/L/D and fitness = (W + 0.5 D) / games."""
+    stats = {name: {"wins": 0, "losses": 0, "draws": 0, "games": 0} for name in candidates}
+    for row in rows:
+        if not row.strip():
+            continue
+        f = row.split(",")
+        if len(f) != 17:
+            continue
+        seat0, seat1, winner = f[2], f[3], f[6]
+        # In vs-pool mode one seat is always a candidate; count every row for the
+        # candidate seat(s) no matter who won — a pool win is a loss, an empty
+        # winner is a draw (worth 0.5 in fitness), not a missing record.
+        seats = [n for n in (seat0, seat1) if n in stats]
+        for name in seats:
+            stats[name]["games"] += 1
+        if not winner:
+            for name in seats:
+                stats[name]["draws"] += 1
+        elif winner in stats:
+            stats[winner]["wins"] += 1
+            for name in seats:
+                if name != winner:
+                    stats[name]["losses"] += 1
+        else:
+            for name in seats:
+                stats[name]["losses"] += 1
+    for name, s in stats.items():
+        s["fitness"] = (s["wins"] + 0.5 * s["draws"]) / s["games"] if s["games"] else 0.0
+        if s["games"] < expected_per_candidate:
+            s["incomplete"] = True
+        else:
+            s["incomplete"] = False
+    return stats
+
+
+# ── the loop ────────────────────────────────────────────────────────────────
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[1])
+    ap.add_argument("--generations", type=int, default=3)
+    ap.add_argument("--population", type=int, default=8)
+    ap.add_argument("--games", type=int, default=4, help="games per candidate x pool deck")
+    ap.add_argument("--seed", type=int, default=20260101,
+                    help="series seed; kept constant across generations so fitness is comparable")
+    ap.add_argument("--agent", default="live")
+    ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--max-turns", type=int, default=50)
+    ap.add_argument("--elites", type=int, default=2)
+    ap.add_argument("--breed-strategy", default="elites-plus-crossover",
+                    help="offspring criterion; one of: " + ", ".join(sorted(BREED_STRATEGIES)))
+    ap.add_argument("--breed-params", default="{}",
+                    help="strategy-specific knobs as a JSON object, e.g. "
+                         "'{\"max_depth\": 4, \"structural_fraction\": 0.3}'")
+    ap.add_argument("--mutations", type=int, default=3, help="mutations per child")
+    ap.add_argument("--budget", type=float, default=0.9,
+                    help="cosine-distance budget for the random walk (edgelists: 0.75-1.2)")
+    ap.add_argument("--land-ratio", type=float, default=0.4,
+                    help="land fraction of the deck (0.4 = 24 lands in 60)")
+    ap.add_argument("--deck-size", type=int, default=60)
+    ap.add_argument("--seed-decks", default=str(REPO / "deck_database" / "dck" / "*.dck"),
+                    help="glob of .dck files the first generation is drawn from")
+    ap.add_argument("--pool", nargs="*", default=None,
+                    help="fixed reference pool (.dck paths); default: first --pool-size of deck_database")
+    ap.add_argument("--pool-size", type=int, default=4)
+    ap.add_argument("--out", default=str(REPO / "runs"), help="run artifacts root")
+    ap.add_argument("--db", default=None,
+                    help="tracking database (default: the canonical <repo>/runs/ga.db, "
+                         "shared by every run regardless of --out)")
+    ap.add_argument("--engine", default=None, help="engine checkout (default: resolved as other tools)")
+    args = ap.parse_args()
+    if args.breed_strategy not in BREED_STRATEGIES:
+        ap.error(f"--breed-strategy must be one of: {', '.join(sorted(BREED_STRATEGIES))}")
+    try:
+        args.breed_params = json.loads(args.breed_params)
+    except json.JSONDecodeError as exc:
+        ap.error(f"--breed-params must be a JSON object: {exc}")
+    if not isinstance(args.breed_params, dict):
+        ap.error("--breed-params must be a JSON object")
+
+    rng = random.Random(args.seed)
+    engine_root = Path(argentum_target.resolve(args.engine, "deck_ga"))
+    print(f"engine: {engine_root}")
+
+    # Implemented cards, lands, and the graph.
+    implemented = argentum_coverage.implemented_names(str(engine_root))
+    print(f"implemented cards: {len(implemented)}")
+    oracle = REPO / "reports" / "scryfall-cache" / "oracle-cards.jsonl.gz"
+    if not oracle.is_file():
+        raise SystemExit(f"missing {oracle} — Scryfall bulk oracle data (type lines) is required")
+    lands = land_names(oracle) & implemented
+    graph = CardGraph(REPO / "vectors", implemented)
+    print(f"vectorised + implemented cards: {len(graph.valid_stems)}")
+    fill_universe = [graph.name_for_stem(s) for s in graph.valid_stems]
+
+    # Pool: fixed across generations.
+    import glob
+    pool_files = [Path(p) for p in (args.pool or sorted(glob.glob(
+        str(REPO / "deck_database" / "dck" / "*.dck")))[: args.pool_size])]
+    for p in pool_files:
+        if not p.is_file():
+            raise SystemExit(f"pool deck not found: {p}")
+    print(f"pool ({len(pool_files)}): {', '.join(p.name for p in pool_files)}")
+
+    # Generation 0 from real decks.
+    seed_deck_paths = sorted(glob.glob(args.seed_decks))
+    if not seed_deck_paths:
+        raise SystemExit(f"no seed decks matched {args.seed_decks}")
+    seed_deck_paths = seed_deck_paths[: max(args.population, args.elites)]
+    rng.shuffle(seed_deck_paths)
+
+    run_dir = Path(args.out) / time.strftime("%Y%m%d-%H%M%S")
+    (run_dir).mkdir(parents=True, exist_ok=True)
+    (run_dir / "config.json").write_text(json.dumps(vars(args), indent=2))
+    land_target = round(args.deck_size * args.land_ratio)
+    if land_target > len(BASIC_LANDS) * 4:
+        raise SystemExit(
+            f"land target {land_target} exceeds what {len(BASIC_LANDS)} basic lands at 4 copies "
+            "can supply — lower --land-ratio"
+        )
+
+    population: list[Individual] = []
+    for path in seed_deck_paths[: args.population]:
+        _, counts = read_dck(Path(path), implemented)
+        population.append(Individual(
+            DeckState(counts, args.deck_size, land_target),
+            parent_a=f"seed:{Path(path).name}", is_seed=True,
+        ))
+
+    db_path = Path(args.db) if args.db else REPO / "runs" / "ga.db"
+    db = deck_ga_db.GARunDB(db_path)
+    db.open_run(run_dir, args=args, engine_root=engine_root, pool=pool_files,
+                seed_decks=seed_deck_paths[: max(args.population, args.elites)],
+                land_target=land_target)
+    print(f"tracking db: {db_path}")
+
+    history_file = open(run_dir / "history.csv", "w", newline="")
+    history = csv.writer(history_file)
+    history.writerow(["generation", "candidate", "fitness", "wins", "losses", "draws",
+                      "games", "incomplete", "champion"])
+
+    champion: DeckState | None = None
+    champion_fitness = -1.0
+
+    for gen in range(args.generations):
+        gen_dir = run_dir / f"gen-{gen}"
+        cand_dir = gen_dir / "candidates"
+        cand_dir.mkdir(parents=True, exist_ok=True)
+
+        names = [f"g{gen}_c{i:02d}" for i in range(len(population))]
+        for name, ind in zip(names, population):
+            ind.name = name
+            write_dck(cand_dir / f"{name}.dck", name, ind.deck.counts)
+        gen_id = db.start_generation(gen, len(population) * len(pool_files) * args.games)
+        name_to_cand = {
+            name: db.add_candidate(
+                gen_id, name, ind.deck.counts, cand_dir / f"{name}.dck", lands=lands,
+                is_seed=ind.is_seed, parent_a=ind.parent_a, parent_b=ind.parent_b, ops=ind.ops,
+            )
+            for name, ind in zip(names, population)
+        }
+
+        print(f"\n=== generation {gen}: {len(population)} candidates x {len(pool_files)} pool "
+              f"x {args.games} games = {len(population) * len(pool_files) * args.games} games ===")
+        started = time.time()
+        try:
+            rows = evaluate(engine_root, gen_dir, list(zip(names, [cand_dir / f"{n}.dck" for n in names])),
+                            pool_files, args.games, args.seed, args.agent, args.threads, args.max_turns)
+        except SystemExit:
+            # The series run died (e.g. the engine's runaway watchdog). Salvage the
+            # games that did complete — their rows are already in results.csv — then
+            # mark the generation incomplete and end the run as failed.
+            results = gen_dir / "series" / "results.csv"
+            if results.is_file():
+                salvaged_rows = results.read_text().splitlines()[1:]
+                salvaged = db.add_games(gen_id, salvaged_rows, name_to_cand, pool_files, salvaged=True)
+                salvaged_stats = fitness_from_rows(salvaged_rows, names, args.games * len(pool_files))
+                for name in names:
+                    db.record_evaluation(name_to_cand[name], salvaged_stats[name])
+                db.mark_incomplete_below(gen_id, args.games * len(pool_files))
+                print(f"  salvaged {salvaged} completed games from the failed run")
+            db.finish("failed")
+            db.close()
+            raise
+        elapsed = time.time() - started
+        db.add_games(gen_id, rows, name_to_cand, pool_files)
+        stats = fitness_from_rows(rows, names, args.games * len(pool_files))
+        for name in names:
+            db.record_evaluation(name_to_cand[name], stats[name])
+
+        ranked = sorted(names, key=lambda n: (-stats[n]["fitness"], n))
+        db.set_gen_best(gen_id, name_to_cand[ranked[0]])
+        fitness_file = gen_dir / "fitness.csv"
+        with open(fitness_file, "w", newline="") as fp:
+            w = csv.writer(fp)
+            w.writerow(["candidate", "fitness", "wins", "losses", "draws", "games", "incomplete"])
+            for n in ranked:
+                s = stats[n]
+                w.writerow([n, f"{s['fitness']:.3f}", s["wins"], s["losses"], s["draws"],
+                            s["games"], s["incomplete"]])
+                is_champ = n == ranked[0]
+                history.writerow([gen, n, f"{s['fitness']:.3f}", s["wins"], s["losses"],
+                                  s["draws"], s["games"], s["incomplete"], is_champ])
+        history_file.flush()
+
+        best = ranked[0]
+        print(f"  ({elapsed / 60:.1f} min)  best: {best} fitness {stats[best]['fitness']:.3f} "
+              f"({stats[best]['wins']}W-{stats[best]['losses']}L-{stats[best]['draws']}D)")
+        for n in ranked:
+            s = stats[n]
+            flag = "  [incomplete]" if s["incomplete"] else ""
+            print(f"    {n}: {s['fitness']:.3f}  {s['wins']}W-{s['losses']}L-{s['draws']}D"
+                  f"  ({s['games']} games){flag}")
+
+        if stats[best]["fitness"] > champion_fitness:
+            champion_fitness = stats[best]["fitness"]
+            champion = population[names.index(best)].deck.clone()
+            write_dck(run_dir / "champion.dck", f"champion-gen{gen}", champion.counts)
+            db.add_champion_event(gen_id, name_to_cand[best], champion_fitness)
+        write_dck(gen_dir / "champion.dck", f"gen{gen}-best", population[names.index(best)].deck.counts)
+        db.finish_generation(gen_id)
+
+        if gen == args.generations - 1:
+            break
+
+        # Breed the next generation with the selected strategy (BREED_STRATEGIES).
+        by_name = dict(zip(names, population))
+        population = breed_population(args.breed_strategy, BreedContext(
+            ranked=[(n, by_name[n]) for n in ranked],
+            population_size=args.population,
+            elites=args.elites,
+            mutations_per_child=args.mutations,
+            budget=args.budget,
+            graph=graph,
+            lands=lands,
+            fill_universe=fill_universe,
+            rng=rng,
+            strategy_params=args.breed_params,
+        ))
+
+    history_file.close()
+    db.finish("complete")
+    db.close()
+    print(f"\ndone. artifacts: {run_dir}  db: {db_path}")
+    if champion is not None:
+        print(f"champion fitness {champion_fitness:.3f} — {run_dir / 'champion.dck'}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

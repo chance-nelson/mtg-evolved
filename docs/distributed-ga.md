@@ -1,0 +1,268 @@
+# Distributed deck GA — BOINC-style command and control
+
+Speeds up GA epochs by spreading game play across many machines. One **C2
+server** owns the work queue, the epoch lifecycle (generation planning,
+breeding, champions) and the tracking database. **Clients** pull as many
+games as they can run in parallel, play them in one engine JVM each, and
+submit result rows with metadata. Everything runs in Docker; the same code
+also runs bare-metal for development.
+
+```
+            ┌──────────────────────────── C2 server ────────────────────────────┐
+            │  HTTP API ──► work queue (SQLite) ──► epoch driver                │
+            │     ▲                │   leases,        gen planning, breeding,   │
+            │     │                │   retries        champions, artifacts      │
+            │  results         pending units            │                       │
+            │     │                ▼                     ▼                       │
+            │  server.db   ┌──────────────┐      c2.db schema (deck_ga_db)      │
+            └──┼───────────┤ clients pool │      runs/generations/candidates/   │
+               │           └──────────────┘      games/champion_events          │
+        ┌──────┴───────┐
+        │ worker × N   │  per cycle: POST /api/work (capacity) ──► batch spec ──►
+        │ (docker)     │  engine: MatchSeriesBenchmark -DmatchSeriesBatchSpec ──►
+        │              │  parse results.csv ──► POST /api/results (+ metadata)   │
+        └──────────────┘
+```
+
+## Components
+
+| Piece | Where | What it is |
+|---|---|---|
+| Engine batch mode | engine `ai/src/test/.../MatchSeriesBenchmark.kt` | plays a JSON spec of unrelated games in one JVM, per-game logs, `results.csv`. See engine `docs/ai/match-series.md` § Batch mode |
+| C2 core | `tools/distributed/c2_core.py` | HTTP-free state: queue, leases, epochs, breeding, champions |
+| C2 server | `tools/distributed/c2_server.py` | thin HTTP shell over the core + a tick thread |
+| Client | `tools/distributed/client.py` | poll → batch spec → engine → map rows → submit; heartbeat/lease-renew thread; `--dry-run` fake engine |
+| Docker | `distributed/docker/` | `Dockerfile.c2`, compose stack, `.env.example`, `create-epoch.sh` |
+| Worker image | engine repo `docker/Dockerfile.worker` | pre-built engine (Gradle cache baked in) + python |
+
+The server reuses the local driver's GA machinery by import — `deck_ga.py`
+(card graph, mutator, crossover, repair, fitness) and `deck_ga_db.py` (the
+tracking schema). A distributed run is recorded exactly like a local one:
+`tools/deck_ga_db.py --db runs/c2.db trajectory --run N` works on both.
+
+## Quick start (Docker)
+
+```bash
+cd distributed/docker
+cp .env.example .env        # fill in host paths + C2_TOKEN
+docker compose up --build -d
+docker compose up --scale client=3 -d   # add workers any time
+
+# Create an epoch (decks under DECK_DB_DIR are translated to container paths):
+./create-epoch.sh \
+    --seeds  /abs/path/deck_database/dck/deckA.dck /abs/path/deck_database/dck/deckB.dck \
+    --pool   /abs/path/deck_database/dck/deckC.dck /abs/path/deck_database/dck/deckD.dck \
+    --population 6 --games 4 --generations 3 --agent v0 --name my-first-epoch
+
+# Watch:
+curl -s localhost:8080/api/health          # queue depth + live clients
+open http://localhost:8080/admin           # admin panel (see § Admin panel)
+docker compose logs -f client              # per-worker poll/submit lines
+docker compose exec c2 python3 /app/tools/distributed/../../tools/deck_ga_db.py \
+    --db /data/c2.db trajectory --run 1    # or query server.db from the host
+```
+
+The C2 server needs read-only mounts of: the vector corpus (`VECTORS_DIR`,
+mutation graph), the Scryfall oracle dump (`ORACLE_FILE`, land
+classification), the deck database (`DECK_DB_DIR`, seed/pool decks) and an
+engine checkout (`ENGINE_DIR`, implemented-card validation). Worker images
+bake the engine in, so workers need no mounts beyond the client script
+(`REPO_DIR/tools/distributed`, bind-mounted read-only).
+
+## Bare metal (development)
+
+```bash
+# server (paths default to the local repo layout)
+python3 tools/distributed/c2_server.py --db runs/c2.db --data-dir runs \
+    --port 8080 --token devtoken
+
+# worker, fake engine first (no engine needed):
+python3 tools/distributed/client.py --c2-url http://localhost:8080 \
+    --token devtoken --client-id w1 --capacity 8 --dry-run
+
+# worker with the real engine:
+python3 tools/distributed/client.py --c2-url http://localhost:8080 \
+    --token devtoken --client-id w1 --capacity 8 --engine-dir ../argentum-engine
+```
+
+## API
+
+All endpoints are JSON. Mutating endpoints require `X-C2-Token` when the
+server runs with `--token`/`$C2_TOKEN`.
+
+| Endpoint | Body | Returns |
+|---|---|---|
+| `POST /api/register` / `/api/heartbeat` | `{client_id, capacity, engine_commit?, info?}` | `{ok, lease_sec, max_attempts}` |
+| `POST /api/work` | `{client_id, capacity}` | `{games: [unit...], lease_sec}` — leases up to `capacity` units, FIFO |
+| `POST /api/renew` | `{client_id, game_ids}` | `{renewed}` — extends leases on in-flight units |
+| `POST /api/results` | `{client_id, results: [{game_id, row, metadata?}]}` | `{accepted: [...], rejected: [{game_id, reason}]}` |
+| `POST /api/epochs` | epoch config fields (see `EpochConfig`) | `{epoch_id, run_id, run_dir}` |
+| `GET /api/epochs`, `GET /api/epochs/<id>` | — | status + queue counts per generation |
+| `POST /api/epochs/<id>/stop` | — | `{ok, status}` — pending units dropped, in-flight still accepted |
+| `GET /api/health` | — | queue summary + live client count (no token) |
+
+A work unit carries everything a game needs — no deck files on the worker:
+
+```json
+{
+  "game_id": "e1-g0-g0_c03-r0-2",
+  "epoch_id": 1, "generation": 0,
+  "candidate": "g0_c03", "opponent": "ref0",
+  "seed": 2654081153,
+  "deck_a": {"name": "g0_c03", "cards": {"Lightning Bolt": 4, "...": 0}},
+  "deck_b": {"name": "ref0",   "cards": {"Counterspell": 4, "...": 0}},
+  "agent": "v0", "max_turns": 50, "timeout_sec": 900, "lease_sec": 900
+}
+```
+
+`deck_a`/`deck_b` are seat-ordered: even game index → candidate on seat 0,
+odd → candidate on seat 1 (mirrors the engine's vs-pool seat swap). Seeds
+follow `MatchSeriesConfig.poolSeedFor`, so candidates are paired exactly as
+in a local run.
+
+## Admin panel
+
+`GET /admin` serves a single-file web panel (no external dependencies — it
+ships as `tools/distributed/admin.html` and is baked into the `mtg-c2` image).
+Log in with the server token (stored in `sessionStorage`; the data APIs
+require `X-C2-Token` like the mutating endpoints, the page itself is open).
+On a remote box, reach it through an SSH tunnel:
+
+```bash
+ssh -L 8090:localhost:8090 -p 2222 agent@ougi.chancen.xyz
+# then open http://localhost:8090/admin
+```
+
+What it shows:
+
+- **Epoch progress** — every epoch with strategy, status, a done/total work
+  unit bar, and generation counter; auto-refreshes every 5 s (toggleable).
+  Clicking an epoch opens its config, a per-generation table (units, best/mean
+  fitness, games recorded) and the champion track.
+- **Lineage** — an SVG family tree per run: one column per generation, nodes
+  coloured by fitness, edges for both parent links, markers for seeds (S),
+  elites (E), immigrants (I), champions (★) and generation bests (◆).
+- **Individuals** — clicking a node opens a drawer with the decklist
+  (nonbasics + lands), the mutation trail, the per-game record (opponent,
+  seed, seat, outcome, turns), and clickable ancestor/children chips to walk
+  the family in either direction.
+
+The panel is read-only. Its data comes from four token-guarded endpoints
+(queries in `tools/distributed/admin_api.py`):
+
+| Endpoint | Returns |
+|---|---|
+| `GET /admin/api/overview` | epochs + progress + clients + queue summary |
+| `GET /admin/api/epoch/<id>` | config, per-generation progress + fitness, champions |
+| `GET /admin/api/run/<run_id>/lineage` | every candidate with parent links |
+| `GET /admin/api/candidate/<cand_id>` | decklist, per-game record, ancestors, children |
+
+## Reliability model
+
+- **Leases.** `POST /api/work` marks units `assigned` with a
+  `lease_until = now + lease_sec`. The client renews (`/api/renew`,
+  `/api/heartbeat`) from a background thread every `lease/3`, so batches
+  longer than the lease are not requeued mid-flight.
+- **Crashed clients.** A dead client stops renewing; its lease expires and
+  the tick thread returns its units to the queue (`release_expired_leases`).
+  Any live client picks them up. Units retry up to `max_attempts` (default
+  3), then fail loudly with `error='lease expired after N attempts'` —
+  failures are visible in the DB, never silently dropped.
+- **Partial engine death.** If the engine JVM is killed mid-batch (runaway
+  watchdog halt, OOM), the client submits the rows already in
+  `results.csv`; the rest requeue via lease expiry. The generation completes
+  when every unit is `done` or `failed`; candidates with missing games get
+  `incomplete=1` and their fitness reflects only completed games.
+- **Duplicate results.** Submitting a `done` unit is rejected
+  (`already submitted`) — a requeued-then-redone game cannot double-count.
+- **Row validation.** A submitted row must have 17 fields and match its
+  unit's two bot names (either seat order) and seed, or it is rejected 422.
+
+## Epoch lifecycle
+
+1. `POST /api/epochs` validates config and decks (every card must be engine-
+   implemented; DFC names resolve like everywhere else), creates the `runs`
+   row and the artifact directory, then plans generation 0 from the seed
+   decks and enqueues `population × pool × games` work units.
+2. As results land, the tick thread checks generation completion. When the
+   last unit of a generation settles: fitness is computed
+   (`fitness_from_rows`), candidates updated, gen best set, champion event
+   recorded on **strict improvement** (ties never dethrone), champion deck
+   written to the run directory, `fitness.csv` written for artifact parity.
+3. The next generation is bred server-side with the selected offspring
+   criterion (`breed_strategy`, default `elites-plus-crossover`) — the same
+   registry the local driver uses. Breeding RNG is seeded from
+   `breeding_seed + generation × 1009` — deterministic per epoch config.
+4. After `max_generations`, the epoch (and its run) is marked `complete`.
+
+## Breeding strategies
+
+The offspring criterion is pluggable. Strategies live in one registry —
+`deck_ga.BREED_STRATEGIES` — and both entry points breed through it: the C2
+server via the epoch's `breed_strategy` field, the local driver via
+`--breed-strategy`. An unknown name is rejected at epoch creation (or at
+argument parsing), before any game is queued.
+
+| Strategy | What it does |
+|---|---|
+| `elites-plus-crossover` (default) | Top `elites` survive unchanged; the rest are crossover children of the top half, each with `mutations_per_child` graph-walk mutations. One-candidate populations fall back to single-parent mutation. |
+| `mutation-only` | Elites survive; every child is a single-parent mutant — recombination off. Use to measure how much crossover contributes. |
+| `elites-only` | Pure selection: only the top `elites` survive, no variation. The population shrinks to `elites` — legitimate, and useful as a stagnation baseline. |
+| `champion-ladder` | Champion-focused local search: the best deck survives, and the remaining slots are its mutation neighbourhood — depth-1 children each substitute one *distinct* non-land card with a graph neighbour (a systematic sweep), deeper rungs chain 2, 3, … substitutions, and a share of slots gets a random substitution with an unrelated card (the 60-card-constraint form of removing/adding a card). |
+| `crowded-crossover` | Diversity-preserving crossover: the elite/breeding-pool set is chosen by walking the fitness ranking and admitting only decks dissimilar to everything already admitted (`deck_similarity` ≤ cap — a "top K" that is top K *mutually distinct*); children are crossovers of pool pairs, retried against fresh pairings when too similar to a placed deck; `immigrants` slots take fully random decks. Quality is safe: the best deck is always admitted first, and champions are recorded separately regardless of population composition. |
+
+Strategy-specific knobs go through `breed_params` (epoch config field /
+`--breed-params` JSON / `create-epoch.sh --breed-params`). `champion-ladder`
+reads: `max_depth` (default 3), `structural_fraction` (default 0.25),
+`depth_weights` (default geometric 1, ½, ¼, …). `crowded-crossover` reads:
+`similarity_cap` (default 0.6; repaired decks share the same balanced land
+base, so the metric's floor is 0.4 and caps must sit above it), `parent_pool`
+(default 10), `immigrants` (default 1).
+
+Adding one: write `def my_strategy(ctx: deck_ga.BreedContext) ->
+list[deck_ga.Individual]` in `tools/deck_ga.py` (the context carries the
+ranked previous generation, population/elites/mutation parameters, the card
+graph, land set, fill universe, RNG and `strategy_params`), register it in
+`BREED_STRATEGIES`, and it is available to both drivers immediately. A
+strategy owns the lineage fields (`parent_a`/`parent_b`/`ops`) — they are what
+lets any deck be walked back to its seed decks.
+
+## Querying results
+
+The C2 database is a `deck_ga_db` database plus operational tables
+(`clients`, `epochs`, `work_units`):
+
+```bash
+python3 tools/deck_ga_db.py --db runs/c2.db trajectory --run 1
+python3 tools/deck_ga_db.py --db runs/c2.db champions --run 1
+python3 tools/deck_ga_db.py --db runs/c2.db lineage --run 1 --candidate g2_c03
+python3 tools/deck_ga_db.py --db runs/c2.db --sql \
+    "SELECT game_id, client_id, state, attempts FROM work_units LIMIT 20"
+```
+
+Worker metadata (wall time, engine commit, hostname) lives in
+`work_units.metadata_json`.
+
+## Testing
+
+```bash
+cd tools/distributed
+python3 -m unittest test_distributed -v     # core + HTTP + client, no engine/vectors
+```
+
+The suite stubs the vector graph, uses synthetic implemented-card sets and
+runs the real HTTP server on an ephemeral port. The client's `--dry-run`
+mode drives the same pipeline end-to-end without the engine.
+
+## Known limitations
+
+- **One queue, FIFO.** Priority scheduling and work-unit prefetch limits are
+  not implemented; a client pulls exactly `capacity` units per poll.
+- **Breeding needs the vector corpus.** The C2 server loads the ~0.5 GB
+  matrix at first breeding. Workers never touch it.
+- **No result cross-checking.** BOINC validates results against redundant
+  copies; here the engine is deterministic (paired seeds), so one copy is
+  authoritative. A malicious/buggy client could still submit fabricated rows
+  that pass format validation — run only with tokens you control.
+- **Epoch stall without workers.** If no client polls, the epoch simply
+  waits; there is no deadline.

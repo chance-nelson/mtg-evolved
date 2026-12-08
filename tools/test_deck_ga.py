@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Tests for the pure functions of the deck GA driver (tools/deck_ga.py).
+
+Run: python3 tools/test_deck_ga.py
+"""
+
+from __future__ import annotations
+
+import random
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import deck_ga
+from deck_ga import fitness_from_rows, norm_name, resolve_to_engine
+
+# 17-field results.csv rows.
+ROW_CAND_WIN = "c0-vs-ref0,0,c0,ref0,111,0,c0,15,320,42000,20,-3,true,0,,,h1"
+ROW_POOL_WIN = "c0-vs-ref0,1,c0,ref0,222,1,ref0,16,360,6700,22,16,true,0,,,h2"
+ROW_DRAW = "c0-vs-ref1,0,c0,ref1,333,,,18,400,30000,,,true,0,timeout(900s),,h3"
+ROW_SHORT = "broken,row"
+
+
+class FitnessFromRowsTest(unittest.TestCase):
+    def test_pool_win_counts_as_loss(self):
+        stats = fitness_from_rows([ROW_POOL_WIN], ["c0"], expected_per_candidate=1)
+        self.assertEqual(
+            (stats["c0"]["wins"], stats["c0"]["losses"], stats["c0"]["draws"], stats["c0"]["games"]),
+            (0, 1, 0, 1),
+        )
+        self.assertEqual(stats["c0"]["fitness"], 0.0)
+
+    def test_draw_counts_half(self):
+        stats = fitness_from_rows([ROW_DRAW], ["c0"], expected_per_candidate=1)
+        self.assertEqual(
+            (stats["c0"]["wins"], stats["c0"]["losses"], stats["c0"]["draws"], stats["c0"]["games"]),
+            (0, 0, 1, 1),
+        )
+        self.assertEqual(stats["c0"]["fitness"], 0.5)
+
+    def test_mixed_record_and_incomplete_flag(self):
+        rows = [ROW_CAND_WIN, ROW_POOL_WIN, ROW_DRAW]
+        stats = fitness_from_rows(rows, ["c0", "c1"], expected_per_candidate=3)
+        # c0 played all three; c1 appears in none of them.
+        self.assertEqual(
+            (stats["c0"]["wins"], stats["c0"]["losses"], stats["c0"]["draws"], stats["c0"]["games"]),
+            (1, 1, 1, 3),
+        )
+        self.assertEqual(stats["c0"]["fitness"], (1 + 0.5) / 3)
+        self.assertFalse(stats["c0"]["incomplete"])
+        self.assertTrue(stats["c1"]["incomplete"])  # 0 of 3 games recorded
+
+    def test_short_rows_are_ignored(self):
+        stats = fitness_from_rows([ROW_SHORT, ""], ["c0"], expected_per_candidate=1)
+        self.assertEqual(stats["c0"]["games"], 0)
+        self.assertTrue(stats["c0"]["incomplete"])
+
+
+class NameMappingTest(unittest.TestCase):
+    def test_norm_name(self):
+        self.assertEqual(norm_name("Questing Druid // Seek the Beast"), "questing_druid_seek_the_beast")
+        self.assertEqual(norm_name("Glistener Elf"), "glistener_elf")
+
+    def test_resolve_to_engine_dfc(self):
+        implemented = {"Questing Druid", "Forest"}
+        self.assertEqual(resolve_to_engine("Questing Druid // Seek the Beast", implemented),
+                         "Questing Druid")
+        self.assertEqual(resolve_to_engine("Forest", implemented), "Forest")
+        # Unresolvable names pass through for the engine's own validation to reject.
+        self.assertEqual(resolve_to_engine("Not A Card", implemented), "Not A Card")
+
+
+class BreedStrategyTest(unittest.TestCase):
+    """The offspring criterion is pluggable (deck_ga.BREED_STRATEGIES). These
+    tests pin the contract every strategy must honour: lineage recorded, the
+    population filled (or shrunk deliberately), and repaired decks valid."""
+
+    # 20 nonbasics x 4 copies = 80 — enough for disjoint deck families in the
+    # crowding tests (9 types x 4 = 36 non-land cards per deck) and for repair
+    # to fill a 60-card deck (24 lands) from this universe alone.
+    NONBASIC = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon",
+                "Zeta", "Eta", "Theta", "Iota", "Kappa",
+                "Lambda", "Mu", "Nu", "Xi", "Omicron", "Pi", "Rho",
+                "Sigma", "Tau", "Upsilon"]
+    # repair() adds from BASIC_LANDS and counts against the `lands` set passed
+    # in — the fixture must use the same universe or the land target drifts.
+    LANDS = set(deck_ga.BASIC_LANDS)
+    SIZE = 60
+    LAND_TARGET = 24
+
+    class _StubGraph:
+        def __init__(self):
+            self.valid_stems = list(BreedStrategyTest.NONBASIC)
+
+        def name_for_stem(self, stem):
+            return stem
+
+        def neighbors(self, stem, budget):
+            return [n for n in self.valid_stems if n != stem]
+
+    def _parent(self, name, seed):
+        rng = random.Random(seed)
+        deck = deck_ga.DeckState({"Alpha": 4, "Beta": 4, "Mountain": 26, "Forest": 26},
+                                 self.SIZE, self.LAND_TARGET)
+        deck.repair(self.LANDS, rng, self.NONBASIC)
+        return deck_ga.Individual(deck, name=name)
+
+    def _ctx(self, n_parents, population, elites, seed=7):
+        ranked = [(f"p{i}", self._parent(f"p{i}", seed=i)) for i in range(n_parents)]
+        return deck_ga.BreedContext(
+            ranked=ranked, population_size=population, elites=elites,
+            mutations_per_child=2, budget=0.9, graph=self._StubGraph(),
+            lands=self.LANDS, fill_universe=self.NONBASIC, rng=random.Random(seed))
+
+    def _assert_valid_population(self, out):
+        for ind in out:
+            self.assertEqual(ind.deck.total(), self.SIZE)
+            self.assertEqual(ind.deck.lands(self.LANDS), self.LAND_TARGET)
+            self.assertTrue(all(c <= 4 for c in ind.deck.counts.values()))
+
+    def test_default_strategy_lineage_and_invariants(self):
+        out = deck_ga.breed_population("elites-plus-crossover", self._ctx(4, 6, 2))
+        self.assertEqual(len(out), 6)
+        # Elites first: unchanged clones, elite op, no second parent.
+        for ind in out[:2]:
+            self.assertEqual(ind.ops, ["elite"])
+            self.assertIsNone(ind.parent_b)
+            self.assertIn(ind.parent_a, ("p0", "p1"))
+        # The rest: crossover children of the top half, with a mutation trail.
+        for ind in out[2:]:
+            self.assertIsNotNone(ind.parent_a)
+            self.assertIsNotNone(ind.parent_b)
+            self.assertNotEqual(ind.parent_a, ind.parent_b)
+            self.assertTrue(ind.ops)
+        self._assert_valid_population(out)
+
+    def test_mutation_only_children_have_a_single_parent(self):
+        out = deck_ga.breed_population("mutation-only", self._ctx(4, 5, 1))
+        self.assertEqual(len(out), 5)
+        self.assertEqual(out[0].ops, ["elite"])
+        for ind in out[1:]:
+            self.assertIsNotNone(ind.parent_a)
+            self.assertIsNone(ind.parent_b)
+        self._assert_valid_population(out)
+
+    def test_elites_only_is_pure_selection(self):
+        out = deck_ga.breed_population("elites-only", self._ctx(4, 6, 2))
+        self.assertEqual(len(out), 2)
+        self.assertEqual([i.parent_a for i in out], ["p0", "p1"])
+        self._assert_valid_population(out)
+
+    def test_single_parent_fallback_when_only_one_candidate(self):
+        # A one-seed-deck start cannot crossover; children mutate the single
+        # parent instead of raising (the pre-registry code crashed here).
+        out = deck_ga.breed_population("elites-plus-crossover", self._ctx(1, 3, 1))
+        self.assertEqual(len(out), 3)
+        self.assertIsNone(out[1].parent_b)
+        self.assertEqual(out[1].parent_a, "p0")
+        self._assert_valid_population(out)
+
+    def test_empty_population_returns_empty(self):
+        ctx = self._ctx(2, 4, 1)
+        ctx.ranked = []
+        self.assertEqual(deck_ga.breed_population("elites-plus-crossover", ctx), [])
+        self.assertEqual(deck_ga.breed_population("mutation-only", ctx), [])
+        self.assertEqual(deck_ga.breed_population("elites-only", ctx), [])
+
+    def test_same_rng_produces_same_children(self):
+        out1 = deck_ga.breed_population("elites-plus-crossover", self._ctx(3, 5, 2, seed=11))
+        out2 = deck_ga.breed_population("elites-plus-crossover", self._ctx(3, 5, 2, seed=11))
+        self.assertEqual([repr(sorted(i.deck.counts.items())) for i in out1],
+                         [repr(sorted(i.deck.counts.items())) for i in out2])
+
+    def test_unknown_strategy_exits_with_the_list(self):
+        with self.assertRaises(SystemExit) as cm:
+            deck_ga.breed_population("nope", self._ctx(2, 2, 1))
+        self.assertIn("elites-plus-crossover", str(cm.exception))
+
+    # -- champion-ladder -------------------------------------------------------
+
+    def _ladder_ctx(self, population=6, elites=1, params=None):
+        ctx = self._ctx(4, population, elites)
+        ctx.strategy_params = params or {}
+        return ctx
+
+    def test_champion_ladder_focuses_on_the_best(self):
+        out = deck_ga.breed_population(
+            "champion-ladder",
+            self._ladder_ctx(params={"max_depth": 3, "structural_fraction": 0.0}))
+        self.assertEqual(len(out), 6)
+        # The champion survives unchanged as the first elite...
+        self.assertEqual(out[0].ops, ["elite"])
+        self.assertEqual(out[0].parent_a, "p0")
+        # ...and every child is bred from ranked[0] alone.
+        for ind in out[1:]:
+            self.assertEqual(ind.parent_a, "p0")
+            self.assertIsNone(ind.parent_b)
+            self.assertTrue(ind.ops)
+        self._assert_valid_population(out)
+
+    def test_champion_ladder_depth_one_children_are_one_swap_away(self):
+        ctx = self._ladder_ctx(population=4, elites=1,
+                               params={"max_depth": 1, "structural_fraction": 0.0})
+        out = deck_ga.breed_population("champion-ladder", ctx)
+        champion = dict(out[0].deck.counts)
+        differing = 0
+        for ind in out[1:]:
+            delta = {c: ind.deck.counts.get(c, 0) - champion.get(c, 0)
+                     for c in set(ind.deck.counts) | set(champion)}
+            delta = {c: n for c, n in delta.items() if n}
+            # One substitution = exactly one -1 and one +1 (repair is a no-op
+            # after a non-land->non-land swap); no-op swaps stay identical.
+            if sum(abs(n) for n in delta.values()) == 2:
+                differing += 1
+        self.assertGreaterEqual(differing, 2)  # the sweep does something
+        self._assert_valid_population(out)
+
+    def test_champion_ladder_deeper_children_stay_near_the_champion(self):
+        ctx = self._ladder_ctx(population=5, elites=1,
+                               params={"max_depth": 3, "structural_fraction": 0.0,
+                                       "depth_weights": [0, 0, 1]})  # all depth-3
+        out = deck_ga.breed_population("champion-ladder", ctx)
+        champion = dict(out[0].deck.counts)
+        for ind in out[1:]:
+            delta = {c: abs(ind.deck.counts.get(c, 0) - champion.get(c, 0))
+                     for c in set(ind.deck.counts) | set(champion)}
+            # Three chained swaps move at most 3 copies out and 3 in.
+            self.assertLessEqual(sum(delta.values()), 6)
+        self._assert_valid_population(out)
+
+    def test_champion_ladder_structural_children_use_random_substitution(self):
+        ctx = self._ladder_ctx(population=4, elites=1,
+                               params={"max_depth": 1, "structural_fraction": 1.0})
+        out = deck_ga.breed_population("champion-ladder", ctx)
+        for ind in out[1:]:
+            self.assertTrue(all(op.startswith("rsub(") for op in ind.ops), ind.ops)
+        self._assert_valid_population(out)
+
+    def test_champion_ladder_allocation_covers_all_slots(self):
+        # Indivisible weights + a structural share: every slot still filled.
+        ctx = self._ladder_ctx(population=7, elites=2,
+                               params={"max_depth": 3, "structural_fraction": 0.3,
+                                       "depth_weights": [1, 1, 1]})
+        out = deck_ga.breed_population("champion-ladder", ctx)
+        self.assertEqual(len(out), 7)
+        self._assert_valid_population(out)
+
+    def test_champion_ladder_deterministic(self):
+        out1 = deck_ga.breed_population("champion-ladder",
+                                        self._ladder_ctx(params={"max_depth": 2}))
+        out2 = deck_ga.breed_population("champion-ladder",
+                                        self._ladder_ctx(params={"max_depth": 2}))
+        self.assertEqual([repr(sorted(i.deck.counts.items())) for i in out1],
+                         [repr(sorted(i.deck.counts.items())) for i in out2])
+
+    def _hand_deck(self, name, types):
+        """A valid 60/24 deck built by hand: 24 balanced lands + nonbasics
+        cycled to 36, all at most 4 copies. Deterministic — two calls with the
+        same types give identical decks (clones)."""
+        counts = {land: 4 for land in sorted(self.LANDS)}
+        i = 0
+        while sum(counts.values()) < self.SIZE and i < 1000:
+            t = types[i % len(types)]
+            if counts.get(t, 0) < 4:
+                counts[t] = counts.get(t, 0) + 1
+            i += 1
+        return deck_ga.Individual(
+            deck_ga.DeckState(counts, self.SIZE, self.LAND_TARGET), name=name)
+
+    def test_deck_similarity(self):
+        a = {"Alpha": 4, "Beta": 2, "Mountain": 54}
+        self.assertAlmostEqual(deck_ga.deck_similarity(a, dict(a)), 1.0)
+        self.assertEqual(deck_ga.deck_similarity(a, {"Gamma": 60}), 0.0)
+        b = {"Alpha": 4, "Beta": 2, "Gamma": 54}  # 6 of 60 shared
+        self.assertAlmostEqual(deck_ga.deck_similarity(a, b), 6 / 60)
+        self.assertEqual(deck_ga.deck_similarity({}, a), 0.0)
+
+    def test_crowded_crossover_keeps_distinct_elites(self):
+        # Two clone families: p1 duplicates p0, p3 duplicates p2. With a 0.5
+        # cap the greedy walk admits p0 and p2 (similarity 0.4 — the shared
+        # land base) and rejects the clones (1.0).
+        ranked = [
+            ("p0", self._hand_deck("p0", self.NONBASIC[:9])),
+            ("p1", self._hand_deck("p1", self.NONBASIC[:9])),
+            ("p2", self._hand_deck("p2", self.NONBASIC[9:18])),
+            ("p3", self._hand_deck("p3", self.NONBASIC[9:18])),
+        ]
+        self.assertAlmostEqual(deck_ga.deck_similarity(
+            ranked[0][1].deck.counts, ranked[1][1].deck.counts), 1.0)
+        self.assertAlmostEqual(deck_ga.deck_similarity(
+            ranked[0][1].deck.counts, ranked[2][1].deck.counts), 0.4)
+        ctx = deck_ga.BreedContext(
+            ranked=ranked, population_size=4, elites=2, mutations_per_child=1,
+            budget=0.9, graph=self._StubGraph(), lands=self.LANDS,
+            fill_universe=self.NONBASIC, rng=random.Random(3),
+            strategy_params={"similarity_cap": 0.5, "parent_pool": 4,
+                             "immigrants": 0})
+        out = deck_ga.breed_population("crowded-crossover", ctx)
+        self.assertEqual(len(out), 4)
+        self.assertEqual(sorted(i.parent_a for i in out[:2]), ["p0", "p2"])
+        self._assert_valid_population(out)
+
+    def test_crowded_crossover_injects_immigrants(self):
+        ranked = [("p0", self._hand_deck("p0", self.NONBASIC[:9]))]
+        ctx = deck_ga.BreedContext(
+            ranked=ranked, population_size=4, elites=1, mutations_per_child=1,
+            budget=0.9, graph=self._StubGraph(), lands=self.LANDS,
+            fill_universe=self.NONBASIC, rng=random.Random(9),
+            strategy_params={"immigrants": 2})
+        out = deck_ga.breed_population("crowded-crossover", ctx)
+        self.assertEqual(len(out), 4)
+        immigrants = [i for i in out if i.ops == ["immigrant"]]
+        self.assertEqual(len(immigrants), 2)
+        self.assertIsNone(immigrants[0].parent_a)
+        # Immigrants differ from each other (shuffled fill universe).
+        self.assertNotEqual(
+            repr(sorted(immigrants[0].deck.counts.items())),
+            repr(sorted(immigrants[1].deck.counts.items())))
+        self._assert_valid_population(out)
+
+    def test_crowded_crossover_deterministic(self):
+        def build():
+            ranked = [("p0", self._hand_deck("p0", self.NONBASIC[:9])),
+                      ("p1", self._hand_deck("p1", self.NONBASIC[9:18]))]
+            ctx = deck_ga.BreedContext(
+                ranked=ranked, population_size=4, elites=1, mutations_per_child=1,
+                budget=0.9, graph=self._StubGraph(), lands=self.LANDS,
+                fill_universe=self.NONBASIC, rng=random.Random(4),
+                strategy_params={"immigrants": 1})
+            return deck_ga.breed_population("crowded-crossover", ctx)
+        out1, out2 = build(), build()
+        self.assertEqual([repr(sorted(i.deck.counts.items())) for i in out1],
+                         [repr(sorted(i.deck.counts.items())) for i in out2])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
