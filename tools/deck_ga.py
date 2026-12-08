@@ -787,7 +787,7 @@ def main() -> int:
                          "'{\"max_depth\": 4, \"structural_fraction\": 0.3}'")
     ap.add_argument("--mutations", type=int, default=3, help="mutations per child")
     ap.add_argument("--budget", type=float, default=0.9,
-                    help="cosine-distance budget for the random walk (edgelists: 0.75-1.2)")
+                    help="cosine-distance budget for the random walk (typical: 0.75-1.2)")
     ap.add_argument("--land-ratio", type=float, default=0.4,
                     help="land fraction of the deck (0.4 = 24 lands in 60)")
     ap.add_argument("--deck-size", type=int, default=60)

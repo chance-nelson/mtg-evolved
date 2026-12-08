@@ -137,7 +137,7 @@ obtain or regenerate each one:
 | `vectors/*.mtgvec` | ~546 MB | `card2.py` (needs FlagEmbedding + torch) over `card_database/atomic_cards.json` |
 | `card_database/atomic_cards.json` | ~156 MB | MTGJSON 5.3.0 `atomic_cards.json` |
 | `card/`, `vectors/card_metadata/`, `vectors/card_text_embeddings/` | split vectors | produced by `card.py` / `card2.py` |
-| `edgelist_*.csv`, `mtg_metadata_edgelist.csv` | ~10 GB | `make graph THRESH=0.9` (regenerable, never regenerate all ten) |
+| ~~edgelists~~ | ~10 GB | **archived, unused** — the July-2026 materialised graphs live in `mtg-bot/_archive/edgelists/`; no current tool reads them (the GA reads `vectors/` directly). Regenerate one threshold into `edgelists/` with `make graph THRESH=0.9` if ever needed |
 | `forge-runtime/` + `forge-installer-2.0.13.jar` | ~785 MB | Forge 2.0.13 installer (legacy simulation half) |
 | `match_logs/` | ~415 MB | results of past Forge runs (regenerable by playing games) |
 | `reports/` | ~167 MB | derived caches: the precomputed similarity matrix (`deck_ga_matrix.npy`, rebuilt automatically by `deck_ga.py` when missing), the Scryfall oracle dump, coverage JSONs |

@@ -42,8 +42,9 @@ link-data:
 	bash scripts/link-data.sh
 
 graph:
+	mkdir -p edgelists
 	$(PY) build_edgelist.py --dir ./vectors --metric euclidean \
-	    --threshold $(THRESH) --output edgelist_$(THRESH).csv
+	    --threshold $(THRESH) --output edgelists/edgelist_$(THRESH).csv
 
 docker-build:
 	docker build -f distributed/docker/Dockerfile.c2 -t mtg-c2 .

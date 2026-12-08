@@ -15,8 +15,7 @@ SRC="${1:-${MTG_BOT_DATA:-$REPO/../mtg-bot}}"
 echo "data workspace: $SRC"
 
 # Directories and files that may be symlinked in as-is.
-ASSETS=(vectors card_database card env forge-runtime match_logs runs reports
-        mtg_metadata_edgelist.csv)
+ASSETS=(vectors card_database card env forge-runtime match_logs runs reports)
 
 for name in "${ASSETS[@]}"; do
     src="$SRC/$name"
@@ -45,11 +44,8 @@ for jar in "$SRC"/forge-installer-*.jar; do
     echo "  linked $(basename "$jar")"
 done
 
-# Materialised similarity-graph edge lists (regenerate with build_edgelist.py).
-for csv in "$SRC"/edgelist_*.csv; do
-    [ -e "$csv" ] || continue
-    ln -sfn "$csv" "$REPO/$(basename "$csv")"
-    echo "  linked $(basename "$csv")"
-done
+# The July-2026 materialised edge lists are archived (mtg-bot/_archive/edgelists)
+# and deliberately NOT linked: no current tool reads them. Regenerate a single
+# threshold into edgelists/ with `make graph THRESH=...` if ever needed.
 
 echo "done."

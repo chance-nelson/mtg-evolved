@@ -100,6 +100,12 @@ embedding direction.
 
 ## 4. Graph edge list — `edgelist_<threshold>.csv`, `mtg_metadata_edgelist.csv`
 
+> **Status: archived, unused.** The July-2026 materialised edge lists (~10 GB)
+> live in `mtg-bot/_archive/edgelists/` and no current tool reads them — the GA
+> computes neighbours directly from `vectors/*.mtgvec` (see `deck_ga.py`
+> `CardGraph`). The format below remains valid for regenerating a graph with
+> `build_edgelist.py` (`make graph THRESH=...` writes into `edgelists/`).
+
 Plain CSV, no quoting, one edge per line:
 
 ```
