@@ -518,6 +518,12 @@ class _ServerFixture:
         )
 
         cls.httpd = build_server(Args)
+        # The server builds its own C2State; give it the same stub machinery so
+        # the tests are hermetic — no vector corpus, no oracle dump, no engine
+        # checkout (a fresh clone has none of those).
+        cls.httpd.c2_state._graph = StubGraph()
+        cls.httpd.c2_state._lands = LANDS
+        cls.httpd.c2_state._fill_universe = list(NONBASIC)
         cls.port = cls.httpd.server_address[1]
         cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
         cls.thread.start()

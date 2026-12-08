@@ -295,6 +295,7 @@ def build_server(args) -> ThreadingHTTPServer:
     )
     handler = type("BoundHandler", (Handler,), {"state": state, "token": args.token})
     httpd = ThreadingHTTPServer((args.host, args.port), handler)
+    httpd.c2_state = state  # tests inject stub GA machinery through this
 
     def tick_loop():
         while True:
