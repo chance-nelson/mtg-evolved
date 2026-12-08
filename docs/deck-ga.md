@@ -1,6 +1,6 @@
 # Deck GA — genetic search over the card graph
 
-`tools/deck_ga.py` evolves 60-card decks by walking the card similarity graph
+`tools/deck_ga.py` evolves decks by walking the card similarity graph
 (`vectors/*.mtgvec`), evaluating each generation against a fixed pool of real
 decks through the engine's own match-series harness, and keeping the winners.
 
@@ -16,8 +16,8 @@ recorded in the same tracking-database format.
 ## How a generation runs
 
 1. **Seed.** Generation 0 is the `deck_database/dck` decks (20 real decks),
-   reshaped to `--deck-size` with `--land-ratio` lands, DFC export names
-   ("Front // Back") resolved to the engine's registered face.
+   kept as written (a 64-card seed stays 64), DFC export names ("Front // Back")
+   resolved to the engine's registered face.
 2. **Select.** Rank by fitness from the previous generation; the top half
    breeds. The best `--elites` decks carry over untouched.
 3. **Breed + mutate** (default criterion `elites-plus-crossover`; swap it
@@ -26,13 +26,19 @@ recorded in the same tracking-database format.
    [`distributed-ga.md`](distributed-ga.md#breeding-strategies)). Children
    are a per-card coin flip between two parents (crossover), then
    `--mutations` mutation operators:
-   - **70% graph swap** — pick a non-land card, walk to a uniform random
+   - **55% graph swap** — pick a non-land card, walk to a uniform random
      neighbor within `--budget` cosine distance (the vector-space graph is the
      mutation operator; direction is deliberately unbiased), swap one copy in.
-   - **20% count ±1** — add or drop one copy of a random card (cap 4).
+   - **15% count ±1** — add or drop one copy of a random card (cap 4).
+   - **10% grow** — add a non-land card drawn from the implemented-card
+     universe, pushing the deck past its current size.
+   - **10% shrink** — drop a non-land card, pulling the deck back toward its
+     floor.
    - **10% land identity** — reassign a land to a different basic (mana-base
-     drift; the land *count* is fixed by ratio, identity is free).
-   `repair()` then re-enforces the invariants: size, land fraction, copy cap,
+     drift; identity is free, the *count* tracks the deck's size).
+   `repair()` then re-enforces the invariants: the size floor (decks may grow
+   past `--deck-size`, never shrink below it), the proportional land base
+   (`round(total × --land-ratio)`), the copy cap (basic lands exempt), and
    implemented-only names.
 4. **Evaluate.** One `just match-series-vs-pool` invocation per generation
    plays every candidate against every pool deck (`--games` games each, seats
@@ -69,8 +75,8 @@ python3 tools/deck_ga.py --generations 2 --population 3 --pool-size 2 --games 1 
 | `--breed-params` | `{}` | strategy knobs as JSON, e.g. `'{"max_depth": 4}'` for `champion-ladder` (see `distributed-ga.md` § Breeding strategies) |
 | `--mutations` | 3 | mutation operators per child |
 | `--budget` | 0.9 | cosine-distance budget for graph swaps |
-| `--land-ratio` | 0.4 | land fraction of the deck (fixed) |
-| `--deck-size` | 60 | |
+| `--land-ratio` | 0.4 | land fraction; the land count scales with the deck's current size |
+| `--deck-size` | 60 | minimum deck size — decks may grow past it when that improves fitness |
 | `--seed-decks` | 20 | how many database decks seed generation 0 |
 | `--pool` | first 2 database decks | opponent pool files (comma-separated) |
 | `--pool-size` | 6 | how many pool decks to use |
@@ -135,8 +141,10 @@ seeds are reused across candidates. Treat small fitness gaps as ties.
 
 ## Known limitations
 
-- **Land ratio is fixed** at `--land-ratio × deck-size`; only land *identity*
-  drifts. A deck that wants 23 lands never finds it.
+- **Land ratio is fixed** at `--land-ratio`; the land *count* is then rigid —
+  `round(total × ratio)` for the deck's size — and only land *identity* drifts
+  (basics are exempt from the copy cap, so a skewed mana base survives). A deck
+  that wants an arbitrary land count never finds it.
 - **Color identity is unconstrained.** The graph walk can drift a deck's mana
   base arbitrarily; nothing enforces playability beyond the land fraction.
 - **The engine is the referee, not Scryfall.** A card is legal iff the engine

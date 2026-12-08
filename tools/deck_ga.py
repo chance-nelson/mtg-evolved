@@ -17,8 +17,9 @@ Each generation:
      elites-plus-crossover: crossover children of the top half, mutated).
      Mutation is a pure random walk over the card similarity graph
      (vectors/*.mtgvec, cosine distance): a card is replaced by a graph
-     neighbour inside the distance budget. Lands stay at a fixed fraction of
-     the deck; colour identity drifts freely.
+     neighbour inside the distance budget. Deck size is fitness-driven: a deck
+     may grow past --deck-size (its land count scaling with it at --land-ratio)
+     when that wins more, and never shrinks below it. Colour identity drifts freely.
 
 Artifacts land in runs/<timestamp>/: config.json, history.csv (one row per
 candidate per generation), and per generation the candidate .dck files, the
@@ -80,7 +81,8 @@ class CardGraph:
     is any implemented card within `budget` cosine distance.
     """
 
-    def __init__(self, vectors_dir: Path, implemented: set[str], cache_path: Path | None = None):
+    def __init__(self, vectors_dir: Path, implemented: set[str], cache_path: Path | None = None,
+                 dfc_map_path: Path | None = None):
         self.implemented = implemented
         self.stem_to_name: dict[str, str] = {}
         for name in sorted(implemented):
@@ -102,6 +104,9 @@ class CardGraph:
         # Stems that are both vectorised and engine-implemented — the only
         # legal mutation targets.
         self.valid_stems = sorted(set(self.stem_index) & set(self.stem_to_name))
+        # Implemented DFC faces have no direct vector (the corpus stores them
+        # under the full Scryfall name); this map lets neighbors() find them.
+        self._dfc_face_to_full = self._load_dfc_face_map(dfc_map_path)
         self._neighbor_cache: dict[str, list[str]] = {}
 
     def _load(self, vectors_dir: Path, cache: Path, names_file: Path) -> None:
@@ -123,6 +128,31 @@ class CardGraph:
         np.save(cache, self.matrix)
         names_file.write_text("\n".join(stems))
 
+    def _load_dfc_face_map(self, cache_path: Path | None = None) -> dict[str, str]:
+        """face stem -> full stem for every double-faced card.
+
+        The vector corpus stores DFCs under their full Scryfall name
+        ("Beta // Gamma" -> beta_gamma.mtgvec), but the engine implements a
+        single face, so an implemented DFC face has no direct vector and would
+        otherwise be inert. This map lets neighbors() resolve a face name to
+        its card's vector. Built once from the Scryfall dump, then cached;
+        empty when the dump is absent (DFCs then stay inert, as before).
+        """
+        cache = cache_path if cache_path is not None else REPO / "reports" / "dfc_face_map.json"
+        if cache.is_file():
+            return json.loads(cache.read_text())
+        mapping: dict[str, str] = {}
+        atomic = REPO / "card_database" / "atomic_cards.json"
+        if atomic.is_file():
+            data = json.loads(atomic.read_text())
+            for key in data.get("data", {}):
+                if " // " in key:
+                    full = norm_name(key)
+                    for face in key.split(" // "):
+                        mapping.setdefault(norm_name(face), full)
+            cache.write_text(json.dumps(mapping))
+        return mapping
+
     def neighbors(self, stem: str, budget: float) -> list[str]:
         """Implemented stems within `budget` cosine distance of `stem`, nearest first.
 
@@ -132,6 +162,8 @@ class CardGraph:
         if stem in self._neighbor_cache:
             return self._neighbor_cache[stem]
         idx = self.stem_index.get(stem)
+        if idx is None and stem in self._dfc_face_to_full:
+            idx = self.stem_index.get(self._dfc_face_to_full[stem])
         if idx is None:
             result: list[str] = []
         else:
@@ -212,16 +244,27 @@ def write_dck(path: Path, name: str, counts: dict[str, int]) -> None:
 
 
 class DeckState:
-    """A deck individual: mainboard counts plus the invariants repair() enforces."""
+    """A deck individual: mainboard counts plus the invariants repair() enforces.
 
-    def __init__(self, counts: dict[str, int], size: int, land_target: int, max_copies: int = 4):
+    `min_size` is a floor, not a fixed target — the GA lets deck size be
+    fitness-driven, so a deck may grow past it and never shrinks below it.
+    `land_ratio` sets the mana base as a fraction of the *current* total, so a
+    deck that grows also grows its land count (see the land_target property).
+    """
+
+    def __init__(self, counts: dict[str, int], min_size: int, land_ratio: float, max_copies: int = 4):
         self.counts = {c: n for c, n in counts.items() if n > 0}
-        self.size = size
-        self.land_target = land_target
+        self.min_size = min_size
+        self.land_ratio = land_ratio
         self.max_copies = max_copies
 
+    @property
+    def land_target(self) -> int:
+        """Lands for the deck's current size: round(total * land_ratio)."""
+        return round(self.total() * self.land_ratio)
+
     def clone(self) -> "DeckState":
-        return DeckState(dict(self.counts), self.size, self.land_target, self.max_copies)
+        return DeckState(dict(self.counts), self.min_size, self.land_ratio, self.max_copies)
 
     def total(self) -> int:
         return sum(self.counts.values())
@@ -230,21 +273,18 @@ class DeckState:
         return sum(n for c, n in self.counts.items() if c in lands)
 
     def repair(self, lands: set[str], rng: random.Random, fill_universe: list[str]) -> None:
-        """Enforce the copy cap, the size, and the land fraction.
+        """Enforce the copy cap, the size floor, and the proportional land base.
 
-        Order matters: cap first, then size down, then move the land count to
-        its target with size-neutral swaps, then size up without ever breaking
-        the land target (a land is added only while lands are under target).
+        Order matters: cap first (basic lands exempt — the 4-copy rule does not
+        apply to them, and a deck grown past 60 needs more lands than 6 x 4 can
+        supply), then grow up to the size floor, then move the land count to
+        round(total * land_ratio) with size-neutral swaps. Nothing trims a deck
+        back down: size is fitness-driven and may exceed the floor.
         """
         for card in list(self.counts):
-            self.counts[card] = min(self.counts[card], self.max_copies)
+            if card not in BASIC_LANDS:
+                self.counts[card] = min(self.counts[card], self.max_copies)
         self.counts = {c: n for c, n in self.counts.items() if n > 0}
-
-        while self.total() > self.size:
-            card = rng.choice(list(self.counts))
-            self.counts[card] -= 1
-            if self.counts[card] == 0:
-                del self.counts[card]
 
         def nonlands() -> list[str]:
             return [c for c in self.counts if c not in lands]
@@ -257,24 +297,30 @@ class DeckState:
             return False
 
         def add_land() -> None:
-            # Lowest count first: keeps the mana base balanced and stays under
-            # the copy cap whenever the target is feasible at all.
+            # Lowest count first: keeps the mana base balanced and spreads a
+            # grown deck's extra lands across the basics.
             land = min(BASIC_LANDS, key=lambda b: (self.counts.get(b, 0), b))
             self.counts[land] = self.counts.get(land, 0) + 1
 
+        # Size floor: grow to min_size with non-land cards; never trim above it.
+        while self.total() < self.min_size:
+            if not add_universe_nonland():
+                break  # universe exhausted — leave the deck as-is
+
+        # Mana base: size-neutral swaps to round(total * land_ratio), so the
+        # land count tracks the deck's current size.
         current = self.lands(lands)
-        while current > self.land_target:
-            nl = nonlands()
-            if nl:
-                card = rng.choice(nl)
-            elif not add_universe_nonland():
-                break  # nowhere to put the margin — deck is all lands
-            land = rng.choice([c for c in self.counts if c in lands])
+        target = self.land_target
+        while current > target:
+            land_cards = [c for c in self.counts if c in lands]
+            if not land_cards or not add_universe_nonland():
+                break  # no land to drop, or nowhere to put the freed slot
+            land = rng.choice(land_cards)
             self.counts[land] -= 1
             if self.counts[land] == 0:
                 del self.counts[land]
             current -= 1
-        while current < self.land_target:
+        while current < target:
             add_land()
             current += 1
             nl = nonlands()
@@ -284,35 +330,64 @@ class DeckState:
                 if self.counts[card] == 0:
                     del self.counts[card]
 
-        while self.total() < self.size:
-            if self.lands(lands) < self.land_target:
-                add_land()
-            elif not add_universe_nonland():
-                break
-
         self.counts = {c: n for c, n in self.counts.items() if n > 0}
 
 
 # ── mutation (the random walk) ──────────────────────────────────────────────
 
 class Mutator:
-    """The three mutation operators. `lands` comes from the Scryfall type lines;
-    everything about a swap's target comes from the graph walk."""
+    """The mutation operators. `lands` comes from the Scryfall type lines;
+    everything about a swap's target comes from the graph walk. `grow`/`shrink`
+    move the deck's card count; the rest tune composition at a fixed size."""
 
-    def __init__(self, graph: CardGraph, lands: set[str], budget: float, rng: random.Random):
+    def __init__(self, graph: CardGraph, lands: set[str], budget: float, rng: random.Random,
+                 fill_universe: list[str]):
         self.graph = graph
         self.lands = lands
         self.budget = budget
         self.rng = rng
+        self.fill_universe = fill_universe
 
     def mutate(self, deck: DeckState) -> str:
-        """One operator; returns its name for the artifact trail."""
+        """One operator; returns its name for the artifact trail.
+
+        Size is a trait: `grow` and `shrink` move the card count in opposite
+        directions (repair then re-applies the floor and the proportional land
+        base), while swap/count/land tune the composition.
+        """
         roll = self.rng.random()
-        if roll < 0.7:
+        if roll < 0.55:
             return self._swap(deck)
-        if roll < 0.9:
+        if roll < 0.70:
             return self._count(deck)
+        if roll < 0.80:
+            return self.grow(deck)
+        if roll < 0.90:
+            return self.shrink(deck)
         return self._land_identity(deck)
+
+    def grow(self, deck: DeckState) -> str:
+        """Add one non-land card drawn from the fill universe — pushes the deck
+        past its current size. Repair keeps the land base proportional."""
+        candidates = [c for c in self.fill_universe
+                      if c not in self.lands and deck.counts.get(c, 0) < deck.max_copies]
+        if not candidates:
+            return "grow(no-op)"
+        card = self.rng.choice(candidates)
+        deck.counts[card] = deck.counts.get(card, 0) + 1
+        return f"grow(+{card})"
+
+    def shrink(self, deck: DeckState) -> str:
+        """Remove one non-land card — pulls the deck back toward its floor.
+        Below the floor, repair simply regrows it (to a possibly different card)."""
+        entries = [c for c in deck.counts if c not in self.lands]
+        if not entries:
+            return "shrink(no-op)"
+        card = self.rng.choice(entries)
+        deck.counts[card] -= 1
+        if deck.counts[card] == 0:
+            del deck.counts[card]
+        return f"shrink(-{card})"
 
     def swap_card(self, deck: DeckState, card: str) -> str:
         """Substitute one copy of `card` with a copy of a random graph
@@ -370,7 +445,7 @@ def crossover(a: DeckState, b: DeckState, rng: random.Random) -> DeckState:
         source = a if rng.random() < 0.5 else b
         if card in source.counts:
             counts[card] = counts.get(card, 0) + source.counts[card]
-    return DeckState(counts, a.size, a.land_target, a.max_copies)
+    return DeckState(counts, a.min_size, a.land_ratio, a.max_copies)
 
 
 class Individual:
@@ -446,7 +521,7 @@ def breed_elites_plus_crossover(ctx: BreedContext) -> list[Individual]:
     children = [Individual(by_name[n].deck.clone(), parent_a=n, ops=["elite"])
                 for n, _ in ctx.ranked[: ctx.elites]]
     parents = ctx.ranked[: max(2, len(ctx.ranked) // 2)]
-    mutator = Mutator(ctx.graph, ctx.lands, ctx.budget, ctx.rng)
+    mutator = Mutator(ctx.graph, ctx.lands, ctx.budget, ctx.rng, ctx.fill_universe)
     while len(children) < ctx.population_size:
         if len(parents) >= 2:
             (name_a, ind_a), (name_b, ind_b) = ctx.rng.sample(parents, 2)
@@ -470,7 +545,7 @@ def breed_mutation_only(ctx: BreedContext) -> list[Individual]:
     by_name = dict(ctx.ranked)
     children = [Individual(by_name[n].deck.clone(), parent_a=n, ops=["elite"])
                 for n, _ in ctx.ranked[: ctx.elites]]
-    mutator = Mutator(ctx.graph, ctx.lands, ctx.budget, ctx.rng)
+    mutator = Mutator(ctx.graph, ctx.lands, ctx.budget, ctx.rng, ctx.fill_universe)
     while len(children) < ctx.population_size:
         name_a, ind_a = ctx.rng.choice(ctx.ranked)
         child_deck = ind_a.deck.clone()
@@ -540,7 +615,7 @@ def breed_champion_ladder(ctx: BreedContext) -> list[Individual]:
     per_depth += [0] * (max_depth - len(per_depth))
     per_depth[0] += ladder_slots - sum(per_depth)  # remainder to the shallowest rung
 
-    mutator = Mutator(ctx.graph, ctx.lands, ctx.budget, ctx.rng)
+    mutator = Mutator(ctx.graph, ctx.lands, ctx.budget, ctx.rng, ctx.fill_universe)
     champion_deck = champion.deck
     types = sorted(c for c in champion_deck.counts if c not in ctx.lands)
     ctx.rng.shuffle(types)  # a partial sweep then samples a random subset
@@ -597,9 +672,10 @@ def _structural_child(ctx: BreedContext, champion_deck: DeckState,
 def deck_similarity(a: dict[str, int], b: dict[str, int]) -> float:
     """Shared card mass of two decklists, 0..1: the fraction of the smaller
     deck that could be matched card-for-card. Genotype-level, so noise-free
-    unlike fitness. Note: repaired decks all carry the same balanced land
-    base, so the practical floor is land_target/size (0.4 at the defaults) —
-    similarity caps must sit above it."""
+    unlike fitness. Every deck carries ~land_ratio lands, but their identity is
+    no longer forced onto one balanced base (basic lands are exempt from the
+    copy cap), so the floor between two decks is the land they actually share;
+    a crowding similarity cap must sit above that."""
     if not a or not b:
         return 0.0
     shared = sum(min(n, b.get(c, 0)) for c, n in a.items())
@@ -649,7 +725,7 @@ def breed_crowded_crossover(ctx: BreedContext) -> list[Individual]:
               for n, _ in selected[: ctx.elites]]
 
     slots = max(0, ctx.population_size - len(elites) - n_immigrants)
-    mutator = Mutator(ctx.graph, ctx.lands, ctx.budget, ctx.rng)
+    mutator = Mutator(ctx.graph, ctx.lands, ctx.budget, ctx.rng, ctx.fill_universe)
     placed = [ind.deck for _, ind in selected[: ctx.elites]]
     children: list[Individual] = []
     while len(children) < slots:
@@ -677,7 +753,7 @@ def breed_crowded_crossover(ctx: BreedContext) -> list[Individual]:
         universe = ctx.fill_universe[:]
         ctx.rng.shuffle(universe)
         champion_deck = ctx.ranked[0][1].deck
-        deck = DeckState({}, champion_deck.size, champion_deck.land_target)
+        deck = DeckState({}, champion_deck.min_size, champion_deck.land_ratio)
         deck.repair(ctx.lands, ctx.rng, universe)
         children.append(Individual(deck, parent_a=None, ops=["immigrant"]))
     return (elites + children)[: ctx.population_size]
@@ -789,8 +865,11 @@ def main() -> int:
     ap.add_argument("--budget", type=float, default=0.9,
                     help="cosine-distance budget for the random walk (typical: 0.75-1.2)")
     ap.add_argument("--land-ratio", type=float, default=0.4,
-                    help="land fraction of the deck (0.4 = 24 lands in 60)")
-    ap.add_argument("--deck-size", type=int, default=60)
+                    help="land fraction of the deck; the land count scales with "
+                         "the deck's current size (0.4 = 24 lands at 60 cards)")
+    ap.add_argument("--deck-size", type=int, default=60,
+                    help="minimum deck size; decks may grow past it when that "
+                         "improves fitness and never shrink below it")
     ap.add_argument("--seed-decks", default=str(REPO / "deck_database" / "dck" / "*.dck"),
                     help="glob of .dck files the first generation is drawn from")
     ap.add_argument("--pool", nargs="*", default=None,
@@ -845,18 +924,16 @@ def main() -> int:
     run_dir = Path(args.out) / time.strftime("%Y%m%d-%H%M%S")
     (run_dir).mkdir(parents=True, exist_ok=True)
     (run_dir / "config.json").write_text(json.dumps(vars(args), indent=2))
+    # Baseline land target for the tracking DB; repair() scales the land count
+    # with each deck's actual size (round(total * land_ratio)). Basic lands are
+    # exempt from the copy cap, so any ratio is satisfiable at any deck size.
     land_target = round(args.deck_size * args.land_ratio)
-    if land_target > len(BASIC_LANDS) * 4:
-        raise SystemExit(
-            f"land target {land_target} exceeds what {len(BASIC_LANDS)} basic lands at 4 copies "
-            "can supply — lower --land-ratio"
-        )
 
     population: list[Individual] = []
     for path in seed_deck_paths[: args.population]:
         _, counts = read_dck(Path(path), implemented)
         population.append(Individual(
-            DeckState(counts, args.deck_size, land_target),
+            DeckState(counts, args.deck_size, args.land_ratio),
             parent_a=f"seed:{Path(path).name}", is_seed=True,
         ))
 

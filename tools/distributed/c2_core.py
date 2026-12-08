@@ -153,10 +153,8 @@ class EpochConfig:
             raise C2Error("games_per_matchup must be >= 1")
         if self.max_generations < 1:
             raise C2Error("max_generations must be >= 1")
-        land_target = round(self.deck_size * self.land_ratio)
-        if land_target > len(deck_ga.BASIC_LANDS) * 4:
-            raise C2Error(
-                f"land target {land_target} exceeds 6 basic lands x 4 copies — lower land_ratio")
+        # Basic lands are exempt from the copy cap, so any land_ratio is
+        # satisfiable at any deck size — no land-target feasibility guard needed.
         if self.breed_strategy not in deck_ga.BREED_STRATEGIES:
             raise C2Error(
                 f"unknown breed_strategy {self.breed_strategy!r}; available: "
@@ -520,7 +518,6 @@ class C2State:
                                          len(population) * len(config.pool) * config.games_per_matchup)
             names = [f"g{next_gen}_c{i:02d}" for i in range(len(population))]
             name_to_cand = {}
-            land_target = round(config.deck_size * config.land_ratio)
             for name, ind in zip(names, population):
                 deck_file = cand_dir / f"{name}.dck"
                 deck_ga.write_dck(deck_file, name, ind.deck.counts)
@@ -542,7 +539,6 @@ class C2State:
                         current_gen: int, next_gen: int) -> list["deck_ga.Individual"]:
         """Gen 0 from the seed decks; later generations bred from the ranked
         previous generation (elites + crossover children of the top half)."""
-        land_target = round(config.deck_size * config.land_ratio)
         rng = random.Random((config.breeding_seed or config.seed) + next_gen * 1009)
         if current_gen < 0:
             paths = sorted(config.seed_decks)[: max(config.population, config.elites)]
@@ -550,7 +546,7 @@ class C2State:
             for p in paths:
                 _, counts = deck_ga.read_dck(Path(p), self.implemented)
                 population.append(deck_ga.Individual(
-                    deck_ga.DeckState(counts, config.deck_size, land_target),
+                    deck_ga.DeckState(counts, config.deck_size, config.land_ratio),
                     parent_a=f"seed:{Path(p).name}", is_seed=True,
                 ))
             return population[: config.population]
@@ -582,7 +578,7 @@ class C2State:
                 cards = dict(db.conn.execute(
                     "SELECT card_name, count FROM cards WHERE cand_id=?", (cand_row[0],)
                 ).fetchall())
-                decks[name] = deck_ga.DeckState(cards, config.deck_size, land_target)
+                decks[name] = deck_ga.DeckState(cards, config.deck_size, config.land_ratio)
         finally:
             db.close()
 

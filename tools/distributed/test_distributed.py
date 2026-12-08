@@ -484,8 +484,9 @@ class TestEpochFlow(CoreFixture):
             self.state.create_epoch(EpochConfig(seed_decks=[], pool=self.pool))
         with self.assertRaises(C2Error):
             self.state.create_epoch(self.small_config(seed_decks=["/nope.dck"]))
-        with self.assertRaises(C2Error):
-            self.state.create_epoch(self.small_config(land_ratio=0.95))
+        # NB: an extreme land_ratio is no longer a config error — basic lands are
+        # exempt from the copy cap, so any ratio is feasible (fitness rejects the
+        # degenerate ones). The old "land target exceeds 6x4 basics" guard is gone.
         # Unknown deck (not in implemented set) fails fast at creation.
         bad = self.tmp / "decks" / "bad.dck"
         write_dck(bad, "bad", {"Black Lotus": 4, "Mountain": 56})

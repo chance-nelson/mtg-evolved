@@ -6,10 +6,14 @@ Run: python3 tools/test_deck_ga.py
 
 from __future__ import annotations
 
+import json
 import random
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -79,7 +83,7 @@ class BreedStrategyTest(unittest.TestCase):
 
     # 20 nonbasics x 4 copies = 80 — enough for disjoint deck families in the
     # crowding tests (9 types x 4 = 36 non-land cards per deck) and for repair
-    # to fill a 60-card deck (24 lands) from this universe alone.
+    # to fill a deck (grow/shrink draw from this universe) from it alone.
     NONBASIC = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon",
                 "Zeta", "Eta", "Theta", "Iota", "Kappa",
                 "Lambda", "Mu", "Nu", "Xi", "Omicron", "Pi", "Rho",
@@ -87,8 +91,8 @@ class BreedStrategyTest(unittest.TestCase):
     # repair() adds from BASIC_LANDS and counts against the `lands` set passed
     # in — the fixture must use the same universe or the land target drifts.
     LANDS = set(deck_ga.BASIC_LANDS)
-    SIZE = 60
-    LAND_TARGET = 24
+    SIZE = 60          # minimum deck size — a floor; decks may grow past it
+    LAND_RATIO = 0.4   # lands = round(total * LAND_RATIO), scaling with size
 
     class _StubGraph:
         def __init__(self):
@@ -103,7 +107,7 @@ class BreedStrategyTest(unittest.TestCase):
     def _parent(self, name, seed):
         rng = random.Random(seed)
         deck = deck_ga.DeckState({"Alpha": 4, "Beta": 4, "Mountain": 26, "Forest": 26},
-                                 self.SIZE, self.LAND_TARGET)
+                                 self.SIZE, self.LAND_RATIO)
         deck.repair(self.LANDS, rng, self.NONBASIC)
         return deck_ga.Individual(deck, name=name)
 
@@ -116,9 +120,14 @@ class BreedStrategyTest(unittest.TestCase):
 
     def _assert_valid_population(self, out):
         for ind in out:
-            self.assertEqual(ind.deck.total(), self.SIZE)
-            self.assertEqual(ind.deck.lands(self.LANDS), self.LAND_TARGET)
-            self.assertTrue(all(c <= 4 for c in ind.deck.counts.values()))
+            # Size is a floor: decks may grow past it, never shrink below it.
+            self.assertGreaterEqual(ind.deck.total(), self.SIZE)
+            # Lands scale with the deck's current size.
+            self.assertEqual(ind.deck.lands(self.LANDS),
+                             round(ind.deck.total() * self.LAND_RATIO))
+            # Nonbasics respect the 4-copy cap; basic lands are exempt.
+            self.assertTrue(all(n <= 4 for c, n in ind.deck.counts.items()
+                                if c not in self.LANDS))
 
     def test_default_strategy_lineage_and_invariants(self):
         out = deck_ga.breed_population("elites-plus-crossover", self._ctx(4, 6, 2))
@@ -267,7 +276,7 @@ class BreedStrategyTest(unittest.TestCase):
                 counts[t] = counts.get(t, 0) + 1
             i += 1
         return deck_ga.Individual(
-            deck_ga.DeckState(counts, self.SIZE, self.LAND_TARGET), name=name)
+            deck_ga.DeckState(counts, self.SIZE, self.LAND_RATIO), name=name)
 
     def test_deck_similarity(self):
         a = {"Alpha": 4, "Beta": 2, "Mountain": 54}
@@ -333,6 +342,122 @@ class BreedStrategyTest(unittest.TestCase):
         out1, out2 = build(), build()
         self.assertEqual([repr(sorted(i.deck.counts.items())) for i in out1],
                          [repr(sorted(i.deck.counts.items())) for i in out2])
+
+
+class DfcFaceResolutionTest(unittest.TestCase):
+    """Double-faced cards are stored in the vector corpus under their full
+    Scryfall name ("Beta // Gamma" -> beta_gamma.mtgvec), but the engine
+    implements only a single face. CardGraph.neighbors must resolve that face
+    through the face->full map, or the DFC stays inert (unmutable)."""
+
+    @staticmethod
+    def _build(tmp: Path) -> deck_ga.CardGraph:
+        vec = tmp / "vectors"
+        vec.mkdir()
+        (vec / "alpha.mtgvec").write_bytes(
+            np.array([1.0, 0.0, 0.0], dtype=np.float32).tobytes())
+        (vec / "beta_gamma.mtgvec").write_bytes(
+            np.array([0.99, 0.14, 0.0], dtype=np.float32).tobytes())
+        (tmp / "dfc.json").write_text(json.dumps({"beta": "beta_gamma"}))
+        return deck_ga.CardGraph(vec, {"Alpha", "Beta"},
+                                 cache_path=tmp / "mat.npy", dfc_map_path=tmp / "dfc.json")
+
+    def test_face_resolves_through_map(self):
+        with tempfile.TemporaryDirectory() as td:
+            g = self._build(Path(td))
+            # "beta" is implemented but has no vector of its own...
+            self.assertNotIn("beta", g.stem_index)
+            # ...yet it resolves to the beta_gamma row and finds a real neighbour.
+            nbrs = g.neighbors("beta", 0.5)
+            self.assertIn("alpha", nbrs)
+            self.assertNotIn("beta_gamma", nbrs)  # the full stem is not a legal target
+
+    def test_map_is_loaded_from_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            g = self._build(Path(td))
+            self.assertEqual(g._dfc_face_to_full.get("beta"), "beta_gamma")
+
+    def test_dfc_faces_stay_out_of_valid_stems(self):
+        # A DFC face is a mutation SOURCE, but neither the face stem nor the
+        # full stem becomes a legal swap target — fill_universe is unchanged.
+        with tempfile.TemporaryDirectory() as td:
+            g = self._build(Path(td))
+            self.assertEqual(g.valid_stems, ["alpha"])
+
+
+class VariableDeckSizeTest(unittest.TestCase):
+    """Deck size is a fitness-driven floor: repair never trims a deck above
+    min_size, grows one below it, scales lands with the current total, exempts
+    basic lands from the copy cap, and grow/shrink move the card count."""
+
+    LANDS = set(deck_ga.BASIC_LANDS)
+    NONBASIC = [f"N{i:02d}" for i in range(20)]
+    MIN = 60
+    RATIO = 0.4
+
+    def _deck(self, counts):
+        return deck_ga.DeckState(counts, self.MIN, self.RATIO)
+
+    def _fill_nonbasics(self, counts, target):
+        """Add `target` nonbasic copies (<=4 each) from NONBASIC."""
+        rem = target
+        for card in self.NONBASIC:
+            add = min(4, rem)
+            if add:
+                counts[card] = counts.get(card, 0) + add
+                rem -= add
+            if rem == 0:
+                break
+
+    def test_above_floor_not_trimmed_and_lands_scale(self):
+        counts = {"Forest": 13, "Swamp": 13}       # 26 lands
+        self._fill_nonbasics(counts, 38)            # + 38 nonbasics = 64
+        d = self._deck(counts)
+        self.assertEqual(d.total(), 64)
+        d.repair(self.LANDS, random.Random(1), self.NONBASIC)
+        self.assertEqual(d.total(), 64)             # never trimmed back to 60
+        self.assertEqual(d.lands(self.LANDS), 26)   # round(64 * 0.4)
+
+    def test_below_floor_grows(self):
+        counts = {"Forest": 12, "Swamp": 12}       # 24 lands
+        self._fill_nonbasics(counts, 26)            # + 26 nonbasics = 50
+        d = self._deck(counts)
+        self.assertEqual(d.total(), 50)
+        d.repair(self.LANDS, random.Random(1), self.NONBASIC)
+        self.assertEqual(d.total(), 60)             # grown up to the floor
+        self.assertEqual(d.lands(self.LANDS), 24)   # round(60 * 0.4)
+
+    def test_basics_exempt_from_cap(self):
+        counts = {"Mountain": 20}
+        self._fill_nonbasics(counts, 40)            # 20 + 40 = 60
+        d = self._deck(counts)
+        d.repair(self.LANDS, random.Random(1), self.NONBASIC)
+        self.assertEqual(d.counts.get("Mountain"), 20)   # basic land not capped
+        self.assertTrue(all(n <= 4 for c, n in d.counts.items() if c not in self.LANDS))
+
+    def test_land_identity_preserved_when_at_target(self):
+        counts = {"Forest": 10, "Swamp": 14}       # 24 skewed lands
+        self._fill_nonbasics(counts, 36)            # = 60
+        d = self._deck(counts)
+        d.repair(self.LANDS, random.Random(1), self.NONBASIC)
+        self.assertEqual(d.counts.get("Forest"), 10)   # identity kept, not flattened
+        self.assertEqual(d.counts.get("Swamp"), 14)
+        self.assertEqual(d.lands(self.LANDS), 24)
+
+    def test_grow_and_shrink_operators(self):
+        class G:
+            valid_stems = VariableDeckSizeTest.NONBASIC
+            def name_for_stem(self, s):
+                return s
+            def neighbors(self, s, b):
+                return [x for x in self.valid_stems if x != s]
+        m = deck_ga.Mutator(G(), self.LANDS, 0.9, random.Random(1), self.NONBASIC)
+        d = self._deck({"Mountain": 24, **{c: 4 for c in self.NONBASIC[:9]}})  # 60
+        self.assertEqual(d.total(), 60)
+        m.grow(d)
+        self.assertEqual(d.total(), 61)
+        m.shrink(d)
+        self.assertEqual(d.total(), 60)
 
 
 if __name__ == "__main__":
