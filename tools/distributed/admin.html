@@ -88,6 +88,9 @@
   .kv { display: grid; grid-template-columns: 170px 1fr; gap: 3px 12px; font-size: 13px; }
   .kv .k { color: var(--muted); }
   .scroll { max-height: 260px; overflow-y: auto; }
+  details { margin: 8px 0; }
+  summary { cursor: pointer; color: var(--accent); }
+  details[open] summary { margin-bottom: 6px; }
 </style>
 </head>
 <body>
@@ -165,6 +168,41 @@ function fitColor(f) {
 function fitText(f) { return f == null ? "—" : f.toFixed(3); }
 function esc(s) { return String(s ?? "").replace(/[&<>"']/g,
   (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+function fmtMs(ms) {
+  if (ms == null) return "—";
+  return ms >= 1000 ? (ms / 1000).toFixed(1) + "s" : ms + "ms";
+}
+
+function deckListCards(cards) {
+  const nl = cards.filter((c) => !c.is_land), ld = cards.filter((c) => c.is_land);
+  return `<div class="deckcols">${nl.map((c) => `<div><span class="cnt">${c.count}</span> ${esc(c.card)}</div>`).join("")}</div>
+    <div class="muted" style="margin:4px 0 2px">lands</div>
+    <div class="deckcols">${ld.map((c) => `<div><span class="cnt">${c.count}</span> ${esc(c.card)}</div>`).join("")}</div>`;
+}
+
+function trajectorySvg(gens) {
+  const pts = gens.filter((g) => g.best != null);
+  if (!pts.length) return `<div class="muted">no fitness data yet</div>`;
+  const W = 480, H = 140, PL = 36, PR = 10, PT = 10, PB = 20;
+  const maxG = Math.max(...gens.map((g) => g.idx), 1);
+  const x = (i) => PL + (i / maxG) * (W - PL - PR);
+  const y = (f) => PT + (1 - f) * (H - PT - PB);
+  const line = (key, color) => {
+    const p = pts.map((g) => `${x(g.idx).toFixed(1)},${y(g[key]).toFixed(1)}`).join(" ");
+    const dots = pts.map((g) => `<circle cx="${x(g.idx).toFixed(1)}" cy="${y(g[key]).toFixed(1)}" r="2.6" fill="${color}"/>`).join("");
+    return `<polyline points="${p}" fill="none" stroke="${color}" stroke-width="1.8"/>${dots}`;
+  };
+  const grid = [0, 0.25, 0.5, 0.75, 1].map((f) =>
+    `<line x1="${PL}" y1="${y(f)}" x2="${W - PR}" y2="${y(f)}" stroke="#21262d" stroke-width="1"/>` +
+    `<text x="${PL - 5}" y="${y(f) + 3}" font-size="9" text-anchor="end" fill="#8b949e">${f.toFixed(2)}</text>`).join("");
+  const xlabels = gens.map((g) =>
+    `<text x="${x(g.idx)}" y="${H - 5}" font-size="9" text-anchor="middle" fill="#8b949e">${g.idx}</text>`).join("");
+  return `<svg width="${W}" height="${H}" xmlns="http://www.w3.org/2000/svg">${grid}` +
+    `${line("best", "#58a6ff")}${line("mean", "#3fb950")}${xlabels}` +
+    `<text x="${W - PR}" y="${PT + 2}" font-size="9" text-anchor="end" fill="#58a6ff">— best</text>` +
+    `<text x="${W - PR - 42}" y="${PT + 2}" font-size="9" text-anchor="end" fill="#3fb950">— mean</text></svg>`;
+}
+
 function relSec(s) {
   if (s == null) return "?";
   if (s < 90) return Math.round(s) + "s ago";
@@ -251,10 +289,12 @@ function renderOverviewBody() {
     <div class="card">
       <h3>Clients</h3>
       ${ov.clients.length ? `<table>
-        <tr><th>client</th><th>capacity</th><th>engine</th><th>last heartbeat</th><th>first seen</th></tr>
+        <tr><th>client</th><th>capacity</th><th>games</th><th>avg game</th><th>engine</th><th>last heartbeat</th><th>first seen</th></tr>
         ${ov.clients.map((c) => `
         <tr><td>${esc(c.client_id)}</td><td>${c.capacity}</td>
-            <td class="muted">${esc(c.engine_commit || "?").slice(0, 12)}</td>
+            <td>${c.games ?? 0}</td>
+            <td>${fmtMs(c.avg_game_ms)}</td>
+            <td class="muted">${esc(c.engine_commit || (c.engines || [])[0] || "?").slice(0, 12)}</td>
             <td>${relSec(c.age_sec)}</td>
             <td class="muted">${esc((c.first_seen || "").replace("T", " ").slice(0, 19))}</td></tr>`).join("")}
       </table>` : `<div class="muted">No clients registered.</div>`}
@@ -268,6 +308,7 @@ async function openEpoch(id, keepDrawer) {
     VIEW = { kind: "epoch", id };
     renderSidebar();
     const g = d.generations;
+    const ri = d.run_info || {};
     $("main").innerHTML = `
       <div class="card">
         <h3>Epoch #${d.epoch_id} — ${esc(d.name || "")}
@@ -275,7 +316,9 @@ async function openEpoch(id, keepDrawer) {
           <button style="float:right" onclick="openLineage(${d.run_id}, '${esc(d.name || "")}')">View lineage ▸</button>
         </h3>
         <div class="kv">
-          <span class="k">run / run_dir</span><span>${d.run_id} · ${esc(d.run_dir || "")}</span>
+          <span class="k">run / run_dir</span><span>${d.run_id} · ${esc(ri.run_dir || "")}</span>
+          <span class="k">engine commit</span><span class="muted">${esc(ri.engine_commit || "?")}</span>
+          <span class="k">wall time</span><span>${ri.wall_sec != null ? (ri.wall_sec / 60).toFixed(1) + " min · " : ""}${esc((ri.started_at || "").replace("T", " ").slice(0, 19))} → ${esc((ri.finished_at || "").replace("T", " ").slice(0, 19))}</span>
           <span class="k">breed strategy</span><span>${esc(d.config.breed_strategy || "elites-plus-crossover")}</span>
           <span class="k">breed params</span><span>${esc(JSON.stringify(d.config.breed_params || {}))}</span>
           <span class="k">population</span><span>${d.config.population} · ${d.config.games_per_matchup} games/matchup · agent ${esc(d.config.agent)}</span>
@@ -286,9 +329,13 @@ async function openEpoch(id, keepDrawer) {
         </div>
       </div>
       <div class="card">
+        <h3>Fitness trajectory <span class="muted" style="font-weight:normal">(best · mean per generation)</span></h3>
+        ${trajectorySvg(g)}
+      </div>
+      <div class="card">
         <h3>Generations</h3>
         ${g.length ? `<table>
-          <tr><th>gen</th><th>units</th><th>candidates</th><th>best</th><th>mean</th><th>games</th></tr>
+          <tr><th>gen</th><th>units</th><th>cands</th><th>best</th><th>mean</th><th>decks</th><th>pairsim</th><th>games</th></tr>
           ${g.map((x) => `
           <tr><td>${x.idx}</td>
               <td><span class="bar"><div style="width:${x.total_units ? (x.units.done / x.total_units * 100).toFixed(1) : 0}%"></div></span>
@@ -297,6 +344,8 @@ async function openEpoch(id, keepDrawer) {
               <td>${x.candidates}</td>
               <td class="fit" style="color:${fitColor(x.best)}">${fitText(x.best)}</td>
               <td class="fit" style="color:${fitColor(x.mean)}">${fitText(x.mean)}</td>
+              <td class="muted">${x.distinct ?? "?"}/${x.candidates}</td>
+              <td class="muted">${x.pairsim != null ? x.pairsim.toFixed(3) : "—"}</td>
               <td class="muted">${x.games_recorded}</td></tr>`).join("")}
         </table>` : `<div class="muted">No generations recorded yet.</div>`}
       </div>
@@ -306,6 +355,34 @@ async function openEpoch(id, keepDrawer) {
           `<span class="chip static">gen ${c.gen}: ${esc(c.name)} —
            <b style="color:${fitColor(c.fitness)}">${fitText(c.fitness)}</b></span>`).join("")
           : `<div class="muted">No champion yet.</div>`}
+      </div>
+      ${(d.client_stats || []).length ? `<div class="card">
+        <h3>Worker stats (this epoch)</h3>
+        <table><tr><th>client</th><th>games</th><th>avg game</th><th>engine</th><th>hosts</th></tr>
+        ${d.client_stats.map((c) => `<tr><td>${esc(c.client_id)}</td><td>${c.games}</td>
+          <td>${fmtMs(c.avg_game_ms)}</td>
+          <td class="muted">${(c.engines || []).map((e) => esc(e.slice(0, 9))).join(", ") || "?"}</td>
+          <td class="muted">${(c.hosts || []).map(esc).join(", ") || "—"}</td></tr>`).join("")}
+        </table></div>` : ""}
+      ${(d.problem_units || []).length ? `<div class="card">
+        <h3>Failed / in-flight units</h3>
+        <table><tr><th>game</th><th>gen</th><th>candidate</th><th>opp</th><th>state</th><th>client</th><th>tries</th><th>error</th></tr>
+        ${d.problem_units.map((u) => `<tr><td>${esc(u.game_id)}</td><td>${u.generation}</td>
+          <td>${esc(u.candidate)}</td><td>${esc(u.opp_name)}</td>
+          <td><span class="badge ${u.state === "failed" ? "failed" : "running"}">${u.state}</span></td>
+          <td>${esc(u.client_id || "—")}</td><td>${u.attempts}</td>
+          <td class="err" style="font-size:11px">${esc(u.error || "")}</td></tr>`).join("")}
+        </table></div>` : ""}
+      <div class="card">
+        <h3>Decklists</h3>
+        ${(d.seed_decklists || []).map((s) => `
+          <details><summary>seed ${esc(s.name)} — ${esc((s.file || "").split("/").pop())}
+            <span class="muted">(${s.cards.length} entries)</span></summary>
+          ${deckListCards(s.cards)}</details>`).join("")}
+        ${(d.pool_decklists || []).map((s) => `
+          <details><summary>pool ${esc(s.name)} — ${esc((s.file || "").split("/").pop())}
+            ${s.cards.length ? "" : '<span class="muted">(not queued yet)</span>'}</summary>
+          ${s.cards.length ? deckListCards(s.cards) : ""}</details>`).join("")}
       </div>`;
     if (!keepDrawer) closeDrawer();
   } catch (e) { $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`; }
@@ -354,10 +431,13 @@ async function openLineage(runId, name) {
         <text x="${NW - 8}" y="16" font-size="12" text-anchor="end" fill="${fg}">${markers(c)}</text>
       </g>`;
     }
+    const simByGen = {};
+    for (const gg of (d.generations || [])) simByGen[gg.idx] = gg.pairsim;
     let genlabels = "";
     for (let g = 0; g <= maxGen; g++) {
+      const sim = simByGen[g];
       genlabels += `<text x="${PAD + g * GX + NW / 2}" y="${PAD - 10}" font-size="11"
-                    text-anchor="middle" fill="#8b949e">gen ${g}</text>`;
+                    text-anchor="middle" fill="#8b949e">gen ${g}${sim != null ? ` · sim ${sim.toFixed(2)}` : ""}</text>`;
     }
     $("main").innerHTML = `
       <div class="card">
@@ -396,6 +476,7 @@ async function openCandidate(candId) {
         <span class="muted" style="font-weight:normal">${markers(c)}</span></h3>
       <div class="muted">run ${c.run_id} · gen ${c.gen} ·
         ${c.wins}-${c.losses}${c.draws ? "-" + c.draws : ""} in ${c.games} games
+        ${d.gen_rank ? `· rank ${d.gen_rank}/${d.gen_size} this generation` : ""}
         ${c.incomplete ? '<span class="draw"> (incomplete)</span>' : ""}</div>
       <div style="margin:8px 0">
         parents:
@@ -404,6 +485,11 @@ async function openCandidate(candId) {
               `<span class="chip static">${esc(p)}</span>`).join("")
           : '<span class="muted">none (seed/immigrant)</span>'}
       </div>
+      ${(d.per_opp || []).length ? `<div class="card" style="padding:10px">
+        <h3>By opponent</h3>
+        ${d.per_opp.map((o) => `<span class="chip static" title="${esc(d.pool_names[o.opp] || "")}">vs ${esc(o.opp)}${d.pool_names[o.opp] ? " → " + esc(d.pool_names[o.opp]) : ""}:
+          <b class="win">${o.wins}</b>-<b class="loss">${o.losses}</b>${o.draws ? "-" + o.draws : ""}</span>`).join("")}
+      </div>` : ""}
       <div class="card" style="padding:10px">
         <h3>Deck (${c.total_cards} cards, ${c.lands} lands)</h3>
         <div class="deckcols">
@@ -433,11 +519,16 @@ async function openCandidate(candId) {
       <div class="card" style="padding:10px">
         <h3>Games (${d.games.length})</h3>
         <div class="scroll"><table>
-          <tr><th>opp</th><th>seed</th><th>seat</th><th>result</th><th>turns</th></tr>
+          <tr><th>opp</th><th>seed</th><th>seat</th><th>result</th><th>turns</th><th>actions</th><th>time</th><th>illegal</th><th>note</th></tr>
           ${d.games.map((g) => `
-          <tr><td>${esc(g.opp_name)}</td><td class="muted">${g.seed}</td><td>${g.seat}</td>
-              <td class="${outcomes[g.outcome] || ""}">${esc(g.outcome || "?")}${g.draw_reason ? " (" + esc(g.draw_reason) + ")" : ""}</td>
-              <td class="muted">${g.turns ?? "?"}</td></tr>`).join("")}
+          <tr><td title="${esc(d.pool_names[g.opp_name] || "")}">${esc(g.opp_name)}</td>
+              <td class="muted">${g.seed}</td><td>${g.seat}</td>
+              <td class="${outcomes[g.outcome] || ""}">${esc(g.outcome || "?")}</td>
+              <td class="muted">${g.turns ?? "?"}</td>
+              <td class="muted">${g.actions ?? "?"}</td>
+              <td class="muted">${fmtMs(g.duration_ms)}</td>
+              <td class="${g.illegal_count ? "err" : "muted"}">${g.illegal_count ?? 0}</td>
+              <td class="muted" style="font-size:11px">${esc(g.draw_reason || g.exception || (g.salvaged ? "salvaged" : ""))}</td></tr>`).join("")}
         </table></div>
       </div>
       <div class="muted" style="font-size:11px;word-break:break-all">${esc(c.deck_hash)}<br>${esc(c.deck_file || "")}</div>`;

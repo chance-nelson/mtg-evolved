@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from itertools import combinations
 
 from c2_core import C2Error
 
@@ -30,6 +31,57 @@ def _units_by_epoch(state) -> dict[int, dict[str, int]]:
     return out
 
 
+def _iso_age(iso: str) -> float:
+    """Seconds since an ISO-8601 timestamp (the server writes UTC with a Z)."""
+    from datetime import datetime
+    try:
+        dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
+        if dt.tzinfo is None:  # naive stamps are local
+            dt = dt.astimezone()
+        return max(0.0, time.time() - dt.timestamp())
+    except (ValueError, TypeError):
+        return 0.0
+
+
+def deck_similarity(a: dict, b: dict) -> float:
+    """Mirror of deck_ga.deck_similarity (inlined so this module stays
+    dependency-free): shared card mass divided by the smaller deck total."""
+    if not a or not b:
+        return 0.0
+    shared = sum(min(n, b.get(c, 0)) for c, n in a.items())
+    return shared / min(sum(a.values()), sum(b.values()))
+
+
+def _client_work_stats(state, where: str = "", args=()) -> dict[str, dict]:
+    """Per-client work totals from done units: game count, mean per-game
+    duration (results CSV column 9), and the engines/hostnames clients
+    reported in their result metadata."""
+    rows = _rows(state.conn,
+                 "SELECT client_id, row_text, metadata_json FROM work_units "
+                 "WHERE state='done' AND client_id IS NOT NULL " + where, args)
+    out: dict[str, dict] = {}
+    for r in rows:
+        s = out.setdefault(r["client_id"],
+                           {"games": 0, "ms_sum": 0, "engines": set(), "hosts": set()})
+        s["games"] += 1
+        try:
+            s["ms_sum"] += int(r["row_text"].split(",")[9])
+        except (IndexError, ValueError, TypeError):
+            pass
+        try:
+            md = json.loads(r["metadata_json"] or "{}")
+            if md.get("engine_commit"):
+                s["engines"].add(str(md["engine_commit"]))
+            if md.get("hostname"):
+                s["hosts"].add(str(md["hostname"]))
+        except (ValueError, TypeError):
+            pass
+    return {cid: {"games": v["games"],
+                  "avg_game_ms": round(v["ms_sum"] / v["games"]) if v["games"] else None,
+                  "engines": sorted(v["engines"]), "hosts": sorted(v["hosts"])}
+            for cid, v in out.items()}
+
+
 def overview(state) -> dict:
     """Epochs with progress, registered clients, and the global queue."""
     with state._lock:
@@ -43,6 +95,7 @@ def overview(state) -> dict:
         units = _units_by_epoch(state)
         gens_built = {r["run_id"]: r["n"] for r in _rows(
             state.conn, "SELECT run_id, COUNT(*) AS n FROM generations GROUP BY run_id")}
+        work = _client_work_stats(state)
     now = time.time()
     out_epochs = []
     for e in epochs:
@@ -64,25 +117,40 @@ def overview(state) -> dict:
         "server_time": now,
         "queue": state.queue_summary(),
         "epochs": out_epochs,
-        "clients": [{**c, "age_sec": round(_iso_age(c["last_heartbeat"]), 1)}
+        "clients": [{**c,
+                     "age_sec": round(_iso_age(c["last_heartbeat"]), 1),
+                     **work.get(c["client_id"], {"games": 0, "avg_game_ms": None,
+                                                 "engines": [], "hosts": []})}
                     for c in clients],
     }
 
 
-def _iso_age(iso: str) -> float:
-    """Seconds since an ISO-8601 timestamp (the server writes UTC with a Z)."""
-    from datetime import datetime
-    try:
-        dt = datetime.fromisoformat(iso.replace("Z", "+00:00"))
-        if dt.tzinfo is None:  # naive stamps are local
-            dt = dt.astimezone()
-        return max(0.0, time.time() - dt.timestamp())
-    except (ValueError, TypeError):
-        return 0.0
+def _gen_pairsim(state, gen_ids: list[int]) -> dict[int, float | None]:
+    """Mean pairwise deck similarity per generation (gen_id -> value)."""
+    out: dict[int, float | None] = {}
+    if not gen_ids:
+        return out
+    placeholders = ",".join("?" * len(gen_ids))
+    rows = _rows(state.conn,
+                 f"""SELECT c.gen_id AS gen_id, c.name AS name,
+                            k.card_name AS card, k.count AS count
+                     FROM cards k JOIN candidates c ON c.cand_id = k.cand_id
+                     WHERE c.gen_id IN ({placeholders})""", gen_ids)
+    idx_by_gen = {gid: i for i, gid in enumerate(gen_ids)}
+    per_gen: dict[int, list[dict]] = {gid: [] for gid in gen_ids}
+    names: dict[int, dict[str, dict]] = {gid: {} for gid in gen_ids}
+    for r in rows:
+        names[r["gen_id"]].setdefault(r["name"], {})[r["card"]] = r["count"]
+    for gid, decks in names.items():
+        vals = [deck_similarity(a, b) for a, b in combinations(decks.values(), 2)]
+        out[idx_by_gen[gid]] = round(sum(vals) / len(vals), 4) if vals else None
+    return out
 
 
 def epoch_detail(state, epoch_id: int) -> dict:
-    """One epoch: config, per-generation progress + fitness, champion track."""
+    """One epoch: config, per-generation progress + fitness + diversity,
+    champion track, per-client work stats, problem units, run metadata,
+    and the seed/pool decklists."""
     with state._lock:
         row = _rows(state.conn,
                     "SELECT epoch_id, run_id, name, status, current_generation, "
@@ -93,37 +161,49 @@ def epoch_detail(state, epoch_id: int) -> dict:
             raise C2Error(f"no such epoch {epoch_id}", 404)
         e = row[0]
         run = _rows(state.conn,
-                    "SELECT run_dir, agent, seed, population, games_per_matchup, status "
-                    "FROM runs WHERE run_id=?", (e["run_id"],))
+                    "SELECT run_dir, agent, seed, population, games_per_matchup, status, "
+                    "engine_commit, started_at, finished_at FROM runs WHERE run_id=?",
+                    (e["run_id"],))
         gens = _rows(state.conn,
                      "SELECT gen_id, idx FROM generations WHERE run_id=? ORDER BY idx",
                      (e["run_id"],))
         gen_ids = [g["gen_id"] for g in gens]
-        unit_counts: dict[tuple[int, str], int] = {}
         # work_units.generation holds the generation INDEX (not gen_id).
+        unit_counts: dict[tuple[int, str], int] = {}
         for r in _rows(state.conn,
                        "SELECT generation, state, COUNT(*) AS n FROM work_units "
                        "WHERE epoch_id=? GROUP BY generation, state", (epoch_id,)):
             unit_counts[(r["generation"], r["state"])] = r["n"]
         if gen_ids:
+            placeholders = ",".join("?" * len(gen_ids))
             cand_stats = {r["gen_id"]: r for r in _rows(
                 state.conn,
-                f"SELECT gen_id, COUNT(*) AS n, MAX(fitness) AS best, AVG(fitness) AS mean "
-                f"FROM candidates WHERE gen_id IN ({','.join('?' * len(gen_ids))}) "
-                f"GROUP BY gen_id", gen_ids)}
+                f"""SELECT gen_id, COUNT(*) AS n, MAX(fitness) AS best,
+                           AVG(fitness) AS mean, COUNT(DISTINCT deck_hash) AS "distinct"
+                    FROM candidates WHERE gen_id IN ({placeholders}) GROUP BY gen_id""",
+                gen_ids)}
             game_counts = {r["gen_id"]: r["n"] for r in _rows(
                 state.conn,
-                f"SELECT gen_id, COUNT(*) AS n FROM games "
-                f"WHERE gen_id IN ({','.join('?' * len(gen_ids))}) GROUP BY gen_id", gen_ids)}
+                f"""SELECT gen_id, COUNT(*) AS n FROM games
+                    WHERE gen_id IN ({placeholders}) GROUP BY gen_id""", gen_ids)}
         else:
             cand_stats, game_counts = {}, {}
+        pairsim = _gen_pairsim(state, gen_ids)
         champs = _rows(state.conn,
                        "SELECT ce.gen_id, c.name, ce.fitness FROM champion_events ce "
                        "JOIN candidates c ON c.cand_id=ce.cand_id "
                        "WHERE ce.run_id=? ORDER BY ce.gen_id", (e["run_id"],))
-    cfg = json.loads(e.pop("config_json"))
-    seed_decks = json.loads(e.pop("seed_decks_json"))
-    pool = json.loads(e.pop("pool_json"))
+        work = _client_work_stats(state, " AND epoch_id=?", (epoch_id,))
+        problem = _rows(state.conn,
+                        """SELECT game_id, generation, candidate, opp_name, state,
+                                  client_id, attempts, error, lease_until
+                           FROM work_units
+                           WHERE epoch_id=? AND state IN ('failed', 'assigned')
+                           ORDER BY state, generation, game_id""", (epoch_id,))
+        pool_files = json.loads(e["pool_json"])
+        seed_files = json.loads(e["seed_decks_json"])
+        cfg = json.loads(e["config_json"])
+    # Per-generation rows.
     generations = []
     for g in gens:
         idx = g["idx"]
@@ -134,19 +214,92 @@ def epoch_detail(state, epoch_id: int) -> dict:
         generations.append({
             "idx": idx, "gen_id": g["gen_id"], "units": u, "total_units": total,
             "candidates": cs.get("n", 0), "best": cs.get("best"), "mean": cs.get("mean"),
+            "distinct": cs.get("distinct"), "pairsim": pairsim.get(idx),
             "games_recorded": game_counts.get(g["gen_id"], 0),
         })
+    # Seed decklists: gen-0 candidates map to sorted(seed_decks)[:max(pop, elites)].
+    seed_decklists = []
+    with state._lock:
+        gen0 = _rows(state.conn,
+                     """SELECT c.name AS name, c.deck_file AS deck_file
+                        FROM candidates c JOIN generations g ON g.gen_id=c.gen_id
+                        WHERE g.run_id=? AND g.idx=0 ORDER BY c.cand_id""",
+                     (e["run_id"],))
+        if gen0:
+            expected = sorted(seed_files)[:max(cfg.get("population", 0),
+                                               cfg.get("elites", 0))]
+            if len(gen0) == len(expected):
+                for cand, path in zip(gen0, expected):
+                    cards = _rows(state.conn,
+                                  """SELECT card_name AS card, count, is_land FROM cards
+                                     WHERE cand_id=(SELECT cand_id FROM candidates WHERE name=?
+                                                    AND gen_id=(SELECT gen_id FROM generations
+                                                                WHERE run_id=? AND idx=0))
+                                     ORDER BY is_land DESC, count DESC, card_name""",
+                                  (cand["name"], e["run_id"]))
+                    seed_decklists.append({"name": cand["name"], "file": path,
+                                           "cards": cards})
+        # Pool decklists: one work unit per ref{i} carries the deck JSON.
+    pool_decklists = []
+    with state._lock:
+        for i, path in enumerate(pool_files):
+            ref = f"ref{i}"
+            u = _rows(state.conn,
+                      """SELECT deck_a_json, deck_b_json FROM work_units
+                         WHERE epoch_id=? AND opp_name=? LIMIT 1""", (epoch_id, ref))
+            entry = {"name": ref, "file": path, "cards": []}
+            if u:
+                for side in (u[0]["deck_a_json"], u[0]["deck_b_json"]):
+                    deck = json.loads(side)
+                    if deck.get("name") == ref:
+                        entry["cards"] = [{"card": c, "count": n,
+                                           "is_land": int(_is_basic_land(c))}
+                                          for c, n in sorted(deck["cards"].items(),
+                                                             key=lambda x: (-x[1], x[0]))]
+                        break
+            pool_decklists.append(entry)
+    run_info = None
+    if run:
+        r0 = run[0]
+        run_info = {"run_dir": r0["run_dir"], "engine_commit": r0["engine_commit"],
+                    "started_at": r0["started_at"], "finished_at": r0["finished_at"],
+                    "wall_sec": _span_sec(r0["started_at"], r0["finished_at"])}
     return {
-        **e,
-        "run_dir": run[0]["run_dir"] if run else None,
+        "epoch_id": e["epoch_id"], "run_id": e["run_id"], "name": e["name"],
+        "status": e["status"], "current_generation": e["current_generation"],
+        "max_generations": e["max_generations"], "created_at": e["created_at"],
+        "started_at": e["started_at"], "finished_at": e["finished_at"],
         "config": cfg,
-        "seed_decks": seed_decks,
-        "pool": pool,
+        "seed_decks": seed_files,
+        "pool": pool_files,
+        "run_info": run_info,
         "generations": generations,
         "champions": [{"gen": next((g["idx"] for g in generations
                                     if g["gen_id"] == c["gen_id"]), -1),
                        "name": c["name"], "fitness": c["fitness"]} for c in champs],
+        "client_stats": [{"client_id": cid, **stats}
+                         for cid, stats in sorted(work.items())],
+        "problem_units": problem,
+        "seed_decklists": seed_decklists,
+        "pool_decklists": pool_decklists,
     }
+
+
+def _span_sec(started: str | None, finished: str | None) -> float | None:
+    from datetime import datetime
+    try:
+        a = datetime.fromisoformat(started.replace("Z", "+00:00"))
+        b = datetime.fromisoformat(finished.replace("Z", "+00:00"))
+        return round((b - a).total_seconds(), 1)
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+_BASIC_LANDS = {"Plains", "Island", "Swamp", "Mountain", "Forest", "Wastes"}
+
+
+def _is_basic_land(card: str) -> bool:
+    return card in _BASIC_LANDS
 
 
 def _candidate_row(r: dict) -> dict:
@@ -169,7 +322,8 @@ FROM candidates c JOIN generations g ON g.gen_id=c.gen_id"""
 
 
 def lineage(state, run_id: int) -> dict:
-    """Every candidate of a run with parent links — the family-tree data."""
+    """Every candidate of a run with parent links — the family-tree data —
+    plus per-generation deck diversity."""
     with state._lock:
         epochs = _rows(state.conn, "SELECT epoch_id, name FROM epochs WHERE run_id=?",
                        (run_id,))
@@ -177,16 +331,23 @@ def lineage(state, run_id: int) -> dict:
             raise C2Error(f"no run {run_id}", 404)
         rows = _rows(state.conn, f"{_CAND_SELECT} WHERE c.run_id=? ORDER BY g.idx, c.cand_id",
                      (run_id,))
+        gens = _rows(state.conn,
+                     "SELECT gen_id, idx FROM generations WHERE run_id=? ORDER BY idx",
+                     (run_id,))
+        pairsim = _gen_pairsim(state, [g["gen_id"] for g in gens])
     return {
         "run_id": run_id,
         "epoch_id": epochs[0]["epoch_id"],
         "name": epochs[0]["name"],
         "candidates": [_candidate_row(r) for r in rows],
+        "generations": [{"idx": g["idx"], "pairsim": pairsim.get(g["idx"])}
+                        for g in gens],
     }
 
 
 def candidate(state, cand_id: int) -> dict:
-    """One individual: decklist, per-game record, ancestors and children."""
+    """One individual: decklist, full per-game record with a per-opponent
+    breakdown and generation rank, ancestors and children."""
     with state._lock:
         rows = _rows(state.conn, f"{_CAND_SELECT} WHERE c.cand_id=?", (cand_id,))
         if not rows:
@@ -201,12 +362,17 @@ def candidate(state, cand_id: int) -> dict:
                          "WHERE cand_id=? ORDER BY is_land DESC, count DESC, card_name",
                          (cand_id,))
         games = _rows(state.conn,
-                      "SELECT opp_name, seed, game_index, seat, outcome, turns, "
-                      "duration_ms, completed, draw_reason FROM games "
-                      "WHERE cand_id=? ORDER BY game_index, opp_name", (cand_id,))
+                      """SELECT opp_name, seed, game_index, seat, outcome, winner_bot,
+                                turns, actions, duration_ms, completed, illegal_count,
+                                draw_reason, exception, salvaged
+                         FROM games WHERE cand_id=? ORDER BY game_index, opp_name""",
+                      (cand_id,))
         meta = _rows(state.conn,
                      "SELECT total_cards, lands, deck_file FROM candidates WHERE cand_id=?",
                      (cand_id,))[0]
+        pool_json = _rows(state.conn,
+                          "SELECT pool_json FROM epochs WHERE run_id=? LIMIT 1",
+                          (run_id,))
     # Ancestors: BFS up the parent links (visited guards against data errors).
     ancestors, queue_, seen = [], [me["name"]], {me["name"]}
     while queue_:
@@ -225,12 +391,38 @@ def candidate(state, cand_id: int) -> dict:
     children = [c for c in all_cands.values()
                 if c["parent_a"] == me["name"] or c["parent_b"] == me["name"]]
     children.sort(key=lambda c: (c["gen"], c["cand_id"]))
+    # Per-opponent breakdown + rank within the generation.
+    per_opp: dict[str, dict[str, int]] = {}
+    for g in games:
+        o = per_opp.setdefault(g["opp_name"],
+                               {"opp": g["opp_name"], "wins": 0, "losses": 0,
+                                "draws": 0, "games": 0})
+        o["games"] += 1
+        if g["outcome"] == "win":
+            o["wins"] += 1
+        elif g["outcome"] == "loss":
+            o["losses"] += 1
+        else:
+            o["draws"] += 1
+    mates = [c for c in all_cands.values() if c["gen"] == me["gen"]]
+    ranked = sorted((c for c in mates if c["fitness"] is not None),
+                    key=lambda c: (-c["fitness"], c["cand_id"]))
+    gen_rank = next((i + 1 for i, c in enumerate(ranked)
+                     if c["cand_id"] == cand_id), None)
+    pool_names = {}
+    if pool_json:
+        for i, p in enumerate(json.loads(pool_json[0]["pool_json"])):
+            pool_names[f"ref{i}"] = p.rsplit("/", 1)[-1]
     return {
         "candidate": {**_candidate_row(me), "run_id": run_id,
                       "total_cards": meta["total_cards"], "lands": meta["lands"],
                       "deck_file": meta["deck_file"]},
         "decklist": decklist,
         "games": games,
+        "per_opp": sorted(per_opp.values(), key=lambda o: o["opp"]),
+        "gen_rank": gen_rank,
+        "gen_size": len(mates),
+        "pool_names": pool_names,
         "ancestors": ancestors,
         "children": children,
     }

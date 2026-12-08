@@ -708,9 +708,11 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         epoch_id, run_id = body["epoch_id"], body["run_id"]
         self._post("/api/register", {"client_id": "admin-test", "capacity": 2,
                                      "engine_commit": "deadbeef123"})
-        drain_epoch(self.state, winner=lambda cand: cand == "g0_c00")
+        drain_epoch(self.state, client="admin-test",
+                    winner=lambda cand: cand == "g0_c00")
 
-        # Overview: progress complete, strategy + client visible.
+        # Overview: progress complete, strategy + client visible, client work
+        # stats from the results rows (fake_row writes durationMs=1000).
         status, ov = self._get("/admin/api/overview")
         self.assertEqual(status, 200)
         ep = next(e for e in ov["epochs"] if e["epoch_id"] == epoch_id)
@@ -720,31 +722,57 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         self.assertEqual(ep["breed_strategy"], "elites-plus-crossover")
         client = next(c for c in ov["clients"] if c["client_id"] == "admin-test")
         self.assertEqual(client["engine_commit"], "deadbeef123")
+        self.assertEqual(client["games"], 20)  # 8 gen-0 + 12 gen-1 units
+        self.assertEqual(client["avg_game_ms"], 1000)
 
-        # Epoch detail: two generations with fitness + a champion track.
+        # Epoch detail: two generations with fitness + diversity + champion.
         status, det = self._get(f"/admin/api/epoch/{epoch_id}")
         self.assertEqual(status, 200)
         self.assertEqual([g["idx"] for g in det["generations"]], [0, 1])
-        gen1 = det["generations"][1]
+        gen0, gen1 = det["generations"]
         self.assertEqual(gen1["candidates"], 3)  # 1 elite + 2 crossover children
         self.assertIsNotNone(gen1["best"])
+        self.assertEqual(gen0["distinct"], 2)  # two distinct seed decks
+        self.assertIsInstance(gen0["pairsim"], float)
         self.assertTrue(det["champions"])
+        self.assertIsNotNone(det["run_info"])
+        # Per-client work stats for this epoch.
+        cs = next(c for c in det["client_stats"] if c["client_id"] == "admin-test")
+        self.assertEqual(cs["games"], 20)
+        self.assertEqual(cs["avg_game_ms"], 1000)
+        # Seed + pool decklists (pool decks recovered from the unit JSONs).
+        self.assertEqual(len(det["seed_decklists"]), 2)
+        self.assertTrue(all(s["cards"] for s in det["seed_decklists"]))
+        self.assertEqual([p["name"] for p in det["pool_decklists"]], ["ref0", "ref1"])
+        self.assertTrue(all(p["cards"] for p in det["pool_decklists"]))
+        self.assertEqual(det["problem_units"], [])
 
-        # Lineage: 2 seeds + 3 children; the children carry both parents.
+        # Lineage: 2 seeds + 3 children; the children carry both parents;
+        # per-generation diversity accompanies the tree.
         status, lin = self._get(f"/admin/api/run/{run_id}/lineage")
         self.assertEqual(status, 200)
         self.assertEqual(len(lin["candidates"]), 5)
+        self.assertEqual([g["idx"] for g in lin["generations"]], [0, 1])
+        self.assertTrue(all(g["pairsim"] is not None for g in lin["generations"]))
         children = [c for c in lin["candidates"] if c["gen"] == 1 and c["parent_b"]]
         self.assertEqual(len(children), 2)
         self.assertTrue(all(c["mutation_ops"] for c in children))
 
-        # Candidate detail: decklist, per-game record, ancestors, children.
+        # Candidate detail: decklist, expanded per-game record, per-opponent
+        # breakdown, generation rank, ancestors, children.
         child = children[0]
         status, det2 = self._get(f"/admin/api/candidate/{child['cand_id']}")
         self.assertEqual(status, 200)
         self.assertEqual(sum(x["count"] for x in det2["decklist"]),
                          det2["candidate"]["total_cards"])
         self.assertEqual(len(det2["games"]), 4)  # 2 pool decks x 2 games
+        self.assertIn("actions", det2["games"][0])
+        self.assertIn("duration_ms", det2["games"][0])
+        self.assertEqual(len(det2["per_opp"]), 2)
+        self.assertTrue(all(o["games"] == 2 for o in det2["per_opp"]))
+        self.assertIn(det2["gen_rank"], (1, 2, 3))
+        self.assertEqual(det2["gen_size"], 3)
+        self.assertEqual(sorted(det2["pool_names"]), ["ref0", "ref1"])
         self.assertEqual(len(det2["ancestors"]), 2)  # both gen-0 parents
         self.assertEqual(det2["children"], [])  # final generation
         # The ancestor walk reaches the seed candidates by name.

@@ -137,15 +137,23 @@ What it shows:
 
 - **Epoch progress** — every epoch with strategy, status, a done/total work
   unit bar, and generation counter; auto-refreshes every 5 s (toggleable).
-  Clicking an epoch opens its config, a per-generation table (units, best/mean
-  fitness, games recorded) and the champion track.
-- **Lineage** — an SVG family tree per run: one column per generation, nodes
-  coloured by fitness, edges for both parent links, markers for seeds (S),
-  elites (E), immigrants (I), champions (★) and generation bests (◆).
+  Clicking an epoch opens its config (including run dir, engine commit and
+  wall time), a fitness-trajectory chart (best/mean per generation), the
+  per-generation table (units, best/mean fitness, distinct decks, mean
+  pairwise deck similarity, games recorded), the champion track, per-worker
+  stats (games, mean game duration, engine commit, host), any failed or
+  in-flight units with their errors, and collapsible decklists for every
+  seed and pool deck.
+- **Lineage** — an SVG family tree per run: one column per generation
+  (labelled with that generation's deck diversity), nodes coloured by
+  fitness, edges for both parent links, markers for seeds (S), elites (E),
+  immigrants (I), champions (★) and generation bests (◆).
 - **Individuals** — clicking a node opens a drawer with the decklist
-  (nonbasics + lands), the mutation trail, the per-game record (opponent,
-  seed, seat, outcome, turns), and clickable ancestor/children chips to walk
-  the family in either direction.
+  (nonbasics + lands), the mutation trail, a per-opponent win/loss breakdown
+  (with the pool deck each `refN` slot maps to), the generation rank, the
+  full per-game record (opponent, seed, seat, outcome, turns, actions,
+  duration, illegal actions, draw reasons/exceptions), and clickable
+  ancestor/children chips to walk the family in either direction.
 
 The panel is read-only. Its data comes from four token-guarded endpoints
 (queries in `tools/distributed/admin_api.py`):
