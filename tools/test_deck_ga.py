@@ -329,6 +329,28 @@ class BreedStrategyTest(unittest.TestCase):
             repr(sorted(immigrants[1].deck.counts.items())))
         self._assert_valid_population(out)
 
+    def test_crowded_crossover_does_not_breed_immigrants(self):
+        # A narrow population: one good deck plus one random immigrant. The
+        # immigrant is the only deck distinct enough to clear the similarity
+        # cap, so before the fix it joined the breeding pool — it became an
+        # elite and the sole crossover parent, so every child mixed the good
+        # deck with random cards. Immigrants fill a diversity slot; they never
+        # breed.
+        imm = self._hand_deck("imm0", self.NONBASIC[9:18])
+        imm.ops = ["immigrant"]  # tagged the way the C2 restores mutation_ops
+        ranked = [("p0", self._hand_deck("p0", self.NONBASIC[:9])), ("imm0", imm)]
+        ctx = deck_ga.BreedContext(
+            ranked=ranked, population_size=4, elites=2, mutations_per_child=1,
+            budget=0.9, graph=self._StubGraph(), lands=self.LANDS,
+            fill_universe=self.NONBASIC, rng=random.Random(5),
+            strategy_params={"immigrants": 1})
+        out = deck_ga.breed_population("crowded-crossover", ctx)
+        self.assertEqual(len(out), 4)
+        for ind in out:
+            self.assertNotEqual(ind.parent_a, "imm0")
+            self.assertNotEqual(ind.parent_b, "imm0")
+        self._assert_valid_population(out)
+
     def test_crowded_crossover_deterministic(self):
         def build():
             ranked = [("p0", self._hand_deck("p0", self.NONBASIC[:9])),

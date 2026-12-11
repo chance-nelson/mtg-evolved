@@ -185,7 +185,7 @@ class C2State:
             self.MAX_ATTEMPTS = max_attempts
 
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self.conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=30)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(deck_ga_db.SCHEMA)
@@ -247,17 +247,18 @@ class C2State:
     def heartbeat(self, client_id: str, capacity: int, engine_commit: str | None = None,
                   info: str | None = None) -> dict:
         now = deck_ga_db._now()
-        self.conn.execute(
-            """INSERT INTO clients(client_id, first_seen, last_heartbeat, capacity, engine_commit, info)
-               VALUES(?,?,?,?,?,?)
-               ON CONFLICT(client_id) DO UPDATE SET
-                 last_heartbeat=excluded.last_heartbeat,
-                 capacity=excluded.capacity,
-                 engine_commit=COALESCE(excluded.engine_commit, clients.engine_commit),
-                 info=COALESCE(excluded.info, clients.info)""",
-            (client_id, now, now, capacity, engine_commit, info),
-        )
-        self.conn.commit()
+        with self._lock:
+            self.conn.execute(
+                """INSERT INTO clients(client_id, first_seen, last_heartbeat, capacity, engine_commit, info)
+                   VALUES(?,?,?,?,?,?)
+                   ON CONFLICT(client_id) DO UPDATE SET
+                     last_heartbeat=excluded.last_heartbeat,
+                     capacity=excluded.capacity,
+                     engine_commit=COALESCE(excluded.engine_commit, clients.engine_commit),
+                     info=COALESCE(excluded.info, clients.info)""",
+                (client_id, now, now, capacity, engine_commit, info),
+            )
+            self.conn.commit()
         return {"ok": True, "lease_sec": self.LEASE_SEC, "max_attempts": self.MAX_ATTEMPTS}
 
     # -- queue ------------------------------------------------------------------
@@ -266,26 +267,27 @@ class C2State:
         """Assigned units whose lease ran out go back to the queue — or fail after
         MAX_ATTEMPTS. Returns the number of units touched."""
         now = now if now is not None else time.time()
-        expired = self.conn.execute(
-            """SELECT work_id, attempts FROM work_units
-               WHERE state='assigned' AND lease_until IS NOT NULL AND lease_until < ?""",
-            (now,),
-        ).fetchall()
-        for work_id, attempts in expired:
-            if attempts >= self.MAX_ATTEMPTS:
-                self.conn.execute(
-                    "UPDATE work_units SET state='failed', error=?, "
-                    "client_id=NULL, lease_until=NULL WHERE work_id=?",
-                    (f"lease expired after {attempts} attempts", work_id),
-                )
-            else:
-                self.conn.execute(
-                    """UPDATE work_units SET state='pending', client_id=NULL, lease_until=NULL,
-                       assigned_at=NULL WHERE work_id=?""",
-                    (work_id,),
-                )
-        if expired:
-            self.conn.commit()
+        with self._lock:
+            expired = self.conn.execute(
+                """SELECT work_id, attempts FROM work_units
+                   WHERE state='assigned' AND lease_until IS NOT NULL AND lease_until < ?""",
+                (now,),
+            ).fetchall()
+            for work_id, attempts in expired:
+                if attempts >= self.MAX_ATTEMPTS:
+                    self.conn.execute(
+                        "UPDATE work_units SET state='failed', error=?, "
+                        "client_id=NULL, lease_until=NULL WHERE work_id=?",
+                        (f"lease expired after {attempts} attempts", work_id),
+                    )
+                else:
+                    self.conn.execute(
+                        """UPDATE work_units SET state='pending', client_id=NULL, lease_until=NULL,
+                           assigned_at=NULL WHERE work_id=?""",
+                        (work_id,),
+                    )
+            if expired:
+                self.conn.commit()
         return len(expired)
 
     def assign_work(self, client_id: str, capacity: int) -> list[dict]:
@@ -324,14 +326,15 @@ class C2State:
         client's heartbeat thread so long batches are not requeued mid-flight)."""
         lease_until = time.time() + self.LEASE_SEC
         renewed = 0
-        for game_id in game_ids:
-            cur = self.conn.execute(
-                "UPDATE work_units SET lease_until=? WHERE game_id=? AND client_id=? "
-                "AND state='assigned'",
-                (lease_until, game_id, client_id),
-            )
-            renewed += cur.rowcount
-        self.conn.commit()
+        with self._lock:
+            for game_id in game_ids:
+                cur = self.conn.execute(
+                    "UPDATE work_units SET lease_until=? WHERE game_id=? AND client_id=? "
+                    "AND state='assigned'",
+                    (lease_until, game_id, client_id),
+                )
+                renewed += cur.rowcount
+            self.conn.commit()
         return renewed
 
     def submit_result(self, game_id: str, client_id: str, row: str,
@@ -364,8 +367,8 @@ class C2State:
                 (deck_ga_db._now(), row, json.dumps(metadata or {}), client_id, work_id),
             )
             self.conn.commit()
-        self._ingest_game(epoch_id, row)
-        self.check_generations(epoch_id)
+            self._ingest_game(epoch_id, row)
+            self.check_generations(epoch_id)
         return {"accepted": True, "reason": "ok"}
 
     def _ingest_game(self, epoch_id: int, row: str) -> None:
@@ -468,23 +471,24 @@ class C2State:
         return [e for e in (self.epoch(r[0]) for r in rows) if e]
 
     def stop_epoch(self, epoch_id: int) -> dict:
-        row = self.conn.execute("SELECT status FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()
-        if row is None:
-            raise C2Error(f"no epoch {epoch_id}", 404)
-        if row[0] != "running":
-            return {"ok": True, "status": row[0]}
-        self.conn.execute(
-            "UPDATE epochs SET status='stopped', finished_at=? WHERE epoch_id=?",
-            (deck_ga_db._now(), epoch_id),
-        )
-        # Units still in flight stay with their clients (results are still accepted);
-        # pending units are dropped.
-        self.conn.execute(
-            "UPDATE work_units SET state='failed', error='epoch stopped' "
-            "WHERE epoch_id=? AND state='pending'", (epoch_id,),
-        )
-        self.conn.commit()
-        return {"ok": True, "status": "stopped"}
+        with self._lock:
+            row = self.conn.execute("SELECT status FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()
+            if row is None:
+                raise C2Error(f"no epoch {epoch_id}", 404)
+            if row[0] != "running":
+                return {"ok": True, "status": row[0]}
+            self.conn.execute(
+                "UPDATE epochs SET status='stopped', finished_at=? WHERE epoch_id=?",
+                (deck_ga_db._now(), epoch_id),
+            )
+            # Units still in flight stay with their clients (results are still accepted);
+            # pending units are dropped.
+            self.conn.execute(
+                "UPDATE work_units SET state='failed', error='epoch stopped' "
+                "WHERE epoch_id=? AND state='pending'", (epoch_id,),
+            )
+            self.conn.commit()
+            return {"ok": True, "status": "stopped"}
 
     # -- the GA loop, server-side ---------------------------------------------------
 
@@ -559,7 +563,7 @@ class C2State:
             ).fetchone()
             gen_id = gen_row[0]
             prev = db.conn.execute(
-                """SELECT name, fitness, incomplete FROM candidates WHERE gen_id=?
+                """SELECT name, fitness, incomplete, mutation_ops FROM candidates WHERE gen_id=?
                    ORDER BY fitness DESC, name""", (gen_id,),
             ).fetchall()
         finally:
@@ -571,7 +575,8 @@ class C2State:
         db = GARunDB(self.db_path)
         try:
             decks = {}
-            for name, _fitness, _incomplete in prev:
+            ops_by_name: dict[str, list[str]] = {}
+            for name, _fitness, _incomplete, mutation_ops in prev:
                 cand_row = db.conn.execute(
                     "SELECT cand_id FROM candidates WHERE gen_id=? AND name=?", (gen_id, name)
                 ).fetchone()
@@ -579,13 +584,19 @@ class C2State:
                     "SELECT card_name, count FROM cards WHERE cand_id=?", (cand_row[0],)
                 ).fetchall())
                 decks[name] = deck_ga.DeckState(cards, config.deck_size, config.land_ratio)
+                try:
+                    ops_by_name[name] = json.loads(mutation_ops) if mutation_ops else []
+                except (TypeError, ValueError):
+                    ops_by_name[name] = []
         finally:
             db.close()
 
-        ranked = [name for name, _f, _i in prev]
+        ranked = [name for name, _f, _i, _o in prev]
         # The offspring criterion is pluggable — same registry as the local
         # driver (deck_ga.BREED_STRATEGIES); the strategy owns lineage fields.
-        ranked_pairs = [(n, deck_ga.Individual(decks[n], name=n)) for n in ranked]
+        ranked_pairs = [(n, deck_ga.Individual(decks[n], name=n,
+                                                  ops=ops_by_name.get(n) or []))
+                        for n in ranked]
         return deck_ga.breed_population(config.breed_strategy, deck_ga.BreedContext(
             ranked=ranked_pairs,
             population_size=config.population,

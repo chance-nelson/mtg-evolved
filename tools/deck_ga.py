@@ -718,6 +718,8 @@ def breed_crowded_crossover(ctx: BreedContext) -> list[Individual]:
     for name, ind in ctx.ranked:
         if len(selected) >= max(ctx.elites, parent_pool):
             break
+        if "immigrant" in ind.ops:
+            continue  # a random immigrant fills a diversity slot; it never breeds
         if all(deck_similarity(ind.deck.counts, s.deck.counts) <= cap
                for _, s in selected):
             selected.append((name, ind))
