@@ -214,7 +214,9 @@ distance to within 3.1e-5 — float32 accumulation error, not a different data b
 ## 6. Deck pool and simulation results
 
 20 Modern decklists, pulled from Moxfield by popularity. `cards` totals include
-sideboard because of the merge bug.
+sideboard because of the merge bug. The `.dck` files are named after each deck
+(e.g. `Budget_Mono_Green_Infect.dck`); the Moxfield id below is preserved as the
+key for the JSON copies in `deck_database/json/`.
 
 | Moxfield id | Deck name | Cards written |
 | --- | --- | --- |

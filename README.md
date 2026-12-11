@@ -141,8 +141,8 @@ python3 tools/distributed/client.py --c2-url http://127.0.0.1:8090 \
 #    create an epoch, watch it drain:
 curl -s -H "X-C2-Token: devtoken" -X POST localhost:8090/api/epochs \
      -H 'Content-Type: application/json' \
-     -d '{"seed_decks": ["deck_database/dck/A0Gx-D89V0aHDJw3VlsXJA.dck"],
-          "pool": ["deck_database/dck/3Tjs1zBFrE20eO9aKKoMWA.dck"],
+     -d '{"seed_decks": ["deck_database/dck/UB_Frog_nightmare.dck"],
+          "pool": ["deck_database/dck/Budget_Mono_Green_Infect.dck"],
           "population": 2, "games_per_matchup": 2, "max_generations": 2}'
 #    admin panel: http://localhost:8090/admin  (token: devtoken)
 
