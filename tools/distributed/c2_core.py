@@ -48,7 +48,7 @@ import deck_ga                                    # noqa: E402
 import deck_ga_db                                 # noqa: E402
 from deck_ga_db import GARunDB                    # noqa: E402
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 
 #: Operational tables, applied on top of the deck_ga_db schema.
 OPERATIONAL_SCHEMA = """
@@ -147,6 +147,7 @@ class EpochConfig:
     lexicase_epsilon: float = 0.04     # ε-lexicase band (PLAN.md §1.2)
     archive_grid: list = field(default_factory=lambda: [10, 10])
     boundary_recalibrate_every: int = 1  # recalibrate MESB boundaries every K gens (PLAN.md §3.3)
+    spec: dict | None = None            # PLAN.md hyperparameter spec profile (opt-in; supersedes funnel)
     name: str | None = None
 
     def validate(self) -> None:
@@ -179,6 +180,13 @@ class EpochConfig:
                 raise C2Error("funnel must be a JSON object or null")
             if self.breed_strategy != "mesb-lexicase":
                 raise C2Error("funnel requires breed_strategy='mesb-lexicase'")
+        if self.spec is not None:
+            if not isinstance(self.spec, dict):
+                raise C2Error("spec must be a JSON object or null")
+            if self.funnel is not None:
+                raise C2Error("spec and funnel are mutually exclusive")
+            if self.breed_strategy != "mesb-lexicase":
+                raise C2Error("spec requires breed_strategy='mesb-lexicase'")
         for p in self.seed_decks + self.pool:
             if not Path(p).is_file():
                 raise C2Error(f"deck file not found: {p}")
@@ -301,7 +309,9 @@ class C2State:
         v2 (PLAN.md pipeline): a funnel `stage` on work units, the MESB
         archive's behavioural columns + per-opponent scores on candidates, and
         an archive_members table holding one incumbent per occupied cell.
-        Existing rows keep their defaults, so legacy epochs are untouched.
+        v3 (hyperparameter spec): a gauntlet_state table holding the dynamic
+        gauntlet's membership. Existing rows keep their defaults, so legacy
+        epochs are untouched.
         """
         wu_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(work_units)")}
         if "stage" not in wu_cols:
@@ -333,6 +343,14 @@ class C2State:
               phase       TEXT NOT NULL DEFAULT 'stage1',
               PRIMARY KEY (epoch_id, generation)
             )""")
+        # v3 (PLAN.md hyperparameter spec): the dynamic gauntlet's membership
+        # state (active decks, core-vs-injected, Nash weights) as a JSON blob.
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS gauntlet_state (
+              epoch_id    INTEGER NOT NULL PRIMARY KEY REFERENCES epochs(epoch_id),
+              state_json  TEXT NOT NULL,
+              updated_at  TEXT NOT NULL
+            )""")
 
     # -- PLAN.md new pipeline: helpers ----------------------------------------
 
@@ -342,6 +360,44 @@ class C2State:
 
     def _use_funnel(self, config: EpochConfig) -> bool:
         return config.funnel is not None
+
+    def _use_spec(self, config: EpochConfig) -> bool:
+        """True when this epoch runs the PLAN.md hyperparameter spec profile
+        (dynamic gauntlet, over-generation, incremental racing, Hall-of-Fame)."""
+        return config.spec is not None
+
+    def _spec_profile(self, config: EpochConfig):
+        from gauntlet import SpecProfile
+        return SpecProfile(config.spec)
+
+    def _combatant_pool(self, config: EpochConfig) -> list[dict]:
+        """The combatant reservoir for the spec gauntlet: the epoch's pool decks,
+        all core (human benchmark) decks that Nash pruning never removes."""
+        pool = []
+        for p in config.pool:
+            pool.append({"name": f"ref{len(pool)}", "path": str(p), "is_core": True})
+        return pool
+
+    def _load_gauntlet(self, epoch_id: int, config: EpochConfig):
+        """Restore an epoch's GauntletManager, or build it fresh from the pool."""
+        import gauntlet as gauntlet_mod
+        profile = self._spec_profile(config)
+        mgr = gauntlet_mod.GauntletManager(self._combatant_pool(config),
+                                           profile["gauntlet_size"],
+                                           prune_cap=profile.get("prune_cap"))
+        row = self.conn.execute(
+            "SELECT state_json FROM gauntlet_state WHERE epoch_id=?",
+            (epoch_id,)).fetchone()
+        if row is not None:
+            mgr.load_state(json.loads(row[0]))
+        return mgr
+
+    def _save_gauntlet(self, epoch_id: int, mgr) -> None:
+        self.conn.execute(
+            """INSERT OR REPLACE INTO gauntlet_state(epoch_id, state_json, updated_at)
+               VALUES(?,?,?)""",
+            (epoch_id, json.dumps(mgr.state()), deck_ga_db._now()))
+        self.conn.commit()
 
     def _stage1_games(self, config: EpochConfig) -> int:
         """Stage 1 games per (candidate, opponent); the remainder of

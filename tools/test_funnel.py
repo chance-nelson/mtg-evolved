@@ -68,9 +68,9 @@ class RaceCheckpointTest(unittest.TestCase):
 
 
 class MigrationTest(unittest.TestCase):
-    """PLAN.md §3.7/§8: the schema-v2 migration is additive and versioned,
-    idempotent across reconnects, and upgrades a v1-shaped database in place
-    with no data loss."""
+    """PLAN.md §3.7/§8 + spec §2.3: the schema migrations are additive and
+    versioned, idempotent across reconnects, and upgrade a v1-shaped database
+    in place with no data loss."""
 
     def _cols(self, state, table):
         return {r[1] for r in state.conn.execute(f"PRAGMA table_info({table})")}
@@ -84,9 +84,12 @@ class MigrationTest(unittest.TestCase):
             self.assertEqual(
                 s2.conn.execute(
                     "SELECT value FROM meta WHERE key='schema_version'").fetchone()[0],
-                "2")
+                "3")
             self.assertIn("stage", self._cols(s2, "work_units"))
             self.assertIn("fitness_F", self._cols(s2, "candidates"))
+            tables = {r[0] for r in s2.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertIn("gauntlet_state", tables)
             s2.conn.close()
 
     def test_v1_database_upgrades_in_place(self):
@@ -98,6 +101,7 @@ class MigrationTest(unittest.TestCase):
             s.conn.execute("ALTER TABLE candidates DROP COLUMN fitness_F")
             s.conn.execute("DROP TABLE archive_members")
             s.conn.execute("DROP TABLE generation_funnel")
+            s.conn.execute("DROP TABLE gauntlet_state")
             s.conn.execute("UPDATE meta SET value='1' WHERE key='schema_version'")
             s.conn.commit()
             s.conn.close()
@@ -109,10 +113,11 @@ class MigrationTest(unittest.TestCase):
                 "SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertIn("archive_members", tables)
             self.assertIn("generation_funnel", tables)
+            self.assertIn("gauntlet_state", tables)
             self.assertEqual(
                 s2.conn.execute(
                     "SELECT value FROM meta WHERE key='schema_version'").fetchone()[0],
-                "2")
+                "3")
             s2.conn.close()
 
 
