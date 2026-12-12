@@ -558,7 +558,7 @@ class _ServerFixture:
             host="127.0.0.1", port=0, token="secret-token",
             tick_sec=0.5, lease_sec=60.0, max_attempts=3,
             vectors=None, engine=None, oracle=None,
-            card_list=str(card_list),
+            card_list=str(card_list), card_db=None,
         )
 
         cls.httpd = build_server(Args)
