@@ -61,6 +61,8 @@ sys.path.insert(0, str(HERE))
 import argentum_coverage  # noqa: E402
 import argentum_target  # noqa: E402
 import deck_ga_db  # noqa: E402
+from mana_solver import (COLORS, SpellGenome, genome_identity,  # noqa: E402
+                         spell_mana_value)
 
 BASIC_LANDS = ["Plains", "Island", "Swamp", "Mountain", "Forest", "Wastes"]
 
@@ -1036,6 +1038,176 @@ class MESBArchive:
 
     def __len__(self) -> int:
         return len(self.cells)
+
+
+# ── vector mutation operators (PLAN.md §4.2) ───────────────────────────────
+
+class VectorMutator:
+    """The four PLAN.md §4.2 mutation operators on a SpellGenome.
+
+    Slot tuning (low-temperature neighbour swap), copy-count rebalancing,
+    synergy-package injection, and colour splash/pivot mutate the spell genome
+    only — lands are never touched (the mana solver supplies the base). Slot
+    choice is uniform in v1; an optional ``telemetry`` mapping (card -> removal
+    weight, Phase 2) biases it without changing any signature. Except for the
+    deliberate colour splash/pivot, replacements stay within the deck's colour
+    identity, and no operator pushes a card past the copy cap.
+    """
+
+    def __init__(self, graph, card_meta: dict[str, dict], rng: random.Random,
+                 budget: float = 0.9, max_copies: int = 4, telemetry: dict | None = None):
+        self.graph = graph
+        self.card_meta = card_meta
+        self.rng = rng
+        self.budget = budget
+        self.max_copies = max_copies
+        self.telemetry = telemetry or {}
+
+    def mutate(self, genome: SpellGenome) -> tuple[SpellGenome, list[str]]:
+        """Apply one operator (PLAN.md probabilities); returns (genome, ops)."""
+        roll = self.rng.random()
+        if roll < 0.45:
+            return self._slot_tuning(genome)
+        if roll < 0.65:
+            return self._copy_rebalance(genome)
+        if roll < 0.90:
+            return self._synergy_package(genome)
+        return self._color_splash(genome)
+
+    # -- helpers ---------------------------------------------------------
+
+    def _identity(self, genome: SpellGenome) -> set[str]:
+        return genome_identity(genome, self.card_meta)
+
+    def _mv(self, card: str) -> float:
+        return spell_mana_value(card, self.card_meta)
+
+    def _is_land(self, card: str) -> bool:
+        return "Land" in ((self.card_meta.get(card) or {}).get("types") or [])
+
+    def _card_id(self, card: str) -> set[str]:
+        return {c for c in ((self.card_meta.get(card) or {}).get("colorIdentity") or [])
+                if c in COLORS}
+
+    def _pick(self, genome: SpellGenome) -> str | None:
+        """Pick a genome card weighted by removal weight (uniform in v1)."""
+        cards = list(genome.counts)
+        if not cards:
+            return None
+        weights = [1.0 + max(0.0, self.telemetry.get(c, 0.0)) for c in cards]
+        return self.rng.choices(cards, weights=weights, k=1)[0]
+
+    def _neighbours(self, card: str, identity: set[str], mv_band: int = 1) -> list[str]:
+        """Graph neighbours of `card` within +/-mv_band MV, inside the colour
+        identity, that are not lands and not the card itself."""
+        card_mv = self._mv(card)
+        out = []
+        for nstem in self.graph.neighbors(norm_name(card), self.budget):
+            name = self.graph.name_for_stem(nstem)
+            if name == card or self._is_land(name):
+                continue
+            if abs(self._mv(name) - card_mv) > mv_band:
+                continue
+            if identity and not self._card_id(name) <= identity:
+                continue
+            out.append(name)
+        return out
+
+    # -- operators -------------------------------------------------------
+
+    def _slot_tuning(self, genome: SpellGenome) -> tuple[SpellGenome, list[str]]:
+        counts = dict(genome.counts)
+        ops: list[str] = []
+        identity = self._identity(genome)
+        for _ in range(self.rng.choice([1, 2])):
+            card = self._pick(SpellGenome(counts))
+            if card is None:
+                break
+            # Only neighbours with copy room: swapping into a full slot would
+            # otherwise delete the source card without replacing it.
+            options = [o for o in self._neighbours(card, identity)
+                       if counts.get(o, 0) < self.max_copies]
+            if not options:
+                continue
+            new = self.rng.choice(options)
+            n = counts.pop(card, 0)
+            take = min(n, self.max_copies - counts.get(new, 0))
+            counts[new] = counts.get(new, 0) + take
+            ops.append(f"slot({card}->{new})")
+        return SpellGenome(counts), ops
+
+    def _copy_rebalance(self, genome: SpellGenome) -> tuple[SpellGenome, list[str]]:
+        counts = dict(genome.counts)
+        dec = [c for c, n in counts.items() if n > 0]
+        inc = [c for c, n in counts.items() if n < self.max_copies]
+        if not dec or not inc:
+            return genome, ["rebalance(no-op)"]
+        a = self.rng.choice(dec)
+        b = self.rng.choice(inc)
+        counts[a] -= 1
+        if counts[a] == 0:
+            del counts[a]
+        counts[b] = counts.get(b, 0) + 1
+        return SpellGenome(counts), [f"rebalance({a}->{b})"]
+
+    def _synergy_package(self, genome: SpellGenome) -> tuple[SpellGenome, list[str]]:
+        counts = dict(genome.counts)
+        ops: list[str] = []
+        identity = self._identity(genome)
+        if not counts:
+            return genome, ["synergy(no-op)"]
+        removed = 0
+        for _ in range(self.rng.choice([1, 2])):
+            card = self._pick(SpellGenome(counts))
+            if card is None:
+                break
+            removed += counts.pop(card, 0)
+            ops.append(f"syn-remove(-{card})")
+        remaining = list(counts)
+        if remaining and removed > 0:
+            anchor = self.rng.choice(remaining)
+            options = self._neighbours(anchor, identity)
+            self.rng.shuffle(options)
+            added = 0
+            for name in options:
+                if added >= removed:  # roughly replace what was removed
+                    break
+                if counts.get(name, 0) < self.max_copies:
+                    counts[name] = counts.get(name, 0) + 1
+                    added += 1
+                    ops.append(f"syn-add(+{name})")
+        return SpellGenome(counts), ops
+
+    def _color_splash(self, genome: SpellGenome) -> tuple[SpellGenome, list[str]]:
+        counts = dict(genome.counts)
+        identity = self._identity(genome)
+        if not counts:
+            return genome, ["splash(no-op)"]
+        if len(identity) <= 2:
+            # Splash: add a neighbour that introduces a colour outside identity.
+            card = self.rng.choice(list(counts))
+            for nstem in self.graph.neighbors(norm_name(card), self.budget):
+                name = self.graph.name_for_stem(nstem)
+                if self._is_land(name):
+                    continue
+                if self._card_id(name) - identity and counts.get(name, 0) < self.max_copies:
+                    counts[name] = counts.get(name, 0) + 1
+                    return SpellGenome(counts), [f"splash(+{name})"]
+            return genome, ["splash(no-op)"]
+        # Pivot (>2 colours): shed one copy of the rarest colour's cards.
+        mass = {c: 0 for c in COLORS}
+        for card, n in counts.items():
+            for c in self._card_id(card):
+                mass[c] += n
+        present = [c for c, m in mass.items() if m > 0]
+        rarest = min(present, key=lambda c: (mass[c], c))
+        for card in list(counts):
+            if rarest in self._card_id(card):
+                counts[card] -= 1
+                if counts[card] == 0:
+                    del counts[card]
+                return SpellGenome(counts), [f"pivot(-{card})"]
+        return genome, ["splash(no-op)"]
 
 
 # ── the loop ────────────────────────────────────────────────────────────────

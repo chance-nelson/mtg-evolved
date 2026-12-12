@@ -180,6 +180,22 @@ class SpellGenome:
         return SpellGenome({c: n for c, n in counts.items() if c not in lands})
 
 
+def spell_mana_value(card: str, card_meta: dict[str, dict]) -> float:
+    """Mana value of a card (0.0 when the card is unknown to card_meta)."""
+    mv = (card_meta.get(card) or {}).get("manaValue")
+    return float(mv) if mv is not None else 0.0
+
+
+def genome_identity(genome: "SpellGenome", card_meta: dict[str, dict]) -> set[str]:
+    """Colour identity of a spell genome: the union of its cards' identities."""
+    idt: set[str] = set()
+    for card in genome.counts:
+        for c in ((card_meta.get(card) or {}).get("colorIdentity") or []):
+            if c in COLORS:
+                idt.add(c)
+    return idt
+
+
 # ── the solver ──────────────────────────────────────────────────────────────
 
 class ManaBaseSolver:
