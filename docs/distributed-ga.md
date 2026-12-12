@@ -285,12 +285,23 @@ shells of the supplied decks, 50% vector-cluster anchors built around
 staples (ranked by `edhrecRank`), 20% curve-constrained random walks.
 `"files"` (default) keeps the curated-list behaviour.
 
-**Two-stage racing funnel.** `funnel: {"stage1_games_per_opp": 2}` splits
-each matchup: every candidate plays a short stage-1 gauntlet, then a
-Hoeffding-UCB90 gate compares its optimistic fitness against the incumbent
-of its archive cell — only survivors race the remaining games. The phase
-per generation lives in `generation_funnel`; the admin panel shows it as a
-badge column. The funnel requires `mesb-lexicase`.
+**Two-stage racing funnel.** `funnel: {...}` splits each matchup into a
+cheap screening stage and a full evaluation, so games go only to candidates
+worth measuring:
+- **Stage 0 (static gate)** — a deterministic filter on tier seeds and every
+  offspring before any game is queued: the size floor, the non-basic copy
+  cap, and a `castability` score ≥ the `castability_min` knob (default 0.85).
+  File seeds bypass the gate — they are curated, engine-validated inputs.
+- **Stage 1** — each candidate plays `stage1_games_per_opp` games against
+  the incumbent of its archive cell; candidates whose Hoeffding upper
+  confidence bound (`ucb` knob, default 0.90) falls below the incumbent's
+  fitness are culled via `race_checkpoint`.
+- **Stage 2** — survivors race the remaining games (per-candidate budget
+  capped by `stage2_max_games`); the full per-opponent scores drive
+  ε-lexicase and the archive.
+
+The phase per generation lives in `generation_funnel`; the admin panel
+shows it as a badge column. The funnel requires `mesb-lexicase`.
 
 New `EpochConfig` fields (all optional, all validated by `validate()`):
 

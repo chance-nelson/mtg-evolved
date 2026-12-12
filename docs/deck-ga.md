@@ -149,13 +149,13 @@ the local driver keeps the classic flow.
 
 | Module / function | What it adds |
 |---|---|
-| `tools/mana_solver.py` | Spell/land separation: a `SpellGenome` is the spell list only; `ManaBaseSolver` rebuilds a legal mana base after mutation (curve-formula land count clamped 18–27, greedy colour-pip allocation, dual/fetch preferred over basics, basics exempt from the copy cap). `build_land_table` parses land oracle text once per card database. |
+| `tools/mana_solver.py` | Spell/land separation: a `SpellGenome` is the spell list only; `ManaBaseSolver` rebuilds a legal mana base after mutation (curve-formula land count clamped 18–27, greedy colour-pip allocation, dual/fetch preferred over basics, basics exempt from the copy cap). `build_land_table` parses land oracle text once per card database (cached to `reports/land_table.json`); `castability_score` is the Stage-0 gate's playability estimate. |
 | `tools/seeding.py` | Three-tier generation-0 seeding: perturbed shells of curated decks, vector-cluster anchors around `edhrecRank` staples, curve-constrained random walks. |
 | `deck_ga.fitness_from_rows_detailed` | Superset of the classic fitness: per-game continuous scores, per-opponent means (`s_per_opp`), consistency-penalised aggregate `F = mean − λ·std`, behavioural descriptors (mean turns, non-creature ratio). |
 | `deck_ga.MESBArchive` | MAP-Elites with sliding percentile boundaries: one highest-`F` incumbent per behavioural cell; recalibration re-bins incumbents without losing elites. |
 | `deck_ga.VectorMutator` | The four PLAN.md mutation operators on spell genomes: slot tuning, copy rebalance, synergy injection, colour splash/pivot — lands never touched. |
 | `deck_ga.epsilon_lexicase_select` / `deck_ga.breed_mesb_lexicase` | Per-opponent test-case selection (near-best against *some* opponent survives) and the breeding strategy built on it. |
-| `deck_ga.hoeffding_ucb` | The racing funnel's Stage-1 gate bound: an optimistic fitness estimate; empty samples are never discarded. |
+| `deck_ga.hoeffding_ucb` / `deck_ga.race_checkpoint` | The racing funnel's Stage-1 gate: `hoeffding_ucb` is the optimistic fitness bound (empty samples are never discarded); `race_checkpoint` compares it against the cell incumbent to decide whether a candidate keeps racing. |
 
 ## Known limitations
 
