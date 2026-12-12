@@ -568,6 +568,30 @@ class FitnessFromRowsDetailedTest(unittest.TestCase):
         self.assertEqual(st["ghost"]["F"], 0.0)
 
 
+class HoeffdingUcbTest(unittest.TestCase):
+    """PLAN.md §3: the Stage-1 racing gate's upper confidence bound."""
+
+    def test_empty_scores_are_optimistic(self):
+        self.assertEqual(deck_ga.hoeffding_ucb([]), 1.0)
+
+    def test_ucb_is_at_least_the_mean(self):
+        scores = [0.1, 0.2, 0.15]
+        mean = sum(scores) / len(scores)
+        self.assertGreaterEqual(deck_ga.hoeffding_ucb(scores), mean)
+
+    def test_more_samples_narrow_the_bound(self):
+        self.assertLess(deck_ga.hoeffding_ucb([0.2] * 100),
+                        deck_ga.hoeffding_ucb([0.2] * 4))
+
+    def test_higher_confidence_widens_the_bound(self):
+        scores = [0.2] * 10
+        self.assertGreater(deck_ga.hoeffding_ucb(scores, confidence=0.99),
+                           deck_ga.hoeffding_ucb(scores, confidence=0.90))
+
+    def test_bound_is_capped_at_one(self):
+        self.assertLessEqual(deck_ga.hoeffding_ucb([1.0], confidence=0.999), 1.0)
+
+
 class MESBArchiveTest(unittest.TestCase):
     """PLAN.md §1.1: the 2D behavioural archive, sliding boundaries, and
     best-per-cell incumbent replacement."""

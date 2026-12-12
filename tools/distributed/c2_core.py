@@ -48,7 +48,7 @@ import deck_ga                                    # noqa: E402
 import deck_ga_db                                 # noqa: E402
 from deck_ga_db import GARunDB                    # noqa: E402
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 
 #: Operational tables, applied on top of the deck_ga_db schema.
 OPERATIONAL_SCHEMA = """
@@ -140,6 +140,12 @@ class EpochConfig:
     mutations_per_child: int = 2
     breed_strategy: str = "elites-plus-crossover"
     breed_params: dict = field(default_factory=dict)
+    # -- PLAN.md pipeline (opt-in; legacy epochs keep the defaults) ----------
+    seed_strategy: str = "files"       # "files" (read .dck) | "tiers" (seeding.py)
+    funnel: dict | None = None         # staged-evaluation knobs, or None (off)
+    fitness_lambda: float = 0.35       # consistency penalty (PLAN.md §3.2)
+    lexicase_epsilon: float = 0.04     # ε-lexicase band (PLAN.md §1.2)
+    archive_grid: list = field(default_factory=lambda: [10, 10])
     name: str | None = None
 
     def validate(self) -> None:
@@ -161,6 +167,15 @@ class EpochConfig:
                 f"{', '.join(sorted(deck_ga.BREED_STRATEGIES))}")
         if not isinstance(self.breed_params, dict):
             raise C2Error("breed_params must be a JSON object")
+        if self.seed_strategy not in ("files", "tiers"):
+            raise C2Error("seed_strategy must be 'files' or 'tiers'")
+        if not isinstance(self.archive_grid, list) or len(self.archive_grid) != 2:
+            raise C2Error("archive_grid must be a [x, y] pair")
+        if self.funnel is not None:
+            if not isinstance(self.funnel, dict):
+                raise C2Error("funnel must be a JSON object or null")
+            if self.breed_strategy != "mesb-lexicase":
+                raise C2Error("funnel requires breed_strategy='mesb-lexicase'")
         for p in self.seed_decks + self.pool:
             if not Path(p).is_file():
                 raise C2Error(f"deck file not found: {p}")
@@ -174,6 +189,7 @@ class C2State:
 
     def __init__(self, db_path: Path, data_dir: Path, *, vectors_dir: Path | None = None,
                  engine_root: Path | None = None, oracle_gz: Path | None = None,
+                 card_db_path: Path | None = None,
                  implemented_names: set[str] | None = None, lease_sec: float | None = None,
                  max_attempts: int | None = None):
         self.db_path = Path(db_path)
@@ -190,6 +206,7 @@ class C2State:
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(deck_ga_db.SCHEMA)
         self.conn.executescript(OPERATIONAL_SCHEMA)
+        self._migrate()
         self.conn.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",
             (SCHEMA_VERSION,),
@@ -201,11 +218,15 @@ class C2State:
         self._vectors_dir = vectors_dir
         self._engine_root = engine_root
         self._oracle_gz = oracle_gz
+        self._card_db_path = card_db_path
         self._implemented_override = implemented_names
         self._graph = None
         self._lands = None
         self._implemented = None
         self._fill_universe = None
+        self._card_meta = None
+        self._land_table = None
+        self._solver = None
         self._lock = __import__("threading").RLock()
 
     # -- GA machinery (lazy) -------------------------------------------------
@@ -241,6 +262,147 @@ class C2State:
         if self._fill_universe is None:
             self._fill_universe = [self.graph.name_for_stem(s) for s in self.graph.valid_stems]
         return self._fill_universe
+
+    # -- PLAN.md pipeline machinery (lazy) ------------------------------------
+
+    @property
+    def card_meta(self) -> dict[str, dict]:
+        """card name -> Scryfall fields, for the solver and vector mutation."""
+        if self._card_meta is None:
+            from mana_solver import load_card_meta
+            assert self._card_db_path is not None and Path(self._card_db_path).is_file(), \
+                "server needs the card database (atomic_cards.json) for the mana solver"
+            self._card_meta = load_card_meta(Path(self._card_db_path))
+        return self._card_meta
+
+    @property
+    def land_table(self) -> dict[str, dict]:
+        if self._land_table is None:
+            from mana_solver import build_land_table
+            self._land_table = build_land_table(self.card_meta)
+        return self._land_table
+
+    @property
+    def solver(self):
+        if self._solver is None:
+            from mana_solver import ManaBaseSolver
+            self._solver = ManaBaseSolver(self.lands, land_table=self.land_table)
+        return self._solver
+
+    def _migrate(self) -> None:
+        """Idempotent schema upgrades, applied on every connect.
+
+        v2 (PLAN.md pipeline): a funnel `stage` on work units, the MESB
+        archive's behavioural columns + per-opponent scores on candidates, and
+        an archive_members table holding one incumbent per occupied cell.
+        Existing rows keep their defaults, so legacy epochs are untouched.
+        """
+        wu_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(work_units)")}
+        if "stage" not in wu_cols:
+            self.conn.execute(
+                "ALTER TABLE work_units ADD COLUMN stage INTEGER NOT NULL DEFAULT 1")
+        cand_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(candidates)")}
+        for col, decl in (("behavior_x", "REAL"), ("behavior_y", "REAL"),
+                          ("cell_x", "INTEGER"), ("cell_y", "INTEGER"),
+                          ("fitness_F", "REAL"), ("opp_scores_json", "TEXT")):
+            if col not in cand_cols:
+                self.conn.execute(f"ALTER TABLE candidates ADD COLUMN {col} {decl}")
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS archive_members (
+              epoch_id    INTEGER NOT NULL REFERENCES epochs(epoch_id),
+              cell_x      INTEGER NOT NULL,
+              cell_y      INTEGER NOT NULL,
+              cand_id     INTEGER,
+              name        TEXT NOT NULL,
+              behavior_x  REAL,
+              behavior_y  REAL,
+              fitness_F   REAL,
+              updated_at  TEXT NOT NULL,
+              PRIMARY KEY (epoch_id, cell_x, cell_y)
+            )""")
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS generation_funnel (
+              epoch_id    INTEGER NOT NULL,
+              generation  INTEGER NOT NULL,
+              phase       TEXT NOT NULL DEFAULT 'stage1',
+              PRIMARY KEY (epoch_id, generation)
+            )""")
+
+    # -- PLAN.md new pipeline: helpers ----------------------------------------
+
+    def _use_new_pipeline(self, config: EpochConfig) -> bool:
+        """True when this epoch runs the PLAN.md MESB/lexicase pipeline."""
+        return config.breed_strategy == "mesb-lexicase"
+
+    def _use_funnel(self, config: EpochConfig) -> bool:
+        return config.funnel is not None
+
+    def _stage1_games(self, config: EpochConfig) -> int:
+        """Stage 1 games per (candidate, opponent); the remainder of
+        games_per_matchup is Stage 2, raced only by gate survivors."""
+        if not self._use_funnel(config):
+            return config.games_per_matchup
+        n = int((config.funnel or {}).get("stage1_games_per_opp", 2))
+        return max(1, min(n, config.games_per_matchup))
+
+    def _genome_by_cand(self, cand_id: int):
+        """SpellGenome of a recorded candidate (lands removed)."""
+        from mana_solver import SpellGenome
+        cards = dict(self.conn.execute(
+            "SELECT card_name, count FROM cards WHERE cand_id=?", (cand_id,)).fetchall())
+        return SpellGenome.from_deck(cards, self.lands)
+
+    def _opp_scores_by_cand(self, cand_id: int) -> dict[str, float]:
+        """{opponent: mean continuous score} stored for a candidate."""
+        row = self.conn.execute(
+            "SELECT opp_scores_json FROM candidates WHERE cand_id=?", (cand_id,)).fetchone()
+        if row and row[0]:
+            try:
+                return {str(k): float(v) for k, v in json.loads(row[0]).items()}
+            except (TypeError, ValueError):
+                return {}
+        return {}
+
+    def _cand_id(self, gen_id: int, name: str) -> int | None:
+        row = self.conn.execute(
+            "SELECT cand_id FROM candidates WHERE gen_id=? AND name=?", (gen_id, name)).fetchone()
+        return row[0] if row else None
+
+    def _load_archive(self, epoch_id: int, config: EpochConfig):
+        """Rebuild the epoch's MESB archive from archive_members + stored cell
+        boundaries. An epoch with no stored archive gets an uncalibrated one."""
+        archive = deck_ga.MESBArchive(grid_shape=tuple(config.archive_grid))
+        bounds = self.conn.execute(
+            "SELECT value FROM meta WHERE key=?", (f"archive_bounds_{epoch_id}",)).fetchone()
+        rows = self.conn.execute(
+            "SELECT cell_x, cell_y, cand_id, name, behavior_x, behavior_y, fitness_F "
+            "FROM archive_members WHERE epoch_id=?", (epoch_id,)).fetchall()
+        if bounds is None or not rows:
+            return archive
+        b = json.loads(bounds[0])
+        archive.x_bounds = b["x"]
+        archive.y_bounds = b["y"]
+        for cx, cy, cand_id, name, bx, by, f in rows:
+            archive.cells[(cx, cy)] = {"name": name, "F": f, "behavior_x": bx,
+                                       "behavior_y": by, "meta": {"cand_id": cand_id}}
+        return archive
+
+    def _save_archive(self, epoch_id: int, archive) -> None:
+        now = deck_ga_db._now()
+        self.conn.execute("DELETE FROM archive_members WHERE epoch_id=?", (epoch_id,))
+        for (cx, cy), inc in archive.cells.items():
+            self.conn.execute(
+                """INSERT INTO archive_members(epoch_id, cell_x, cell_y, cand_id, name,
+                      behavior_x, behavior_y, fitness_F, updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?)""",
+                (epoch_id, cx, cy, (inc.get("meta") or {}).get("cand_id"), inc["name"],
+                 inc["behavior_x"], inc["behavior_y"], inc["F"], now))
+        if archive.x_bounds is not None:
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)",
+                (f"archive_bounds_{epoch_id}",
+                 json.dumps({"x": archive.x_bounds, "y": archive.y_bounds})))
+        self.conn.commit()
 
     # -- clients ---------------------------------------------------------------
 
@@ -534,7 +696,12 @@ class C2State:
         finally:
             db.close()
 
-        self._enqueue_games(epoch_id, next_gen, names, config)
+        if self._use_funnel(config):
+            self._enqueue_games(epoch_id, next_gen, names, config, stage=1,
+                                n_games=self._stage1_games(config), offset=0)
+            self._set_funnel_phase(epoch_id, next_gen, "stage1")
+        else:
+            self._enqueue_games(epoch_id, next_gen, names, config)
         self.conn.execute(
             "UPDATE epochs SET current_generation=? WHERE epoch_id=?", (next_gen, epoch_id))
         self.conn.commit()
@@ -544,6 +711,9 @@ class C2State:
         """Gen 0 from the seed decks; later generations bred from the ranked
         previous generation (elites + crossover children of the top half)."""
         rng = random.Random((config.breeding_seed or config.seed) + next_gen * 1009)
+        if self._use_new_pipeline(config):
+            return self._population_new_pipeline(epoch_id, run_id, config,
+                                                 current_gen, next_gen, rng)
         if current_gen < 0:
             paths = sorted(config.seed_decks)[: max(config.population, config.elites)]
             population = []
@@ -610,11 +780,97 @@ class C2State:
             strategy_params=config.breed_params,
         ))
 
+    def _population_new_pipeline(self, epoch_id: int, run_id: int, config: EpochConfig,
+                                 current_gen: int, next_gen: int,
+                                 rng: random.Random) -> list["deck_ga.Individual"]:
+        """PLAN.md generation model: tier-seeded gen 0, then ε-lexicase
+        offspring bred from the persisted MESB archive (§1.1-1.2, §3.5)."""
+        if current_gen < 0:
+            if config.seed_strategy == "tiers":
+                from mana_solver import SpellGenome
+                from seeding import generate_seeds
+                seed_genomes = []
+                for p in sorted(config.seed_decks):
+                    _, counts = deck_ga.read_dck(Path(p), self.implemented)
+                    seed_genomes.append(SpellGenome.from_deck(counts, self.lands))
+                pairs = generate_seeds(config.population, self.card_meta, self.graph, rng,
+                                       seed_genomes=seed_genomes or None)
+                population = []
+                for genome, tier in pairs:
+                    counts = self.solver.build_60(genome, self.card_meta)
+                    population.append(deck_ga.Individual(
+                        deck_ga.DeckState(counts, config.deck_size, config.land_ratio),
+                        parent_a=f"seed:tier-{tier}", is_seed=True))
+                return population
+            paths = sorted(config.seed_decks)[: max(config.population, config.elites)]
+            population = []
+            for p in paths:
+                _, counts = deck_ga.read_dck(Path(p), self.implemented)
+                population.append(deck_ga.Individual(
+                    deck_ga.DeckState(counts, config.deck_size, config.land_ratio),
+                    parent_a=f"seed:{Path(p).name}", is_seed=True))
+            return population[: config.population]
+
+        archive = self._load_archive(epoch_id, config)
+        incumbents = archive.incumbents()
+        if not incumbents:
+            raise C2Error(f"generation {next_gen}: MESB archive is empty — cannot breed")
+        genomes: dict[str, object] = {}
+        opp_scores: dict[str, dict[str, float]] = {}
+        for inc in incumbents:
+            cand_id = (inc.get("meta") or {}).get("cand_id")
+            if cand_id is None:
+                continue
+            genomes[inc["name"]] = self._genome_by_cand(cand_id)
+            opp_scores[inc["name"]] = self._opp_scores_by_cand(cand_id)
+        params = dict(config.breed_params)
+        params.setdefault("epsilon", config.lexicase_epsilon)
+        return deck_ga.breed_mesb_lexicase(deck_ga.BreedContext(
+            ranked=[],
+            population_size=config.population,
+            elites=config.elites,
+            mutations_per_child=config.mutations_per_child,
+            budget=config.budget,
+            graph=self.graph,
+            lands=self.lands,
+            fill_universe=self.fill_universe,
+            rng=rng,
+            strategy_params=params,
+            opp_scores=opp_scores,
+            archive=archive,
+            genomes=genomes,
+            solver=self.solver,
+            card_meta=self.card_meta,
+            deck_size=config.deck_size,
+            land_ratio=config.land_ratio,
+        ))
+
+    def _candidate_decks(self, run_id: int, gen: int, names: list[str]) -> dict[str, dict]:
+        """{candidate name: card counts} from the cards table — the deck lists
+        the detailed fitness needs for its composition axis."""
+        decks: dict[str, dict] = {}
+        for name in names:
+            row = self.conn.execute(
+                """SELECT c.cand_id FROM candidates c JOIN generations g ON g.gen_id=c.gen_id
+                   WHERE g.run_id=? AND g.idx=? AND c.name=?""", (run_id, gen, name)).fetchone()
+            if row:
+                decks[name] = dict(self.conn.execute(
+                    "SELECT card_name, count FROM cards WHERE cand_id=?", (row[0],)).fetchall())
+        return decks
+
     def _enqueue_games(self, epoch_id: int, gen: int, names: list[str],
-                       config: EpochConfig) -> None:
+                       config: EpochConfig, stage: int = 1,
+                       n_games: int | None = None, offset: int = 0) -> None:
         """One work unit per candidate x pool deck x game, on the engine's paired
         seeds; seats mirror on odd games (candidate seat0 on even), exactly like
-        the engine's vs-pool mode."""
+        the engine's vs-pool mode.
+
+        With the funnel on this runs twice per generation: stage 1 for every
+        candidate, then stage 2 (the remaining game indices) for gate survivors
+        only. `offset` keeps stage 2's seeds distinct from stage 1's so the
+        engine's common-random-number pairing still lines up per game index.
+        """
+        n_games = config.games_per_matchup if n_games is None else n_games
         pool_paths = [Path(p) for p in config.pool]
         pool_decks = []
         for i, p in enumerate(pool_paths):
@@ -638,7 +894,7 @@ class C2State:
                     ).fetchall())
                     cand_side = {"name": cand_name, "cards": cards}
                     for pi, pool in enumerate(pool_decks):
-                        for g in range(config.games_per_matchup):
+                        for g in range(offset, offset + n_games):
                             game_id = f"e{epoch_id}-g{gen}-{cand_name}-r{pi}-{g}"
                             seed = pool_seed_for(config.seed, pi, g)
                             candidate_seat0 = (g % 2 == 0)
@@ -647,25 +903,35 @@ class C2State:
                             self.conn.execute(
                                 """INSERT INTO work_units(game_id, epoch_id, generation, candidate,
                                       opp_name, seed, deck_a_json, deck_b_json, agent, max_turns,
-                                      timeout_sec, created_at)
-                                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                                      timeout_sec, stage, created_at)
+                                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                                 (game_id, epoch_id, gen, cand_name, pool["name"], seed,
                                  json.dumps(deck_a), json.dumps(deck_b), config.agent,
-                                 config.max_turns, config.timeout_sec, now_iso),
+                                 config.max_turns, config.timeout_sec, stage, now_iso),
                             )
                 self.conn.commit()
         finally:
             db.close()
 
     def check_generations(self, epoch_id: int) -> None:
-        """If the current generation has no unssettled units left, finish it
-        (fitness, champion, breed) — which enqueues the next generation."""
+        """If the current generation has no unsettled units left, finish it
+        (fitness, champion, breed) — which enqueues the next generation.
+
+        With the funnel on, a generation settles in two stages (stage 1 for all,
+        then stage 2 for UCB-gate survivors); `_check_funnel_generation` drives
+        that. The legacy single-stage path below is unchanged.
+        """
         epoch = self.conn.execute(
-            "SELECT status, current_generation FROM epochs WHERE epoch_id=?", (epoch_id,)
+            "SELECT status, current_generation, config_json FROM epochs WHERE epoch_id=?",
+            (epoch_id,)
         ).fetchone()
         if epoch is None or epoch[0] != "running" or epoch[1] < 0:
             return
         gen = epoch[1]
+        config = EpochConfig(**json.loads(epoch[2]))
+        if self._use_funnel(config):
+            self._check_funnel_generation(epoch_id, gen, config)
+            return
         unsettled = self.conn.execute(
             """SELECT COUNT(*) FROM work_units WHERE epoch_id=? AND generation=?
                AND state IN ('pending','assigned')""", (epoch_id, gen),
@@ -692,6 +958,80 @@ class C2State:
                 return
             self._finish_generation(epoch_id, gen)
 
+    # -- two-stage racing funnel (PLAN.md §3.7) --------------------------------
+
+    def _unsettled(self, epoch_id: int, gen: int) -> int:
+        return self.conn.execute(
+            """SELECT COUNT(*) FROM work_units WHERE epoch_id=? AND generation=?
+               AND state IN ('pending','assigned')""", (epoch_id, gen)).fetchone()[0]
+
+    def _set_funnel_phase(self, epoch_id: int, gen: int, phase: str) -> None:
+        self.conn.execute(
+            """INSERT OR REPLACE INTO generation_funnel(epoch_id, generation, phase)
+               VALUES(?,?,?)""", (epoch_id, gen, phase))
+        self.conn.commit()
+
+    def _check_funnel_generation(self, epoch_id: int, gen: int, config: EpochConfig) -> None:
+        """Drive a funnel generation through its stages. Stage 1 settles for
+        every candidate; the UCB gate then enqueues stage 2 for the survivors —
+        or finishes the generation when none survive. Caller holds no lock."""
+        phase = self.conn.execute(
+            "SELECT phase FROM generation_funnel WHERE epoch_id=? AND generation=?",
+            (epoch_id, gen)).fetchone()
+        phase = phase[0] if phase else "stage1"
+        if phase == "done" or self._unsettled(epoch_id, gen) > 0:
+            return
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT status, current_generation FROM epochs WHERE epoch_id=?",
+                (epoch_id,)).fetchone()
+            if row is None or row[0] != "running" or row[1] != gen:
+                return
+            if self._unsettled(epoch_id, gen) > 0:
+                return
+            if phase == "stage1":
+                survivors = self._funnel_gate(epoch_id, gen, config)
+                if survivors:
+                    stage1 = self._stage1_games(config)
+                    self._enqueue_games(epoch_id, gen, survivors, config, stage=2,
+                                        n_games=config.games_per_matchup - stage1,
+                                        offset=stage1)
+                    self._set_funnel_phase(epoch_id, gen, "stage2")
+                else:
+                    self._set_funnel_phase(epoch_id, gen, "done")
+                    self._finish_generation(epoch_id, gen)
+            elif phase == "stage2":
+                self._set_funnel_phase(epoch_id, gen, "done")
+                self._finish_generation(epoch_id, gen)
+
+    def _funnel_gate(self, epoch_id: int, gen: int, config: EpochConfig) -> list[str]:
+        """Stage 1 -> stage 2 gate: keep candidates whose stage-1 Hoeffding UCB
+        is not below their target archive cell's incumbent. An empty cell — or an
+        uncalibrated archive, as at gen 0 — always advances."""
+        rows = [r[0] for r in self.conn.execute(
+            """SELECT row_text FROM work_units
+               WHERE epoch_id=? AND generation=? AND stage=1 AND state='done'
+                 AND row_text IS NOT NULL""", (epoch_id, gen)).fetchall()]
+        run_id = self.conn.execute(
+            "SELECT run_id FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()[0]
+        names = [r[0] for r in self.conn.execute(
+            "SELECT name FROM candidates c JOIN generations g ON g.gen_id=c.gen_id "
+            "WHERE g.run_id=? AND g.idx=? ORDER BY c.name", (run_id, gen)).fetchall()]
+        decks = self._candidate_decks(run_id, gen, names)
+        stats = deck_ga.fitness_from_rows_detailed(
+            rows, names, expected_per_candidate=self._stage1_games(config) * len(config.pool),
+            decks=decks, card_meta=self.card_meta, lambda_consistency=config.fitness_lambda)
+        archive = self._load_archive(epoch_id, config)
+        survivors = []
+        for name in names:
+            s = stats[name]
+            ucb = deck_ga.hoeffding_ucb(s["s_games"])
+            cell = archive.locate_cell(s["behavior_x"], s["behavior_y"])
+            incumbent = archive.cells.get(cell) if cell is not None else None
+            if incumbent is None or ucb >= incumbent["F"]:
+                survivors.append(name)
+        return survivors
+
     def _finish_generation(self, epoch_id: int, gen: int) -> None:
         epoch = self.conn.execute(
             "SELECT run_id, config_json FROM epochs WHERE epoch_id=?", (epoch_id,)
@@ -710,7 +1050,14 @@ class C2State:
             "SELECT name FROM candidates c JOIN generations g ON g.gen_id=c.gen_id "
             "WHERE g.run_id=? AND g.idx=? ORDER BY c.name", (run_id, gen),
         ).fetchall()]
-        stats = deck_ga.fitness_from_rows(rows, names, expected_per_candidate=expected)
+        new_pipeline = self._use_new_pipeline(config)
+        if new_pipeline:
+            decks = self._candidate_decks(run_id, gen, names)
+            stats = deck_ga.fitness_from_rows_detailed(
+                rows, names, expected_per_candidate=expected, decks=decks,
+                card_meta=self.card_meta, lambda_consistency=config.fitness_lambda)
+        else:
+            stats = deck_ga.fitness_from_rows(rows, names, expected_per_candidate=expected)
 
         db = GARunDB(self.db_path)
         try:
@@ -724,6 +1071,8 @@ class C2State:
             ).fetchall())
             for name in names:
                 db.record_evaluation(name_to_cand[name], stats[name])
+            if new_pipeline:
+                self._store_pipeline_eval(db, epoch_id, config, gen_id, name_to_cand, stats)
             ranked = sorted(names, key=lambda n: (-stats[n]["fitness"], n))
             db.set_gen_best(gen_id, name_to_cand[ranked[0]])
 
@@ -762,6 +1111,43 @@ class C2State:
             self._finish_epoch(epoch_id, run_id, "complete")
         else:
             self.advance_generation(epoch_id)
+
+    def _store_pipeline_eval(self, db, epoch_id: int, config: EpochConfig, gen_id: int,
+                             name_to_cand: dict, stats: dict) -> None:
+        """Persist the detailed fitness fields (PLAN.md §3.2) and update the
+        MESB archive with this generation's fully evaluated candidates. Only a
+        strictly higher F replaces a cell's incumbent, so the archive is the
+        run's persistent record of per-cell quality."""
+        for name, s in stats.items():
+            cand_id = name_to_cand.get(name)
+            if cand_id is None:
+                continue
+            db.conn.execute(
+                """UPDATE candidates SET fitness_F=?, behavior_x=?, behavior_y=?,
+                      opp_scores_json=? WHERE cand_id=?""",
+                (s["F"], s["behavior_x"], s["behavior_y"], json.dumps(s["s_per_opp"]), cand_id))
+        db.conn.commit()
+        archive = self._load_archive(epoch_id, config)
+        complete = [n for n in stats if not stats[n]["incomplete"]
+                    and name_to_cand.get(n) is not None]
+        if complete:
+            archive.recalibrate(
+                [(stats[n]["behavior_x"], stats[n]["behavior_y"]) for n in complete])
+            for n in complete:
+                cell = archive.locate_cell(stats[n]["behavior_x"], stats[n]["behavior_y"])
+                if cell is None:
+                    continue
+                archive.try_insert(n, stats[n]["F"], stats[n]["behavior_x"],
+                                   stats[n]["behavior_y"], meta={"cand_id": name_to_cand[n]})
+                db.conn.execute(
+                    "UPDATE candidates SET cell_x=?, cell_y=? WHERE cand_id=?",
+                    (cell[0], cell[1], name_to_cand[n]))
+        # Commit before touching archive_members through self.conn: the two
+        # connections are separate SQLite sessions, and an open write
+        # transaction here would block (and deadlock, single-threaded) the
+        # archive save that follows.
+        db.conn.commit()
+        self._save_archive(epoch_id, archive)
 
     def _finish_epoch(self, epoch_id: int, run_id: int, status: str) -> None:
         self.conn.execute(

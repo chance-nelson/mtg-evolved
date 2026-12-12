@@ -27,6 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from c2_core import C2Error, C2State, EpochConfig, pool_seed_for
 from c2_server import build_server
 from client import GameClient
+from mana_solver import build_land_table
 
 # A synthetic "implemented" set — small enough to reason about, realistic enough
 # for DeckState repair and deck validation to behave like the real thing.
@@ -36,6 +37,43 @@ IMPLEMENTED = {
 }
 NONBASIC = ["Lightning Bolt", "Lightning Strike", "Giant Growth", "Counterspell", "Mind Rot"]
 LANDS = {"Mountain", "Forest", "Island", "Plains", "Swamp"}
+
+
+def _new_pipeline_card_meta() -> dict:
+    """Scryfall-shaped metadata for the new-pipeline tests: the make_decks cards
+    (so seed/pool decks resolve), a multi-colour staple pool for tier seeding,
+    and the five basics with oracle text the land-table parser can read. Field
+    names mirror atomic_cards.json."""
+    meta: dict[str, dict] = {}
+    spells = {
+        "Lightning Bolt": ("{R}", 1, "Instant", ["R"]),
+        "Lightning Strike": ("{R}", 2, "Sorcery", ["R"]),
+        "Giant Growth": ("{G}", 1, "Instant", ["G"]),
+        "Counterspell": ("{U}", 2, "Instant", ["U"]),
+        "Mind Rot": ("{B}", 1, "Sorcery", ["B"]),
+    }
+    for rank, (name, (cost, mv, typ, idt)) in enumerate(sorted(spells.items())):
+        meta[name] = {"manaCost": cost, "manaValue": mv, "types": [typ],
+                      "colorIdentity": idt, "edhrecRank": 100 + rank, "text": None,
+                      "supertypes": [], "subtypes": []}
+    for colour in ("W", "U", "B", "R", "G"):
+        for mv in (1, 2, 3, 4):
+            cost = (f"{{{mv - 1}}}" if mv > 1 else "") + f"{{{colour}}}"
+            meta[f"Pool{colour}{mv}"] = {
+                "manaCost": cost, "manaValue": mv, "types": ["Creature"],
+                "colorIdentity": [colour], "edhrecRank": 1000 + mv * 10,
+                "text": None, "supertypes": [], "subtypes": []}
+    for name, sym, sub in (("Mountain", "R", "Mountain"), ("Forest", "G", "Forest"),
+                           ("Island", "U", "Island"), ("Plains", "W", "Plains"),
+                           ("Swamp", "B", "Swamp")):
+        meta[name] = {"manaCost": None, "manaValue": 0, "types": ["Land"],
+                      "colorIdentity": [], "edhrecRank": None,
+                      "text": f"{{T}}: Add {{{sym}}}.",
+                      "supertypes": ["Basic"], "subtypes": ["Basic", sub]}
+    return meta
+
+
+CARD_META = _new_pipeline_card_meta()
 
 
 class StubGraph:
@@ -134,6 +172,8 @@ class CoreFixture(unittest.TestCase):
         state._graph = StubGraph()
         state._lands = LANDS
         state._fill_universe = list(NONBASIC)
+        state._card_meta = CARD_META
+        state._land_table = build_land_table(CARD_META)
         return state
 
     def small_config(self, **over) -> EpochConfig:
@@ -779,6 +819,124 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         # The ancestor walk reaches the seed candidates by name.
         self.assertEqual(sorted(a["name"] for a in det2["ancestors"]),
                          ["g0_c00", "g0_c01"])
+
+
+class TestNewPipeline(CoreFixture):
+    """The PLAN.md pipeline through the C2: MESB archive, ε-lexicase breeding,
+    two-stage funnel, tier seeding. Hermetic — stub graph + synthetic card meta,
+    game results synthesized by drain_epoch."""
+
+    def _count(self, sql, *args):
+        return self.state.conn.execute(sql, args).fetchone()[0]
+
+    def test_mesb_lexicase_from_files_seeding_runs_two_generations(self):
+        config = self.small_config(breed_strategy="mesb-lexicase",
+                                   seed_strategy="files", max_generations=2,
+                                   population=2, games_per_matchup=4)
+        epoch_id = self.state.create_epoch(config)["epoch_id"]
+        # Gen 0: 2 seeds x 2 pool decks x 4 games, all at once (funnel off).
+        self.assertEqual(
+            self._count("SELECT COUNT(*) FROM work_units "
+                        "WHERE epoch_id=? AND generation=0", epoch_id), 16)
+        drain_epoch(self.state)
+        row = self.state.conn.execute(
+            "SELECT status, current_generation FROM epochs WHERE epoch_id=?",
+            (epoch_id,)).fetchone()
+        self.assertEqual(row[0], "complete")
+        self.assertEqual(row[1], 1)
+        # Gen 1 was bred from the persisted archive (2 candidates).
+        self.assertEqual(
+            self._count("SELECT COUNT(DISTINCT candidate) FROM work_units "
+                        "WHERE epoch_id=? AND generation=1", epoch_id), 2)
+        # The archive persisted incumbents and the detailed fitness fields were
+        # stored, including the per-opponent scores lexicase selects on.
+        self.assertGreaterEqual(
+            self._count("SELECT COUNT(*) FROM archive_members WHERE epoch_id=?",
+                        epoch_id), 1)
+        self.assertGreaterEqual(
+            self._count("SELECT COUNT(*) FROM candidates WHERE fitness_F IS NOT NULL"),
+            2)
+        self.assertGreaterEqual(
+            self._count("SELECT COUNT(*) FROM candidates "
+                        "WHERE opp_scores_json IS NOT NULL"), 2)
+
+    def test_funnel_runs_stage1_then_stage2_for_survivors(self):
+        config = self.small_config(breed_strategy="mesb-lexicase",
+                                   seed_strategy="files", max_generations=1,
+                                   population=2, games_per_matchup=4,
+                                   funnel={"stage1_games_per_opp": 1})
+        epoch_id = self.state.create_epoch(config)["epoch_id"]
+        # Only stage 1 is queued at first: 2 candidates x 2 pool x 1 game.
+        self.assertEqual(
+            self._count("SELECT COUNT(*) FROM work_units "
+                        "WHERE epoch_id=? AND stage=1", epoch_id), 4)
+        self.assertEqual(
+            self._count("SELECT COUNT(*) FROM work_units "
+                        "WHERE epoch_id=? AND stage=2", epoch_id), 0)
+        drain_epoch(self.state)
+        # The gate let both through (empty archive at gen 0), so stage 2 ran the
+        # remaining 3 games per matchup.
+        self.assertEqual(
+            self._count("SELECT COUNT(*) FROM work_units "
+                        "WHERE epoch_id=? AND stage=2", epoch_id), 12)
+        phase = self.state.conn.execute(
+            "SELECT phase FROM generation_funnel WHERE epoch_id=? AND generation=0",
+            (epoch_id,)).fetchone()[0]
+        self.assertEqual(phase, "done")
+        self.assertEqual(
+            self.state.conn.execute(
+                "SELECT status FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()[0],
+            "complete")
+
+    def test_funnel_gate_discards_offspring_below_incumbent(self):
+        # Gen 0 winners seed a high-F archive incumbent; gen 1 offspring (bred
+        # from it) lose their stage-1 games, so their Hoeffding UCB falls below
+        # the incumbent and the gate refuses to spend stage-2 games on them.
+        config = self.small_config(breed_strategy="mesb-lexicase",
+                                   seed_strategy="files", max_generations=2,
+                                   population=2, games_per_matchup=8,
+                                   funnel={"stage1_games_per_opp": 6})
+        epoch_id = self.state.create_epoch(config)["epoch_id"]
+        drain_epoch(self.state, winner=lambda cand: cand.startswith("g0"))
+        # Gen 0 passed the gate (empty archive) and ran its stage 2.
+        self.assertEqual(
+            self._count("SELECT COUNT(*) FROM work_units "
+                        "WHERE epoch_id=? AND generation=0 AND stage=2", epoch_id), 8)
+        # Gen 1 was bred + stage-1 gauntleted, but every offspring was dropped.
+        self.assertGreater(
+            self._count("SELECT COUNT(*) FROM work_units "
+                        "WHERE epoch_id=? AND generation=1 AND stage=1", epoch_id), 0)
+        self.assertEqual(
+            self._count("SELECT COUNT(*) FROM work_units "
+                        "WHERE epoch_id=? AND generation=1 AND stage=2", epoch_id), 0)
+        self.assertEqual(
+            self.state.conn.execute(
+                "SELECT status FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()[0],
+            "complete")
+
+    def test_tiers_seeding_builds_legal_solver_decks(self):
+        config = self.small_config(breed_strategy="mesb-lexicase",
+                                   seed_strategy="tiers", max_generations=1,
+                                   population=3, games_per_matchup=2)
+        result = self.state.create_epoch(config)
+        epoch_id = result["epoch_id"]
+        cands = self.state.conn.execute(
+            """SELECT c.cand_id FROM candidates c JOIN generations g ON g.gen_id=c.gen_id
+               WHERE g.run_id=? AND g.idx=0""", (result["run_id"],)).fetchall()
+        self.assertEqual(len(cands), 3)
+        for (cand_id,) in cands:
+            cards = dict(self.state.conn.execute(
+                "SELECT card_name, count FROM cards WHERE cand_id=?", (cand_id,)).fetchall())
+            lands = sum(n for c, n in cards.items() if c in LANDS)
+            self.assertGreaterEqual(sum(cards.values()), 60)  # 60 is a floor
+            self.assertGreaterEqual(lands, 18)
+            for c in cards:
+                self.assertIn(c, CARD_META)
+        drain_epoch(self.state)
+        self.assertEqual(
+            self.state.conn.execute(
+                "SELECT status FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()[0],
+            "complete")
 
 
 if __name__ == "__main__":

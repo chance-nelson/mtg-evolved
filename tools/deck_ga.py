@@ -1062,9 +1062,29 @@ def fitness_from_rows_detailed(rows: list[str], candidates: list[str],
             "incomplete": n < expected_per_candidate,
             "fitness": (wins + 0.5 * draws) / n if n else 0.0,
             "F": F, "s_per_opp": s_per_opp,
+            "s_games": [r[2] for r in rs],  # per-game continuous scores, for the UCB gate
             "behavior_x": behavior_x, "behavior_y": behavior_y,
         }
     return stats
+
+
+# ── statistical racing (PLAN.md §3) ────────────────────────────────────────
+
+def hoeffding_ucb(scores: list[float], confidence: float = 0.90) -> float:
+    """Hoeffding upper confidence bound on the mean of [0,1] scores.
+
+    The funnel's Stage 1 gate (PLAN.md §3): a candidate advances only while
+    this bound is not below the target cell incumbent's fitness, so a genuinely
+    strong deck is not culminated on sampling noise. An empty score list
+    returns the optimistic 1.0 — an unmeasured candidate is never discarded.
+    """
+    if not scores:
+        return 1.0
+    n = len(scores)
+    mean = sum(scores) / n
+    delta = 1.0 - confidence
+    radius = math.sqrt(math.log(2.0 / delta) / (2.0 * n))
+    return min(1.0, mean + radius)
 
 
 # ── MAP-Elites archive (PLAN.md §1.1) ───────────────────────────────────────
