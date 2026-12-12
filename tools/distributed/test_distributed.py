@@ -565,6 +565,8 @@ class _ServerFixture:
         cls.httpd.c2_state._graph = StubGraph()
         cls.httpd.c2_state._lands = LANDS
         cls.httpd.c2_state._fill_universe = list(NONBASIC)
+        cls.httpd.c2_state._card_meta = CARD_META
+        cls.httpd.c2_state._land_table = build_land_table(CARD_META)
         cls.port = cls.httpd.server_address[1]
         cls.thread = threading.Thread(target=cls.httpd.serve_forever, daemon=True)
         cls.thread.start()
@@ -711,6 +713,34 @@ class TestServerHTTP(_ServerFixture, unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(body["accepted"], [unit["game_id"]])
         self.assertEqual(len(body["rejected"]), 2)
+
+    def test_create_epoch_accepts_pipeline_options(self):
+        # §3.8: POST /api/epochs admits the new pipeline fields (they are
+        # EpochConfig dataclass fields, so EPOCH_CONFIG_FIELDS passes them to
+        # the constructor) and they ride through to the stored epoch config.
+        status, created = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "population": 2, "games_per_matchup": 2, "max_generations": 1,
+            "breed_strategy": "mesb-lexicase", "seed_strategy": "files",
+            "funnel": {"stage1_games_per_opp": 1},
+            "archive_grid": [5, 5], "fitness_lambda": 0.5,
+            "lexicase_epsilon": 0.05, "name": "pipeline-epoch",
+        })
+        self.assertEqual(status, 200, created)
+        epoch_id = created["epoch_id"]
+        status, det = self._get(f"/admin/api/epoch/{epoch_id}")
+        self.assertEqual(status, 200)
+        cfg = det["config"]
+        self.assertEqual(cfg["breed_strategy"], "mesb-lexicase")
+        self.assertEqual(cfg["seed_strategy"], "files")
+        self.assertEqual(cfg["funnel"], {"stage1_games_per_opp": 1})
+        self.assertEqual(cfg["archive_grid"], [5, 5])
+        self.assertEqual(cfg["fitness_lambda"], 0.5)
+        self.assertEqual(cfg["lexicase_epsilon"], 0.05)
+        # Cleanup: drop this epoch's pending units so they don't leak into
+        # other tests sharing the server fixture's queue.
+        status, _ = self._post(f"/api/epochs/{epoch_id}/stop")
+        self.assertEqual(status, 200)
 
 
 class TestAdminHTTP(_ServerFixture, unittest.TestCase):
