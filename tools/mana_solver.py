@@ -146,6 +146,50 @@ def build_land_table(card_meta: dict[str, dict]) -> dict[str, dict]:
     return table
 
 
+def load_land_table(path) -> dict[str, dict] | None:
+    """Load a cached land table from disk; None on miss or corruption so the
+    caller regenerates (PLAN.md §3.1: cache to reports/land_table.json,
+    regenerate on miss)."""
+    try:
+        raw = json.loads(Path(path).read_text())
+        return {name: {"produces": set(info.get("produces") or []),
+                       "enters_tapped": bool(info.get("enters_tapped")),
+                       "is_basic": bool(info.get("is_basic")),
+                       "subtypes": list(info.get("subtypes") or [])}
+                for name, info in raw.items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def save_land_table(table: dict[str, dict], path) -> None:
+    """Persist a land table; the ``produces`` sets become sorted lists."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {name: {"produces": sorted(info["produces"]),
+                      "enters_tapped": info["enters_tapped"],
+                      "is_basic": info["is_basic"],
+                      "subtypes": info["subtypes"]}
+               for name, info in table.items()}
+    path.write_text(json.dumps(payload, sort_keys=True))
+
+
+def get_or_build_land_table(card_meta: dict[str, dict], cache_path=None) -> dict[str, dict]:
+    """``build_land_table`` with an optional on-disk cache. A cache write
+    failure never breaks the caller — the in-memory table is the product; the
+    file is a start-up optimisation."""
+    if cache_path is not None:
+        cached = load_land_table(cache_path)
+        if cached is not None:
+            return cached
+    table = build_land_table(card_meta)
+    if cache_path is not None:
+        try:
+            save_land_table(table, cache_path)
+        except OSError:
+            pass
+    return table
+
+
 def land_produces(land: str, land_table: dict[str, dict] | None) -> set[str]:
     """Colours a land produces (from a prebuilt land table); empty when the
     table is absent or the land is unknown (callers then fall back to basics)."""
@@ -380,11 +424,31 @@ class ManaBaseSolver:
                 else:
                     for c in land_produces(land, self.land_table):
                         sources[c] += n
-            colour_fit = 1.0
+            # Demand-weighted, NOT multiplicative: each colour contributes its
+            # share of the total demand, scaled by how well its sources cover
+            # its expected share. A colour with no sources drags the score down
+            # in proportion to its demand share instead of zeroing the deck —
+            # validated against the 23 real decks (PLAN.md §9), where a ~90%
+            # mono-green list with four off-colour cards scored 0.000 under the
+            # multiplicative model.
+            colour_fit = 0.0
             for c in target_colours:
                 expected = n_lands * demand[c] / total_demand
-                if expected > 0 and sources[c] < expected:
-                    colour_fit *= max(0.0, sources[c] / expected)
-        # Multiplicative: an off-colour base (colour_fit ~ 0) is uncastable
-        # regardless of land count, and vice versa.
+                if expected <= 0 or sources[c] >= expected:
+                    fit = 1.0
+                else:
+                    fit = max(0.0, sources[c] / expected)
+                colour_fit += demand[c] * fit
+            colour_fit /= total_demand
+        # The two signals remain multiplicative: an off-colour base is
+        # uncastable regardless of land count, and vice versa.
         return round(max(0.0, min(1.0, land_fit * colour_fit)), 4)
+
+
+def castability_score(deck: dict[str, int], lands: set[str],
+                      card_meta: dict[str, dict],
+                      land_table: dict[str, dict] | None = None) -> float:
+    """PLAN.md §3.1's named export: the Stage-0 static-gate score of a full
+    deck (spells + lands). A thin wrapper over ``ManaBaseSolver.castability``
+    so callers (the C2's static gate, tests) don't need a solver instance."""
+    return ManaBaseSolver(lands, land_table=land_table).castability(deck, card_meta)

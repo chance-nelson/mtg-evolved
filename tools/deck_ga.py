@@ -1087,6 +1087,20 @@ def hoeffding_ucb(scores: list[float], confidence: float = 0.90) -> float:
     return min(1.0, mean + radius)
 
 
+def race_checkpoint(scores: list[float], incumbent_F: float | None,
+                    confidence: float = 0.90) -> bool:
+    """PLAN.md §3.7's racing decision: keep racing (True) or cull (False)?
+
+    With no incumbent to beat the race always continues; otherwise the
+    candidate survives while its Hoeffding upper bound is not below the
+    incumbent's fitness — an optimistic deck is never culled on sampling
+    noise. The funnel's Stage 1 gate calls this per candidate; Stage 2 uses
+    the same rule at its completion checkpoint."""
+    if incumbent_F is None:
+        return True
+    return hoeffding_ucb(scores, confidence) >= incumbent_F
+
+
 # ── MAP-Elites archive (PLAN.md §1.1) ───────────────────────────────────────
 
 class MESBArchive:

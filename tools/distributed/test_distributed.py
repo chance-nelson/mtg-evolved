@@ -938,6 +938,45 @@ class TestNewPipeline(CoreFixture):
                 "SELECT status FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()[0],
             "complete")
 
+    def test_static_gate_filters_legality_and_castability(self):
+        import deck_ga
+        config = self.small_config(breed_strategy="mesb-lexicase",
+                                   funnel={"stage1_games_per_opp": 1})
+
+        def gate(*count_list):
+            inds = [deck_ga.Individual(deck_ga.DeckState(c, 60, 0.4))
+                    for c in count_list]
+            return self.state._static_gate(inds, config)
+
+        good = {"PoolG1": 4, "PoolG2": 4, "Forest": 52}
+        over = {"PoolG1": 5, "Forest": 55}                    # copy-cap violation
+        uncastable = {"PoolG1": 4, "PoolG2": 4, "Island": 52}  # green on islands
+
+        # A coherent mono-green deck passes ...
+        self.assertEqual(len(gate(good)), 1)
+        # ... a copy-cap violation is rejected ...
+        self.assertEqual(len(gate(over)), 0)
+        # ... and so is an uncastable deck.
+        self.assertEqual(len(gate(uncastable)), 0)
+        # Paired with a good deck, only the good one survives.
+        out = gate(good, over)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0].deck.counts, good)
+        out = gate(good, uncastable)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0].deck.counts, good)
+
+    def test_funnel_knobs(self):
+        config = self.small_config(breed_strategy="mesb-lexicase",
+                                   games_per_matchup=8,
+                                   funnel={"stage1_games_per_opp": 2,
+                                           "stage2_max_games": 6, "ucb": 0.95})
+        self.assertEqual(self.state._stage1_games(config), 2)
+        # stage2_max_games=6 across the 2-deck pool caps stage 2 at 3/opp.
+        self.assertEqual(self.state._stage2_games_per_opp(config), 3)
+        self.assertEqual(self.state._ucb_confidence(config), 0.95)
+        self.assertEqual(self.state._castability_min(config), 0.85)
+
     def test_admin_epoch_detail_exposes_archive_and_funnel(self):
         import admin_api
         config = self.small_config(breed_strategy="mesb-lexicase",

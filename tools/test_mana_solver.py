@@ -9,6 +9,7 @@ stands in for atomic_cards.json. Run:
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -276,6 +277,62 @@ class CastabilityTest(unittest.TestCase):
         good = self.solver.build_60(g, CARD_META, land_pool=pool_for(["G"]))
         self.assertLess(self.solver.castability(under, CARD_META, g),
                         self.solver.castability(good, CARD_META, g))
+
+
+class CastabilityCalibrationTest(unittest.TestCase):
+    """PLAN.md §9: validated against the 23 real decks. A mostly-coherent list
+    with a few off-colour cards must score proportionally to its unsourced
+    demand — the old multiplicative colour_fit collapsed such decks to 0.000
+    (a ~90% mono-green list with four Duress read as totally uncastable)."""
+
+    def setUp(self):
+        self.solver = ManaBaseSolver(LANDS, land_table=LAND_TABLE)
+
+    def test_off_colour_fraction_scores_proportionally(self):
+        g = SpellGenome({**make_genome([f"Greenling {i}" for i in range(9)], 32).counts,
+                         "Duress": 4})
+        counts = dict(g.counts)
+        counts["Forest"] = 24
+        score = self.solver.castability(counts, CARD_META, g)
+        self.assertGreaterEqual(score, 0.80)  # ~9% of the demand is unsourced
+        self.assertLess(score, 1.0)
+
+    def test_wholly_unsourced_colour_still_collapses(self):
+        g = make_genome([f"Greenling {i}" for i in range(9)], 36)
+        counts = dict(g.counts)
+        counts["Island"] = 24
+        self.assertLess(self.solver.castability(counts, CARD_META, g), 0.5)
+
+
+class CastabilityScoreTest(unittest.TestCase):
+    def test_module_function_matches_solver_method(self):
+        solver = ManaBaseSolver(LANDS, land_table=LAND_TABLE)
+        g = make_genome([f"Greenling {i}" for i in range(9)], 36)
+        counts = solver.build_60(g, CARD_META, land_pool=pool_for(["G"]))
+        self.assertEqual(
+            mana_solver.castability_score(counts, LANDS, CARD_META,
+                                          land_table=LAND_TABLE),
+            solver.castability(counts, CARD_META, g))
+
+
+class LandTableCacheTest(unittest.TestCase):
+    def test_miss_builds_writes_then_hit_returns_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "land_table.json"
+            self.assertIsNone(mana_solver.load_land_table(path))  # miss
+            table = mana_solver.get_or_build_land_table(CARD_META, path)
+            self.assertTrue(path.is_file())  # written on the miss
+            # An empty metadata dict must still return the cached table —
+            # proving the hit path rather than a rebuild.
+            self.assertEqual(mana_solver.get_or_build_land_table({}, path), table)
+
+    def test_corrupt_cache_is_a_miss(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "land_table.json"
+            path.write_text("{not json")
+            self.assertIsNone(mana_solver.load_land_table(path))
+            table = mana_solver.get_or_build_land_table(CARD_META, path)
+            self.assertEqual(set(table), set(build_land_table(CARD_META)))
 
 
 if __name__ == "__main__":

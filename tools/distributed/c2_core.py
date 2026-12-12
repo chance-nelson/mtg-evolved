@@ -190,6 +190,7 @@ class C2State:
     def __init__(self, db_path: Path, data_dir: Path, *, vectors_dir: Path | None = None,
                  engine_root: Path | None = None, oracle_gz: Path | None = None,
                  card_db_path: Path | None = None,
+                 land_table_cache: Path | None = None,
                  implemented_names: set[str] | None = None, lease_sec: float | None = None,
                  max_attempts: int | None = None):
         self.db_path = Path(db_path)
@@ -219,6 +220,7 @@ class C2State:
         self._engine_root = engine_root
         self._oracle_gz = oracle_gz
         self._card_db_path = card_db_path
+        self._land_table_cache = land_table_cache
         self._implemented_override = implemented_names
         self._graph = None
         self._lands = None
@@ -278,8 +280,9 @@ class C2State:
     @property
     def land_table(self) -> dict[str, dict]:
         if self._land_table is None:
-            from mana_solver import build_land_table
-            self._land_table = build_land_table(self.card_meta)
+            from mana_solver import get_or_build_land_table
+            self._land_table = get_or_build_land_table(self.card_meta,
+                                                       self._land_table_cache)
         return self._land_table
 
     @property
@@ -344,6 +347,52 @@ class C2State:
             return config.games_per_matchup
         n = int((config.funnel or {}).get("stage1_games_per_opp", 2))
         return max(1, min(n, config.games_per_matchup))
+
+    def _funnel_knob(self, config: EpochConfig, key: str, default):
+        return (config.funnel or {}).get(key, default)
+
+    def _castability_min(self, config: EpochConfig) -> float:
+        """Stage 0 castability threshold (PLAN.md §3.7 funnel knob)."""
+        return float(self._funnel_knob(config, "castability_min", 0.85))
+
+    def _ucb_confidence(self, config: EpochConfig) -> float:
+        """Stage 1 gate confidence (PLAN.md default: UCB90)."""
+        return float(self._funnel_knob(config, "ucb", 0.90))
+
+    def _stage2_games_per_opp(self, config: EpochConfig) -> int:
+        """Stage 2 games per (candidate, opponent): the matchup remainder,
+        optionally capped by funnel.stage2_max_games — a per-candidate
+        gauntlet budget spread evenly across the pool."""
+        rest = config.games_per_matchup - self._stage1_games(config)
+        cap = self._funnel_knob(config, "stage2_max_games", None)
+        if cap is not None and config.pool:
+            rest = min(rest, max(0, int(cap)) // len(config.pool))
+        return rest
+
+    def _static_gate(self, individuals: list, config: EpochConfig) -> list:
+        """PLAN.md §3.7 Stage 0: deterministic legality + castability filter on
+        solver-built candidates, before any game is queued. Legality = size
+        floor + the non-basic copy cap; castability = the solver score at or
+        above funnel.castability_min (default 0.85). User-supplied file seeds
+        bypass the gate — they are curated, engine-validated inputs.
+
+        Solver-built decks are castable and legal by construction, so this is
+        a safety net that never empties a normal population; it exists so a
+        generator bug cannot spend games on an uncastable deck. A fully
+        rejected population is returned empty — the epoch errors if it cannot
+        breed, rather than racing a deck the gate rejected."""
+        from mana_solver import BASIC_LANDS, castability_score
+        cmin = self._castability_min(config)
+        passed: list = []
+        for ind in individuals:
+            counts = ind.deck.counts
+            total = sum(counts.values())
+            over_cap = any(n > 4 for c, n in counts.items() if c not in BASIC_LANDS)
+            score = castability_score(counts, self.lands, self.card_meta,
+                                      land_table=self.land_table)
+            if total >= config.deck_size and not over_cap and score >= cmin:
+                passed.append(ind)
+        return passed
 
     def _genome_by_cand(self, cand_id: int):
         """SpellGenome of a recorded candidate (lands removed)."""
@@ -801,7 +850,7 @@ class C2State:
                     population.append(deck_ga.Individual(
                         deck_ga.DeckState(counts, config.deck_size, config.land_ratio),
                         parent_a=f"seed:tier-{tier}", is_seed=True))
-                return population
+                return self._static_gate(population, config)
             paths = sorted(config.seed_decks)[: max(config.population, config.elites)]
             population = []
             for p in paths:
@@ -825,7 +874,7 @@ class C2State:
             opp_scores[inc["name"]] = self._opp_scores_by_cand(cand_id)
         params = dict(config.breed_params)
         params.setdefault("epsilon", config.lexicase_epsilon)
-        return deck_ga.breed_mesb_lexicase(deck_ga.BreedContext(
+        offspring = deck_ga.breed_mesb_lexicase(deck_ga.BreedContext(
             ranked=[],
             population_size=config.population,
             elites=config.elites,
@@ -844,6 +893,7 @@ class C2State:
             deck_size=config.deck_size,
             land_ratio=config.land_ratio,
         ))
+        return self._static_gate(offspring, config)
 
     def _candidate_decks(self, run_id: int, gen: int, names: list[str]) -> dict[str, dict]:
         """{candidate name: card counts} from the cards table — the deck lists
@@ -994,7 +1044,7 @@ class C2State:
                 if survivors:
                     stage1 = self._stage1_games(config)
                     self._enqueue_games(epoch_id, gen, survivors, config, stage=2,
-                                        n_games=config.games_per_matchup - stage1,
+                                        n_games=self._stage2_games_per_opp(config),
                                         offset=stage1)
                     self._set_funnel_phase(epoch_id, gen, "stage2")
                 else:
@@ -1022,13 +1072,14 @@ class C2State:
             rows, names, expected_per_candidate=self._stage1_games(config) * len(config.pool),
             decks=decks, card_meta=self.card_meta, lambda_consistency=config.fitness_lambda)
         archive = self._load_archive(epoch_id, config)
+        confidence = self._ucb_confidence(config)
         survivors = []
         for name in names:
             s = stats[name]
-            ucb = deck_ga.hoeffding_ucb(s["s_games"])
             cell = archive.locate_cell(s["behavior_x"], s["behavior_y"])
             incumbent = archive.cells.get(cell) if cell is not None else None
-            if incumbent is None or ucb >= incumbent["F"]:
+            incumbent_f = incumbent["F"] if incumbent is not None else None
+            if deck_ga.race_checkpoint(s["s_games"], incumbent_f, confidence):
                 survivors.append(name)
         return survivors
 
@@ -1045,7 +1096,13 @@ class C2State:
                WHERE epoch_id=? AND generation=? AND state='done' AND row_text IS NOT NULL""",
             (epoch_id, gen),
         ).fetchall()]
-        expected = config.games_per_matchup * len(config.pool)
+        if self._use_funnel(config):
+            # Completeness is judged against what the funnel actually queues
+            # (stage 1 + the capped stage 2), not the ungated matchup size.
+            expected = ((self._stage1_games(config)
+                         + self._stage2_games_per_opp(config)) * len(config.pool))
+        else:
+            expected = config.games_per_matchup * len(config.pool)
         names = [r[0] for r in self.conn.execute(
             "SELECT name FROM candidates c JOIN generations g ON g.gen_id=c.gen_id "
             "WHERE g.run_id=? AND g.idx=? ORDER BY c.name", (run_id, gen),

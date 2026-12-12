@@ -286,10 +286,13 @@ def build_server(args) -> ThreadingHTTPServer:
         "engine": ("C2_ENGINE", args.engine, None),
         "oracle": ("C2_ORACLE", args.oracle,
                    str(Path(__file__).resolve().parents[2] / "reports/scryfall-cache/oracle-cards.jsonl.gz")),
+        "land_table": ("C2_LAND_TABLE", None,
+                       str(Path(__file__).resolve().parents[2] / "reports/land_table.json")),
     })
     state = C2State(
         Path(args.db), Path(args.data_dir),
         vectors_dir=paths["vectors"], engine_root=paths["engine"], oracle_gz=paths["oracle"],
+        land_table_cache=paths["land_table"],
         implemented_names=_load_card_list(getattr(args, "card_list", None)),
         lease_sec=args.lease_sec, max_attempts=args.max_attempts,
     )
