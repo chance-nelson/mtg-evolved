@@ -902,6 +902,14 @@ class TestNewPipeline(CoreFixture):
         self.assertEqual(
             self._count("SELECT COUNT(*) FROM work_units "
                         "WHERE epoch_id=? AND generation=0 AND stage=2", epoch_id), 8)
+        # Gen 0 ran its stage-1 gauntlet before stage 2, and its winners were
+        # inserted into the archive — the incumbent gen 1 races against.
+        self.assertGreater(
+            self._count("SELECT COUNT(*) FROM work_units "
+                        "WHERE epoch_id=? AND generation=0 AND stage=1", epoch_id), 0)
+        self.assertGreaterEqual(
+            self._count("SELECT COUNT(*) FROM archive_members WHERE epoch_id=?",
+                        epoch_id), 1)
         # Gen 1 was bred + stage-1 gauntleted, but every offspring was dropped.
         self.assertGreater(
             self._count("SELECT COUNT(*) FROM work_units "
