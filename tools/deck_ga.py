@@ -492,12 +492,19 @@ class BreedContext:
     """
 
     __slots__ = ("ranked", "population_size", "elites", "mutations_per_child",
-                 "budget", "graph", "lands", "fill_universe", "rng", "strategy_params")
+                 "budget", "graph", "lands", "fill_universe", "rng", "strategy_params",
+                 "opp_scores", "archive", "genomes", "solver", "card_meta",
+                 "deck_size", "land_ratio")
 
     def __init__(self, ranked: list[tuple[str, "Individual"]], population_size: int,
                  elites: int, mutations_per_child: int, budget: float, graph: "CardGraph",
                  lands: set[str], fill_universe: list[str], rng: random.Random,
-                 strategy_params: dict | None = None):
+                 strategy_params: dict | None = None,
+                 opp_scores: dict[str, dict[str, float]] | None = None,
+                 archive: "MESBArchive | None" = None,
+                 genomes: dict[str, SpellGenome] | None = None,
+                 solver=None, card_meta: dict[str, dict] | None = None,
+                 deck_size: int = 60, land_ratio: float = 0.4):
         self.ranked = ranked
         self.population_size = population_size
         self.elites = elites
@@ -510,6 +517,22 @@ class BreedContext:
         #: Strategy-specific knobs (see each strategy's docstring). Empty for
         #: strategies that live entirely off the shared fields.
         self.strategy_params = strategy_params or {}
+        # -- new-pipeline fields (PLAN.md MESB/lexicase); legacy strategies
+        #    ignore them and callers leave them at their defaults. --
+        #: candidate name -> {opponent: mean continuous score} (PLAN.md §1.2).
+        self.opp_scores = opp_scores
+        #: The MAP-Elites archive supplying the selection pool (PLAN.md §1.1).
+        self.archive = archive
+        #: candidate name -> SpellGenome (the incumbents' spell genomes).
+        self.genomes = genomes
+        #: ManaBaseSolver rebuilding each child's mana base (PLAN.md §4.3).
+        self.solver = solver
+        #: card name -> Scryfall fields, for mutation and the solver.
+        self.card_meta = card_meta
+        #: Deck-size floor / land ratio for the DeckState wrapper around a
+        #: solver-built child (no repair is applied — the solver is legal).
+        self.deck_size = deck_size
+        self.land_ratio = land_ratio
 
 
 def breed_elites_plus_crossover(ctx: BreedContext) -> list[Individual]:
@@ -764,12 +787,93 @@ def breed_crowded_crossover(ctx: BreedContext) -> list[Individual]:
     return (elites + children)[: ctx.population_size]
 
 
+def epsilon_lexicase_select(candidates: list[str],
+                            opp_scores: dict[str, dict[str, float]],
+                            opponents: list[str], epsilon: float,
+                            rng: random.Random) -> str | None:
+    """ε-lexicase parent selection (PLAN.md §1.2).
+
+    Each gauntlet opponent is a test case. Shuffle the opponents, then in turn
+    keep only the candidates whose score against the current opponent is within
+    `epsilon` of the best such score — a candidate that is merely average
+    overall survives as long as it is near-best against *some* opponent, which
+    is how non-transitive (rock-paper-scissors) metagames avoid collapsing onto
+    one linearly-best deck. Stop as soon as one candidate remains; if several
+    survive all opponents, pick uniformly at random. None for an empty pool.
+
+    Candidates with no recorded score against an opponent are dropped at that
+    step (archive incumbents are assumed fully gauntleted).
+    """
+    pool = list(candidates)
+    if not pool:
+        return None
+    order = list(opponents)
+    rng.shuffle(order)
+    for m in order:
+        scored = {n: (opp_scores.get(n) or {}).get(m) for n in pool}
+        known = [n for n in pool if scored[n] is not None]
+        if not known:
+            continue
+        s_max = max(scored[n] for n in known)
+        pool = [n for n in known if scored[n] >= s_max - epsilon]
+        if len(pool) == 1:
+            return pool[0]
+    return rng.choice(pool)
+
+
+def breed_mesb_lexicase(ctx: BreedContext) -> list[Individual]:
+    """ε-lexicase selection over the MAP-Elites archive + vector mutation.
+
+    Each offspring: ε-lexicase-select a parent from the archive incumbents
+    (a non-compromising parent, not just the aggregate leader), mutate its
+    spell genome with the vector operators, and let the mana solver rebuild the
+    base. The archive — not a surviving-elite slot — is what persists quality,
+    so this returns a pure offspring batch.
+
+    Params (ctx.strategy_params):
+      epsilon     float, default 0.04 — the lexicase tolerance band (§1.2).
+      land_pool   list[dict], optional — dual/fetch lands offered to the solver.
+      telemetry   dict, optional — card -> removal weight for slot choice.
+
+    Requires the new-pipeline context fields (archive, genomes, opp_scores,
+    solver, card_meta); raises SystemExit if any is missing.
+    """
+    if (ctx.archive is None or ctx.genomes is None or ctx.opp_scores is None
+            or ctx.solver is None or ctx.card_meta is None):
+        raise SystemExit(
+            "mesb-lexicase needs archive/genomes/opp_scores/solver/card_meta "
+            "in the breed context (the new-pipeline fields)")
+    params = ctx.strategy_params
+    epsilon = float(params.get("epsilon", 0.04))
+    pool_names = [inc["name"] for inc in ctx.archive.incumbents()
+                  if inc["name"] in ctx.genomes]
+    if not pool_names:
+        return []
+    opponents = sorted({opp for n in pool_names
+                        for opp in (ctx.opp_scores.get(n) or {})})
+    mutator = VectorMutator(ctx.graph, ctx.card_meta, ctx.rng, budget=ctx.budget,
+                            telemetry=params.get("telemetry"))
+    children: list[Individual] = []
+    for _ in range(ctx.population_size):
+        parent = epsilon_lexicase_select(pool_names, ctx.opp_scores, opponents,
+                                         epsilon, ctx.rng)
+        if parent is None:
+            break
+        genome, ops = mutator.mutate(ctx.genomes[parent].clone())
+        counts = ctx.solver.build_60(genome, ctx.card_meta,
+                                     land_pool=params.get("land_pool"))
+        deck = DeckState(counts, ctx.deck_size, ctx.land_ratio)
+        children.append(Individual(deck, parent_a=parent, ops=ops))
+    return children
+
+
 BREED_STRATEGIES: dict[str, object] = {
     "elites-plus-crossover": breed_elites_plus_crossover,
     "mutation-only": breed_mutation_only,
     "elites-only": breed_elites_only,
     "champion-ladder": breed_champion_ladder,
     "crowded-crossover": breed_crowded_crossover,
+    "mesb-lexicase": breed_mesb_lexicase,
 }
 
 
