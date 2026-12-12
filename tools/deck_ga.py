@@ -42,6 +42,7 @@ import argparse
 import csv
 import gzip
 import json
+import math
 import os
 import random
 import re
@@ -842,6 +843,121 @@ def fitness_from_rows(rows: list[str], candidates: list[str],
             s["incomplete"] = True
         else:
             s["incomplete"] = False
+    return stats
+
+
+# ── detailed fitness (PLAN.md §3.1 / §3.2) ─────────────────────────────────
+
+def _sigmoid(x: float) -> float:
+    """Numerically stable logistic 1/(1+e^-x)."""
+    if x >= 0:
+        return 1.0 / (1.0 + math.exp(-x))
+    e = math.exp(x)
+    return e / (1.0 + e)
+
+
+def _int_or_none(s: str) -> int | None:
+    try:
+        return int(s)
+    except (ValueError, TypeError):
+        return None
+
+
+def composition_ratio(deck_counts: dict[str, int], card_meta: dict[str, dict]) -> float:
+    """Non-creature spell ratio — the PLAN.md §1.1 composition axis: the
+    fraction of a deck's non-land card mass that is not a creature. Cards
+    missing from card_meta count as non-creature spells (graceful default)."""
+    spell_mass = 0
+    noncreature_mass = 0
+    for card, n in deck_counts.items():
+        meta = card_meta.get(card) or {}
+        types = meta.get("types") or []
+        if "Land" in types:
+            continue
+        spell_mass += n
+        if "Creature" not in types:
+            noncreature_mass += n
+    return noncreature_mass / spell_mass if spell_mass else 0.0
+
+
+def fitness_from_rows_detailed(rows: list[str], candidates: list[str],
+                               expected_per_candidate: int,
+                               decks: dict[str, dict[str, int]] | None = None,
+                               card_meta: dict[str, dict] | None = None,
+                               lambda_consistency: float = 0.35) -> dict[str, dict]:
+    """Per-candidate detailed fitness — a superset of ``fitness_from_rows``.
+
+    Keeps the legacy fields (wins/losses/draws/games/fitness = aggregate win
+    rate, incomplete) so ``record_evaluation`` and the existing strategies are
+    unchanged, and adds the PLAN.md model:
+
+      - per-game continuous score ``s_i = 0.7*I(win) + 0.3*sigmoid((life_self
+        - life_opp)/10)`` with I(win) = 1 win / 0.5 draw / 0 loss (§3.1); the
+        sigmoid caps overkill life totals. Missing life totals (timeout draws)
+        contribute a neutral 0 differential.
+      - ``s_per_opp``: mean ``s_i`` against each gauntlet opponent — the raw
+        material ε-lexicase selects on (§1.2).
+      - ``F = mean(s_per_opp) - lambda_consistency * std(s_per_opp)`` — the
+        consistency-penalized aggregate (§3.2); std is the population std, so a
+        single-opponent gauntlet yields F = mean (no penalty).
+      - ``behavior_x``: mean game length in turns (the pacing axis, §1.1).
+      - ``behavior_y``: non-creature spell ratio (the composition axis, §1.1);
+        computed only when ``decks`` and ``card_meta`` are supplied.
+    """
+    cand_set = set(candidates)
+    recs: dict[str, list[tuple[str, str, float, int | None]]] = {c: [] for c in candidates}
+    for row in rows:
+        if not row.strip():
+            continue
+        f = row.split(",")
+        if len(f) != 17:
+            continue
+        seat0, seat1, winner = f[2], f[3], f[6]
+        turns = _int_or_none(f[7])
+        life0 = _int_or_none(f[10])
+        life1 = _int_or_none(f[11])
+        for cand, opp, life_self, life_opp in (
+                (seat0, seat1, life0, life1),
+                (seat1, seat0, life1, life0)):
+            if cand not in cand_set:
+                continue
+            if not winner:
+                outcome, i_win = "draw", 0.5
+            elif winner == cand:
+                outcome, i_win = "win", 1.0
+            else:
+                outcome, i_win = "loss", 0.0
+            diff = ((life_self - life_opp) / 10.0
+                    if life_self is not None and life_opp is not None else 0.0)
+            recs[cand].append((opp, outcome, 0.7 * i_win + 0.3 * _sigmoid(diff), turns))
+
+    stats: dict[str, dict] = {}
+    for c in candidates:
+        rs = recs[c]
+        n = len(rs)
+        wins = sum(1 for r in rs if r[1] == "win")
+        losses = sum(1 for r in rs if r[1] == "loss")
+        draws = sum(1 for r in rs if r[1] == "draw")
+        by_opp: dict[str, list[float]] = {}
+        for opp, _outcome, s_i, _turns in rs:
+            by_opp.setdefault(opp, []).append(s_i)
+        s_per_opp = {opp: sum(v) / len(v) for opp, v in by_opp.items()}
+        if s_per_opp:
+            arr = np.array(list(s_per_opp.values()), dtype=float)
+            F = float(arr.mean() - lambda_consistency * arr.std())
+        else:
+            F = 0.0
+        turn_vals = [t for (_o, _u, _s, t) in rs if t is not None]
+        behavior_x = (sum(turn_vals) / len(turn_vals)) if turn_vals else None
+        behavior_y = (composition_ratio(decks.get(c, {}), card_meta)
+                      if decks is not None and card_meta is not None else None)
+        stats[c] = {
+            "wins": wins, "losses": losses, "draws": draws, "games": n,
+            "incomplete": n < expected_per_candidate,
+            "fitness": (wins + 0.5 * draws) / n if n else 0.0,
+            "F": F, "s_per_opp": s_per_opp,
+            "behavior_x": behavior_x, "behavior_y": behavior_y,
+        }
     return stats
 
 
