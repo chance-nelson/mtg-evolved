@@ -961,6 +961,83 @@ def fitness_from_rows_detailed(rows: list[str], candidates: list[str],
     return stats
 
 
+# ── MAP-Elites archive (PLAN.md §1.1) ───────────────────────────────────────
+
+class MESBArchive:
+    """MAP-Elites with sliding boundaries (MESB): a 2D grid of behavioural
+    cells, each holding the single highest-fitness deck that lands in it.
+
+    Axis X is pacing (mean game length), axis Y composition (non-creature spell
+    ratio) — both supplied by ``fitness_from_rows_detailed``. Cell boundaries
+    are percentiles of the evaluated decks' descriptors, recomputed on
+    ``recalibrate`` so cells stay evenly populated as the population drifts;
+    recalibration re-bins the existing incumbents, so no elite is lost.
+
+    The archive is the selection pool ε-lexicase breeds from (PLAN.md §1.2):
+    ``incumbents()`` returns one deck per occupied cell. Persistence (the C2
+    DB columns + archive_state) lives in the server; this class is the pure
+    binning/replacement logic and is hermetically testable on its own.
+    """
+
+    def __init__(self, grid_shape: tuple[int, int] = (10, 10)):
+        self.grid_shape = grid_shape
+        self.x_bounds: list[float] | None = None
+        self.y_bounds: list[float] | None = None
+        self.cells: dict[tuple[int, int], dict] = {}
+
+    def recalibrate(self, points: list[tuple[float, float]]) -> None:
+        """Recompute cell boundaries from the percentile spread of `points`
+        ((behavior_x, behavior_y) pairs), then re-bin the incumbents so none
+        are lost under the new edges."""
+        if not points:
+            return
+        xs = np.array([p[0] for p in points], dtype=float)
+        ys = np.array([p[1] for p in points], dtype=float)
+        gx, gy = self.grid_shape
+        self.x_bounds = np.percentile(xs, np.linspace(0, 100, gx + 1)).tolist()
+        self.y_bounds = np.percentile(ys, np.linspace(0, 100, gy + 1)).tolist()
+        incumbents = list(self.cells.values())
+        self.cells = {}
+        for inc in incumbents:
+            self._place(inc)
+
+    def locate_cell(self, bx: float, by: float) -> tuple[int, int] | None:
+        """Grid coordinates of a descriptor under the current bounds; None
+        before the first calibration."""
+        if self.x_bounds is None or self.y_bounds is None:
+            return None
+        cx = int(np.searchsorted(self.x_bounds, bx, side="right")) - 1
+        cy = int(np.searchsorted(self.y_bounds, by, side="right")) - 1
+        cx = max(0, min(self.grid_shape[0] - 1, cx))
+        cy = max(0, min(self.grid_shape[1] - 1, cy))
+        return (cx, cy)
+
+    def try_insert(self, name: str, F: float, bx: float, by: float,
+                   meta: dict | None = None) -> bool:
+        """Place a candidate in its cell, replacing the incumbent only on a
+        strictly higher F. Returns True if the cell changed; False before
+        calibration or when an equal/lower-F incumbent holds the cell."""
+        return self._place({"name": name, "F": F, "behavior_x": bx,
+                            "behavior_y": by, "meta": meta or {}})
+
+    def _place(self, inc: dict) -> bool:
+        cell = self.locate_cell(inc["behavior_x"], inc["behavior_y"])
+        if cell is None:
+            return False
+        cur = self.cells.get(cell)
+        if cur is not None and inc["F"] <= cur["F"]:
+            return False
+        self.cells[cell] = inc
+        return True
+
+    def incumbents(self) -> list[dict]:
+        """One dict per occupied cell: {name, F, behavior_x, behavior_y, meta}."""
+        return list(self.cells.values())
+
+    def __len__(self) -> int:
+        return len(self.cells)
+
+
 # ── the loop ────────────────────────────────────────────────────────────────
 
 def main() -> int:
