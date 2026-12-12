@@ -195,7 +195,9 @@ The panel is read-only. Its data comes from four token-guarded endpoints
 1. `POST /api/epochs` validates config and decks (every card must be engine-
    implemented; DFC names resolve like everywhere else), creates the `runs`
    row and the artifact directory, then plans generation 0 from the seed
-   decks and enqueues `population × pool × games` work units.
+   decks and enqueues `population × pool × games` work units. With the
+   evolution pipeline's funnel on, only the stage-1 games are enqueued at
+   first — see *Evolution pipeline* below.
 2. As results land, the tick thread checks generation completion. When the
    last unit of a generation settles: fitness is computed
    (`fitness_from_rows`), candidates updated, gen best set, champion event
@@ -222,6 +224,7 @@ argument parsing), before any game is queued.
 | `elites-only` | Pure selection: only the top `elites` survive, no variation. The population shrinks to `elites` — legitimate, and useful as a stagnation baseline. |
 | `champion-ladder` | Champion-focused local search: the best deck survives, and the remaining slots are its mutation neighbourhood — depth-1 children each substitute one *distinct* non-land card with a graph neighbour (a systematic sweep), deeper rungs chain 2, 3, … substitutions, and a share of slots gets a random substitution with an unrelated card (the 60-card-constraint form of removing/adding a card). |
 | `crowded-crossover` | Diversity-preserving crossover: the elite/breeding-pool set is chosen by walking the fitness ranking and admitting only decks dissimilar to everything already admitted (`deck_similarity` ≤ cap — a "top K" that is top K *mutually distinct*); children are crossovers of pool pairs, retried against fresh pairings when too similar to a placed deck; `immigrants` slots take fully random decks. Quality is safe: the best deck is always admitted first, and champions are recorded separately regardless of population composition. |
+| `mesb-lexicase` | The PLAN.md pipeline criterion: ε-lexicase-select a parent from the persisted MESB archive (one incumbent per behavioural cell), mutate its **spell genome** with the vector operators, and let the mana solver rebuild the base. The archive — not elite slots — persists quality. Requires the new-pipeline fields; see *Evolution pipeline* below. Runs through the C2 (the local driver's breed context carries no archive). |
 
 Strategy-specific knobs go through `breed_params` (epoch config field /
 `--breed-params` JSON / `create-epoch.sh --breed-params`). `champion-ladder`
@@ -238,6 +241,70 @@ graph, land set, fill universe, RNG and `strategy_params`), register it in
 `BREED_STRATEGIES`, and it is available to both drivers immediately. A
 strategy owns the lineage fields (`parent_a`/`parent_b`/`ops`) — they are what
 lets any deck be walked back to its seed decks.
+
+## Evolution pipeline (PLAN.md, opt-in)
+
+Setting `breed_strategy: "mesb-lexicase"` switches an epoch to the
+PLAN.md evolution pipeline — spell/land-separated genomes, a MAP-Elites
+(MESB) archive, ε-lexicase selection, and optionally a two-stage racing
+funnel. Every piece is additive and config-gated; epochs that don't set it
+behave exactly as before. The schema-v2 migration runs automatically on
+connect (additive columns and tables; existing rows keep their defaults).
+
+**Genome + mana solver (`tools/mana_solver.py`).** A genome is the spell
+list only; lands are never mutated. After each evaluation the solver
+rebuilds a legal mana base from the genome: land count from the PLAN.md
+curve formula (clamped 18–27), greedy colour-pip allocation preferring
+dual/fetch lands over basics, basic lands exempt from the 4-copy cap.
+
+**Detailed fitness.** Each game yields a continuous score
+`s = 0.7·I(win) + 0.3·sigmoid((life_self − life_opp)/10)`. Per opponent
+these aggregate to `s_per_opp`; the archive fitness is
+`F = mean(s_per_opp) − fitness_lambda · std(s_per_opp)` (consistency
+penalty, default 0.35). Behavioural descriptors: `behavior_x` = mean game
+length (pacing), `behavior_y` = non-creature spell ratio (composition).
+All of it lands in the `candidates` table (`fitness_F`, `behavior_x/y`,
+`cell_x/y`, `opp_scores_json`).
+
+**MESB archive.** An `archive_grid` (default 10×10) cell grid with sliding
+percentile boundaries, recalibrated each generation from the evaluated
+decks; one incumbent per cell, replaced only on strictly higher `F`.
+Persisted in `archive_members` (boundaries in `meta`), so it survives
+server restarts and feeds the next generation's selection pool. The admin
+panel draws it as a heatmap on the epoch page.
+
+**ε-lexicase selection.** Each gauntlet opponent is a test case: shuffle
+opponents, keep only candidates within `lexicase_epsilon` (default 0.04)
+of the best against the current one. A deck that is merely average overall
+survives as long as it is near-best against *some* opponent — the
+anti-collapse mechanism for non-transitive metagames.
+
+**Three-tier seeding (`tools/seeding.py`).** `seed_strategy: "tiers"`
+generates generation 0 instead of reading `.dck` files: 30% perturbed
+shells of the supplied decks, 50% vector-cluster anchors built around
+staples (ranked by `edhrecRank`), 20% curve-constrained random walks.
+`"files"` (default) keeps the curated-list behaviour.
+
+**Two-stage racing funnel.** `funnel: {"stage1_games_per_opp": 2}` splits
+each matchup: every candidate plays a short stage-1 gauntlet, then a
+Hoeffding-UCB90 gate compares its optimistic fitness against the incumbent
+of its archive cell — only survivors race the remaining games. The phase
+per generation lives in `generation_funnel`; the admin panel shows it as a
+badge column. The funnel requires `mesb-lexicase`.
+
+New `EpochConfig` fields (all optional, all validated by `validate()`):
+
+| Field | Default | Meaning |
+|---|---|---|
+| `seed_strategy` | `"files"` | `"files"` reads `.dck` seeds; `"tiers"` generates them. |
+| `funnel` | `null` | Staged-evaluation knobs (`stage1_games_per_opp`); requires `mesb-lexicase`. |
+| `fitness_lambda` | `0.35` | Consistency penalty in `F`. |
+| `lexicase_epsilon` | `0.04` | ε-lexicase tolerance band. |
+| `archive_grid` | `[10, 10]` | MESB grid shape. |
+
+`breed_params` additionally accepts `epsilon` (overrides
+`lexicase_epsilon`), `land_pool` (dual/fetch lands offered to the solver)
+and `telemetry` (card → removal weight for mutation slot choice).
 
 ## Querying results
 

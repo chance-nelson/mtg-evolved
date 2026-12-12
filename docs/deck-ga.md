@@ -139,6 +139,24 @@ Win-rate noise is the real budget constraint: 4 games per matchup gives roughly
 decks shrink the *pool-averaged* noise faster per game because the same game
 seeds are reused across candidates. Treat small fitness gaps as ties.
 
+## Evolution pipeline components (PLAN.md)
+
+`docs/evolution-pipeline-plan.md` specifies a richer evolution model; its
+Phase 1 pieces live next to the driver as importable, hermetically tested
+modules. The full pipeline runs through the distributed C2 (`mesb-lexicase`
+epochs — see [`distributed-ga.md`](distributed-ga.md#evolution-pipeline-planmd-opt-in));
+the local driver keeps the classic flow.
+
+| Module / function | What it adds |
+|---|---|
+| `tools/mana_solver.py` | Spell/land separation: a `SpellGenome` is the spell list only; `ManaBaseSolver` rebuilds a legal mana base after mutation (curve-formula land count clamped 18–27, greedy colour-pip allocation, dual/fetch preferred over basics, basics exempt from the copy cap). `build_land_table` parses land oracle text once per card database. |
+| `tools/seeding.py` | Three-tier generation-0 seeding: perturbed shells of curated decks, vector-cluster anchors around `edhrecRank` staples, curve-constrained random walks. |
+| `deck_ga.fitness_from_rows_detailed` | Superset of the classic fitness: per-game continuous scores, per-opponent means (`s_per_opp`), consistency-penalised aggregate `F = mean − λ·std`, behavioural descriptors (mean turns, non-creature ratio). |
+| `deck_ga.MESBArchive` | MAP-Elites with sliding percentile boundaries: one highest-`F` incumbent per behavioural cell; recalibration re-bins incumbents without losing elites. |
+| `deck_ga.VectorMutator` | The four PLAN.md mutation operators on spell genomes: slot tuning, copy rebalance, synergy injection, colour splash/pivot — lands never touched. |
+| `deck_ga.epsilon_lexicase_select` / `deck_ga.breed_mesb_lexicase` | Per-opponent test-case selection (near-best against *some* opponent survives) and the breeding strategy built on it. |
+| `deck_ga.hoeffding_ucb` | The racing funnel's Stage-1 gate bound: an optimistic fitness estimate; empty samples are never discarded. |
+
 ## Known limitations
 
 - **Land ratio is fixed** at `--land-ratio`; the land *count* is then rigid —
@@ -152,3 +170,7 @@ seeds are reused across candidates. Treat small fitness gaps as ties.
   exports' DFC names are resolved to the registered face at load.
 - **Fitness is opponent-relative.** A champion is "better than the pool", not
   "good Magic". The pool is 6 (default) real decks from `deck_database`.
+
+The first two limitations are addressed inside pipeline epochs (the mana
+solver owns the land base; colour identity is respected by the vector
+operators); the local driver's classic mutations are unchanged.
