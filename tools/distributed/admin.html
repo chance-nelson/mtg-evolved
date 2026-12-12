@@ -166,6 +166,40 @@ function fitColor(f) {
   return "var(--red)";
 }
 function fitText(f) { return f == null ? "—" : f.toFixed(3); }
+function funnelCell(x) {
+  if (!x.funnel_phase) return '<span class="muted">—</span>';
+  const st = x.stages || {};
+  const tip = [1, 2].map((s) => {
+    const c = st[String(s)];
+    return c ? `stage ${s}: ${c.done} done / ${c.pending + c.assigned + c.done + c.failed} total` : null;
+  }).filter(Boolean).join(" · ");
+  const cls = x.funnel_phase === "done" ? "complete" : "running";
+  return `<span class="badge ${cls}" title="${esc(tip)}">${esc(x.funnel_phase)}</span>`;
+}
+function archiveGrid(a) {
+  const gx = a.grid_shape[0], gy = a.grid_shape[1];
+  const byCell = {};
+  (a.cells || []).forEach((c) => { byCell[c.cell_x + "," + c.cell_y] = c; });
+  let html = '<table style="border-collapse:collapse;font-size:11px"><tr><th></th>';
+  for (let cx = 0; cx < gx; cx++) html += `<th class="muted" style="padding:2px 6px">${cx}</th>`;
+  html += "</tr>";
+  for (let cy = gy - 1; cy >= 0; cy--) {
+    html += `<tr><th class="muted" style="padding:2px 6px">${cy}</th>`;
+    for (let cx = 0; cx < gx; cx++) {
+      const c = byCell[cx + "," + cy];
+      if (c) {
+        const tip = `${c.name} · F=${fitText(c.fitness_F)}` +
+          ` · pacing=${c.behavior_x != null ? c.behavior_x.toFixed(1) : "?"}` +
+          ` · comp=${c.behavior_y != null ? c.behavior_y.toFixed(2) : "?"}`;
+        html += `<td style="border:1px solid #333;padding:2px 4px;text-align:center" title="${esc(tip)}"><span style="color:${fitColor(c.fitness_F)}">${esc(c.name)}</span></td>`;
+      } else {
+        html += `<td style="border:1px solid #222;padding:2px 4px"></td>`;
+      }
+    }
+    html += "</tr>";
+  }
+  return html + "</table>";
+}
 function esc(s) { return String(s ?? "").replace(/[&<>"']/g,
   (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
 function fmtMs(ms) {
@@ -335,7 +369,7 @@ async function openEpoch(id, keepDrawer) {
       <div class="card">
         <h3>Generations</h3>
         ${g.length ? `<table>
-          <tr><th>gen</th><th>units</th><th>cands</th><th>best</th><th>mean</th><th>decks</th><th>pairsim</th><th>games</th></tr>
+          <tr><th>gen</th><th>units</th><th>cands</th><th>best</th><th>mean</th><th>decks</th><th>pairsim</th><th>games</th><th>funnel</th></tr>
           ${g.map((x) => `
           <tr><td>${x.idx}</td>
               <td><span class="bar"><div style="width:${x.total_units ? (x.units.done / x.total_units * 100).toFixed(1) : 0}%"></div></span>
@@ -346,7 +380,8 @@ async function openEpoch(id, keepDrawer) {
               <td class="fit" style="color:${fitColor(x.mean)}">${fitText(x.mean)}</td>
               <td class="muted">${x.distinct ?? "?"}/${x.candidates}</td>
               <td class="muted">${x.pairsim != null ? x.pairsim.toFixed(3) : "—"}</td>
-              <td class="muted">${x.games_recorded}</td></tr>`).join("")}
+              <td class="muted">${x.games_recorded}</td>
+              <td>${funnelCell(x)}</td></tr>`).join("")}
         </table>` : `<div class="muted">No generations recorded yet.</div>`}
       </div>
       <div class="card">
@@ -356,6 +391,10 @@ async function openEpoch(id, keepDrawer) {
            <b style="color:${fitColor(c.fitness)}">${fitText(c.fitness)}</b></span>`).join("")
           : `<div class="muted">No champion yet.</div>`}
       </div>
+      ${(d.archive && d.archive.size) ? `<div class="card">
+        <h3>MESB archive <span class="muted" style="font-weight:normal">(${d.archive.size} incumbents · ${d.archive.grid_shape[0]}×${d.archive.grid_shape[1]} · X pacing → / Y composition ↑)</span></h3>
+        ${archiveGrid(d.archive)}
+      </div>` : ""}
       ${(d.client_stats || []).length ? `<div class="card">
         <h3>Worker stats (this epoch)</h3>
         <table><tr><th>client</th><th>games</th><th>avg game</th><th>engine</th><th>hosts</th></tr>

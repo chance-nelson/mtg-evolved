@@ -170,10 +170,13 @@ def epoch_detail(state, epoch_id: int) -> dict:
         gen_ids = [g["gen_id"] for g in gens]
         # work_units.generation holds the generation INDEX (not gen_id).
         unit_counts: dict[tuple[int, str], int] = {}
+        stage_counts: dict[tuple[int, int, str], int] = {}
         for r in _rows(state.conn,
-                       "SELECT generation, state, COUNT(*) AS n FROM work_units "
-                       "WHERE epoch_id=? GROUP BY generation, state", (epoch_id,)):
-            unit_counts[(r["generation"], r["state"])] = r["n"]
+                       "SELECT generation, state, stage, COUNT(*) AS n FROM work_units "
+                       "WHERE epoch_id=? GROUP BY generation, state, stage", (epoch_id,)):
+            key = (r["generation"], r["state"])
+            unit_counts[key] = unit_counts.get(key, 0) + r["n"]
+            stage_counts[(r["generation"], r["stage"], r["state"])] = r["n"]
         if gen_ids:
             placeholders = ",".join("?" * len(gen_ids))
             cand_stats = {r["gen_id"]: r for r in _rows(
@@ -200,6 +203,19 @@ def epoch_detail(state, epoch_id: int) -> dict:
                            FROM work_units
                            WHERE epoch_id=? AND state IN ('failed', 'assigned')
                            ORDER BY state, generation, game_id""", (epoch_id,))
+        # PLAN.md pipeline: funnel phase per generation + the MESB archive.
+        funnel_phases = {r["generation"]: r["phase"] for r in _rows(
+            state.conn,
+            "SELECT generation, phase FROM generation_funnel WHERE epoch_id=?",
+            (epoch_id,))}
+        archive_rows = _rows(state.conn,
+                             """SELECT cell_x, cell_y, name, cand_id, behavior_x, behavior_y,
+                                       fitness_F
+                                FROM archive_members WHERE epoch_id=?
+                                ORDER BY fitness_F DESC""", (epoch_id,))
+        bounds_rows = _rows(state.conn, "SELECT value FROM meta WHERE key=?",
+                            (f"archive_bounds_{epoch_id}",))
+        bounds = json.loads(bounds_rows[0]["value"]) if bounds_rows else None
         pool_files = json.loads(e["pool_json"])
         seed_files = json.loads(e["seed_decks_json"])
         cfg = json.loads(e["config_json"])
@@ -211,11 +227,15 @@ def epoch_detail(state, epoch_id: int) -> dict:
              for k in ("pending", "assigned", "done", "failed")}
         total = sum(u.values())
         cs = cand_stats.get(g["gen_id"], {})
+        stages = {str(s): {k: stage_counts.get((idx, s, k), 0)
+                           for k in ("pending", "assigned", "done", "failed")}
+                  for s in (1, 2)}
         generations.append({
             "idx": idx, "gen_id": g["gen_id"], "units": u, "total_units": total,
             "candidates": cs.get("n", 0), "best": cs.get("best"), "mean": cs.get("mean"),
             "distinct": cs.get("distinct"), "pairsim": pairsim.get(idx),
             "games_recorded": game_counts.get(g["gen_id"], 0),
+            "stages": stages, "funnel_phase": funnel_phases.get(idx),
         })
     # Seed decklists: gen-0 candidates map to sorted(seed_decks)[:max(pop, elites)].
     seed_decklists = []
@@ -282,6 +302,13 @@ def epoch_detail(state, epoch_id: int) -> dict:
         "problem_units": problem,
         "seed_decklists": seed_decklists,
         "pool_decklists": pool_decklists,
+        "archive": {
+            "grid_shape": cfg.get("archive_grid") or [10, 10],
+            "x_bounds": bounds["x"] if bounds else None,
+            "y_bounds": bounds["y"] if bounds else None,
+            "cells": archive_rows,
+            "size": len(archive_rows),
+        },
     }
 
 

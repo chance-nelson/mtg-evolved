@@ -938,6 +938,25 @@ class TestNewPipeline(CoreFixture):
                 "SELECT status FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()[0],
             "complete")
 
+    def test_admin_epoch_detail_exposes_archive_and_funnel(self):
+        import admin_api
+        config = self.small_config(breed_strategy="mesb-lexicase",
+                                   seed_strategy="files", max_generations=1,
+                                   population=2, games_per_matchup=4,
+                                   funnel={"stage1_games_per_opp": 1})
+        epoch_id = self.state.create_epoch(config)["epoch_id"]
+        drain_epoch(self.state)
+        detail = admin_api.epoch_detail(self.state, epoch_id)
+        # Funnel phase + per-stage unit counts are exposed per generation.
+        gen0 = detail["generations"][0]
+        self.assertEqual(gen0["funnel_phase"], "done")
+        self.assertEqual(gen0["stages"]["1"]["done"], 4)
+        self.assertEqual(gen0["stages"]["2"]["done"], 12)
+        # The MESB archive + the pipeline config ride along.
+        self.assertGreaterEqual(detail["archive"]["size"], 1)
+        self.assertEqual(detail["config"]["breed_strategy"], "mesb-lexicase")
+        self.assertEqual(detail["config"]["funnel"], {"stage1_games_per_opp": 1})
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
