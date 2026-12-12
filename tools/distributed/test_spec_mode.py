@@ -1,0 +1,329 @@
+#!/usr/bin/env python3
+"""Hermetic tests for the spec-mode orchestration (PLAN.md hyperparameter spec).
+
+Everything runs on the synthetic fixtures from test_distributed: stub graph,
+synthetic card meta, game results synthesized by drain_epoch. No engine, no
+real card DB, no network.
+
+Run: python3 -m unittest tools.distributed.test_spec_mode -v
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from c2_core import EpochConfig
+
+from test_distributed import CoreFixture, _ServerFixture, drain_epoch
+
+# A small spec profile with the same shape as the baseline: 2-deck gauntlet
+# (the fixture pool), tiny batches, and a Hall-of-Fame event every generation
+# so a two-generation epoch exercises injection + Nash pruning.
+SPEC = {
+    "grid": [4, 4],
+    "gauntlet_size": 2,
+    "prune_cap": 3,
+    "num_seeds": 4,
+    "seed_games": 8,
+    "seed_race_after": 2,
+    "stage0_batch": 8,
+    "stage1_batch": 2,
+    "stage1_games": 4,
+    "race_step": 4,
+    "max_games": 12,
+    "empty_cell_min_games": 8,
+    "hof_interval": 1,
+    "warmup_gens": 0,
+    "ramp_gens": 0,
+    "hof_inject": 1,
+    "hof_recal_games": 4,
+    "hof_payoff_games": 4,
+}
+
+
+class SpecFixture(CoreFixture):
+    def spec_config(self, **over) -> EpochConfig:
+        spec = dict(SPEC)
+        spec.update(over.pop("spec_over", {}))
+        base = dict(
+            seed_decks=self.seeds, pool=self.pool,
+            breed_strategy="mesb-lexicase", seed_strategy="tiers",
+            population=2, games_per_matchup=4, max_generations=2,
+            archive_grid=[4, 4], spec=spec, name="spec-test",
+        )
+        base.update(over)
+        return EpochConfig(**base)
+
+    def _count(self, sql, *args):
+        return self.state.conn.execute(sql, args).fetchone()[0]
+
+    def _phase(self, epoch_id, gen):
+        row = self.state.conn.execute(
+            "SELECT phase FROM generation_funnel WHERE epoch_id=? AND generation=?",
+            (epoch_id, gen)).fetchone()
+        return row[0] if row else None
+
+    def _meta(self, epoch_id, gen, kind):
+        row = self.state.conn.execute(
+            "SELECT value FROM meta WHERE key=?",
+            (f"spec_{kind}_{epoch_id}_{gen}",)).fetchone()
+        return json.loads(row[0]) if row else None
+
+
+class TestSpecGen0(SpecFixture):
+    def test_gen0_tier_seeding_and_full_race_split(self):
+        # 4 seeds: the first seed_race_after=2 race the full seed_games budget
+        # (4 per opp x 2 opps = 8 games each); the rest get stage-1 racing
+        # (2 per opp x 2 = 4 games each). 2*8 + 2*4 = 24 units.
+        epoch_id = self.state.create_epoch(self.spec_config())["epoch_id"]
+        self.assertEqual(
+            self._count("SELECT COUNT(*) FROM work_units "
+                        "WHERE epoch_id=? AND generation=0", epoch_id), 24)
+        self.assertEqual(self._phase(epoch_id, 0), "gen0")
+        meta = self._meta(epoch_id, 0, "gen0")
+        self.assertEqual(meta["full_raced"], 2)
+        self.assertEqual(meta["rest"], 2)
+        # Seeds are solver-built 60-card decks across the tiers.
+        n_seeds = self._count(
+            "SELECT COUNT(*) FROM candidates c JOIN generations g ON g.gen_id=c.gen_id "
+            "WHERE g.run_id=(SELECT run_id FROM epochs WHERE epoch_id=?) "
+            "AND g.idx=0 AND c.is_seed=1", epoch_id)
+        self.assertEqual(n_seeds, 4)
+
+    def test_full_epoch_completes_with_gauntlet_and_hof(self):
+        # Everyone wins: gen-0 seeds fill the archive, gen 1 over-generates,
+        # races the gauntlet, and the gen-1 winners become Hall-of-Fame
+        # injections when the gen-1 event fires (hof_interval=1).
+        epoch_id = self.state.create_epoch(
+            self.spec_config(max_generations=2))["epoch_id"]
+        drain_epoch(self.state)
+        row = self.state.conn.execute(
+            "SELECT status, current_generation FROM epochs WHERE epoch_id=?",
+            (epoch_id,)).fetchone()
+        self.assertEqual(row[0], "complete")
+        self.assertEqual(row[1], 1)
+        # Gen 1 raced the over-generation ramp down to stage1_batch=2.
+        self.assertEqual(
+            self._count("SELECT COUNT(DISTINCT candidate) FROM work_units "
+                        "WHERE epoch_id=? AND generation=1 AND stage IN (1,2)",
+                        epoch_id), 2)
+        stage0 = self._meta(epoch_id, 1, "stage0")
+        self.assertEqual(stage0["batch_target"], 8)   # ramp: warmup=ramp=0
+        self.assertLessEqual(stage0["raced"], 2)
+        # The archive persisted; the gauntlet state exists with both core decks.
+        self.assertGreaterEqual(
+            self._count("SELECT COUNT(*) FROM archive_members WHERE epoch_id=?",
+                        epoch_id), 1)
+        grow = self.state.conn.execute(
+            "SELECT state_json FROM gauntlet_state WHERE epoch_id=?",
+            (epoch_id,)).fetchone()
+        self.assertIsNotNone(grow)
+        members = json.loads(grow[0])["members"]
+        self.assertIn("ref0", members)
+        self.assertIn("ref1", members)
+        # The Hall-of-Fame event ran: injection + recalibration + payoff games.
+        hof = self._meta(epoch_id, 1, "hof")
+        self.assertIsNotNone(hof)
+        self.assertGreater(hof["units"], 0)
+        self.assertGreater(
+            self._count("SELECT COUNT(*) FROM work_units "
+                        "WHERE epoch_id=? AND generation=1 AND stage=3", epoch_id), 0)
+        self.assertGreater(
+            self._count("SELECT COUNT(*) FROM work_units "
+                        "WHERE epoch_id=? AND generation=1 AND stage=4", epoch_id), 0)
+        self.assertEqual(self._phase(epoch_id, 1), "done")
+
+    def test_hof_injects_evolved_elite(self):
+        # Gen-0 seeds lose everything (F ~ 0); the gen-1 offspring win and
+        # replace the incumbents, so the Hall-of-Fame event injects an evolved
+        # (gen >= 1) elite into the gauntlet.
+        epoch_id = self.state.create_epoch(
+            self.spec_config(max_generations=2))["epoch_id"]
+        drain_epoch(self.state, winner=lambda cand: cand.startswith("g1"))
+        row = self.state.conn.execute(
+            "SELECT status FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()
+        self.assertEqual(row[0], "complete")
+        grow = self.state.conn.execute(
+            "SELECT state_json FROM gauntlet_state WHERE epoch_id=?",
+            (epoch_id,)).fetchone()
+        members = json.loads(grow[0])["members"]
+        evolved = [n for n in members if n.startswith("g1_")]
+        self.assertEqual(len(evolved), 1)  # hof_inject=1
+        hof = self._meta(epoch_id, 1, "hof")
+        self.assertEqual(hof["injected"], evolved)
+        # The Nash weights were recomputed over the (now 3-deck) gauntlet.
+        self.assertAlmostEqual(
+            sum(hof["nash"].values()), 1.0, places=6)
+
+
+class TestSpecRacing(SpecFixture):
+    def test_stage1_gate_culls_losing_offspring(self):
+        # Gen-0 seeds win and seed a high-F archive; gen-1 offspring lose their
+        # stage-1 games, so the UCB gate refuses to spend racing games on them.
+        epoch_id = self.state.create_epoch(
+            self.spec_config(max_generations=2))["epoch_id"]
+        drain_epoch(self.state, winner=lambda cand: cand.startswith("g0"))
+        self.assertEqual(
+            self._count("SELECT COUNT(*) FROM work_units "
+                        "WHERE epoch_id=? AND generation=1 AND stage=1", epoch_id), 8)
+        self.assertEqual(
+            self._count("SELECT COUNT(*) FROM work_units "
+                        "WHERE epoch_id=? AND generation=1 AND stage=2", epoch_id), 0)
+        self.assertEqual(
+            self.state.conn.execute(
+                "SELECT status FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()[0],
+            "complete")
+
+    def test_stage2_racing_runs_increments_and_settles(self):
+        # Everyone wins: gen-1 survivors race in race_step increments until
+        # their budget (empty-cell or max_games) is spent, then the generation
+        # settles. Exact unit counts depend on which cells the offspring land
+        # in, so assert the structural invariants.
+        epoch_id = self.state.create_epoch(
+            self.spec_config(max_generations=2))["epoch_id"]
+        drain_epoch(self.state)
+        # Stage 1: 2 candidates x 2 opps x 2 games.
+        self.assertEqual(
+            self._count("SELECT COUNT(*) FROM work_units "
+                        "WHERE epoch_id=? AND generation=1 AND stage=1", epoch_id), 8)
+        # Stage 2 ran at least one increment (2 cands x 2 opps x 2 games) and
+        # never exceeds the per-child cap (12 games x 2 cands).
+        stage2 = self._count("SELECT COUNT(*) FROM work_units "
+                             "WHERE epoch_id=? AND generation=1 AND stage=2", epoch_id)
+        self.assertGreaterEqual(stage2, 8)
+        self.assertLessEqual(stage2, 24)
+        # Per-candidate game counts respect the racing budgets.
+        for (cand,) in self.state.conn.execute(
+                "SELECT DISTINCT candidate FROM work_units "
+                "WHERE epoch_id=? AND generation=1 AND stage IN (1,2)",
+                (epoch_id,)).fetchall():
+            games = self._count(
+                "SELECT COUNT(*) FROM work_units WHERE epoch_id=? AND generation=1 "
+                "AND candidate=? AND state='done'", epoch_id, cand)
+            self.assertLessEqual(games, 12)
+        self.assertEqual(self._phase(epoch_id, 1), "done")
+        self.assertEqual(
+            self.state.conn.execute(
+                "SELECT status FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()[0],
+            "complete")
+
+    def test_culled_racers_are_marked_incomplete(self):
+        # A fully occupied archive (16 seeds on a 2x2 grid) forces every gen-1
+        # candidate onto the max_games budget. Gen-1 offspring win stage 1 but
+        # lose every racing increment, so the checkpoint culls them mid-race:
+        # their game count falls short of the budget and they are recorded
+        # incomplete, which also keeps them out of the archive.
+        from test_distributed import fake_row
+        epoch_id = self.state.create_epoch(self.spec_config(
+            max_generations=2, spec_over={
+                "grid": [2, 2], "num_seeds": 16, "max_games": 40}))["epoch_id"]
+
+        def want_win(cand, game_id):
+            # game_id: e{e}-g{gen}-{cand}-r{pi}-{g}; stage-1 games are g<2.
+            g = int(game_id.rsplit("-", 1)[1])
+            return g < 2 if cand.startswith("g1") else True
+
+        while True:
+            units = self.state.conn.execute(
+                "SELECT game_id, candidate, deck_a_json, deck_b_json, seed "
+                "FROM work_units WHERE state='pending'").fetchall()
+            if not units:
+                break
+            for game_id, cand, da, db_, seed in units:
+                unit = {"game_id": game_id, "seed": seed,
+                        "deck_a": json.loads(da), "deck_b": json.loads(db_)}
+                win = want_win(cand, game_id)
+                seat = 0 if win else 1
+                if unit["deck_a"]["name"] != cand:
+                    seat = 1 - seat
+                self.state.submit_result(game_id, "drainer", fake_row(unit, seat))
+        self.assertEqual(
+            self.state.conn.execute(
+                "SELECT status FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()[0],
+            "complete")
+        # The archive filled all 4 cells at gen 0 -> gen-1 targets are the
+        # max_games budget (40 // 2 per opp x 2 opps = 40 games).
+        race = self._meta(epoch_id, 1, "race")
+        self.assertTrue(race)
+        for name, target in race["targets"].items():
+            self.assertEqual(target, 40)
+        rows = self.state.conn.execute(
+            """SELECT c.name, c.incomplete FROM candidates c
+               JOIN generations g ON g.gen_id=c.gen_id
+               WHERE g.run_id=(SELECT run_id FROM epochs WHERE epoch_id=?)
+                 AND g.idx=1""", (epoch_id,)).fetchall()
+        self.assertTrue(rows)
+        culled = 0
+        for name, incomplete in rows:
+            games = self._count(
+                "SELECT COUNT(*) FROM work_units WHERE epoch_id=? AND generation=1 "
+                "AND candidate=? AND state='done'", epoch_id, name)
+            self.assertEqual(int(incomplete), 1 if games < 40 else 0)
+            if games < 40:
+                culled += 1
+        self.assertGreater(culled, 0)  # the checkpoint cull actually fired
+
+
+class TestSpecTopK(SpecFixture):
+    def test_topk_is_diversity_preserving(self):
+        import deck_ga
+        config = self.spec_config()
+        # 12 individuals spread over distinct behavioural points; top-K=4 must
+        # return 4 from distinct cells rather than 4 clones of one region.
+        inds = []
+        for i in range(12):
+            spell = f"PoolR{1 + (i % 4)}" if i % 3 else "Lightning Bolt"
+            counts = {spell: 4, "Mountain": 20, "Forest": 36}
+            inds.append(deck_ga.Individual(deck_ga.DeckState(counts, 60, 0.4)))
+        out = self.state._spec_topk(inds, 4, config)
+        self.assertEqual(len(out), 4)
+        # With few distinct points the round-robin still fills K deterministically.
+        out2 = self.state._spec_topk(inds, 20, config)
+        self.assertEqual(len(out2), 12)
+        # Deterministic: same input order -> same output.
+        out3 = self.state._spec_topk(inds, 4, config)
+        self.assertEqual([id(x) for x in out], [id(x) for x in out3])
+
+    def test_spec_requires_mesb_lexicase(self):
+        from c2_core import C2Error
+        config = self.spec_config(breed_strategy="elites-plus-crossover")
+        with self.assertRaises(C2Error):
+            config.validate()
+
+
+class TestSpecHTTP(_ServerFixture, unittest.TestCase):
+    """The live server accepts a spec epoch over POST and plans gen 0."""
+
+    def test_post_spec_epoch_enqueues_gen0(self):
+        status, created = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "breed_strategy": "mesb-lexicase", "seed_strategy": "tiers",
+            "population": 2, "games_per_matchup": 4, "max_generations": 2,
+            "name": "http-spec",
+            "spec": {"num_seeds": 4, "seed_race_after": 2, "seed_games": 8,
+                     "stage1_games": 4, "gauntlet_size": 2},
+        })
+        self.assertEqual(status, 200)
+        epoch_id = created["epoch_id"]
+        status, epoch = self._get(f"/api/epochs/{epoch_id}")
+        self.assertEqual(status, 200)
+        self.assertEqual(epoch["current_generation"], 0)
+        # 4 seeds: 2 full (4/opp x 2 opps = 8 games) + 2 stage-1 (2/opp x 2 = 4).
+        self.assertEqual(epoch["queue"].get("pending"), 24)
+
+    def test_post_spec_with_funnel_rejected(self):
+        status, body = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "breed_strategy": "mesb-lexicase", "funnel": {}, "spec": {},
+        })
+        self.assertEqual(status, 400)
+        self.assertIn("mutually exclusive", body["error"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -216,6 +216,10 @@ def epoch_detail(state, epoch_id: int) -> dict:
         bounds_rows = _rows(state.conn, "SELECT value FROM meta WHERE key=?",
                             (f"archive_bounds_{epoch_id}",))
         bounds = json.loads(bounds_rows[0]["value"]) if bounds_rows else None
+        gauntlet_row = _rows(state.conn, "SELECT state_json FROM gauntlet_state "
+                                         "WHERE epoch_id=?", (epoch_id,))
+        gauntlet = (json.loads(gauntlet_row[0]["state_json"]) if gauntlet_row
+                    else None)
         pool_files = json.loads(e["pool_json"])
         seed_files = json.loads(e["seed_decks_json"])
         cfg = json.loads(e["config_json"])
@@ -227,9 +231,10 @@ def epoch_detail(state, epoch_id: int) -> dict:
              for k in ("pending", "assigned", "done", "failed")}
         total = sum(u.values())
         cs = cand_stats.get(g["gen_id"], {})
+        # Stages 3/4 are the spec-mode Hall-of-Fame maintenance games.
         stages = {str(s): {k: stage_counts.get((idx, s, k), 0)
                            for k in ("pending", "assigned", "done", "failed")}
-                  for s in (1, 2)}
+                  for s in (1, 2, 3, 4)}
         generations.append({
             "idx": idx, "gen_id": g["gen_id"], "units": u, "total_units": total,
             "candidates": cs.get("n", 0), "best": cs.get("best"), "mean": cs.get("mean"),
@@ -302,6 +307,7 @@ def epoch_detail(state, epoch_id: int) -> dict:
         "problem_units": problem,
         "seed_decklists": seed_decklists,
         "pool_decklists": pool_decklists,
+        "gauntlet": gauntlet,
         "archive": {
             "grid_shape": cfg.get("archive_grid") or [10, 10],
             "x_bounds": bounds["x"] if bounds else None,
