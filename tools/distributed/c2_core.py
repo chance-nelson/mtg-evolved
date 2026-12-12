@@ -146,6 +146,7 @@ class EpochConfig:
     fitness_lambda: float = 0.35       # consistency penalty (PLAN.md §3.2)
     lexicase_epsilon: float = 0.04     # ε-lexicase band (PLAN.md §1.2)
     archive_grid: list = field(default_factory=lambda: [10, 10])
+    boundary_recalibrate_every: int = 1  # recalibrate MESB boundaries every K gens (PLAN.md §3.3)
     name: str | None = None
 
     def validate(self) -> None:
@@ -171,6 +172,8 @@ class EpochConfig:
             raise C2Error("seed_strategy must be 'files' or 'tiers'")
         if not isinstance(self.archive_grid, list) or len(self.archive_grid) != 2:
             raise C2Error("archive_grid must be a [x, y] pair")
+        if self.boundary_recalibrate_every < 1:
+            raise C2Error("boundary_recalibrate_every must be >= 1")
         if self.funnel is not None:
             if not isinstance(self.funnel, dict):
                 raise C2Error("funnel must be a JSON object or null")
@@ -1129,7 +1132,7 @@ class C2State:
             for name in names:
                 db.record_evaluation(name_to_cand[name], stats[name])
             if new_pipeline:
-                self._store_pipeline_eval(db, epoch_id, config, gen_id, name_to_cand, stats)
+                self._store_pipeline_eval(db, epoch_id, config, gen_id, gen, name_to_cand, stats)
             ranked = sorted(names, key=lambda n: (-stats[n]["fitness"], n))
             db.set_gen_best(gen_id, name_to_cand[ranked[0]])
 
@@ -1170,7 +1173,7 @@ class C2State:
             self.advance_generation(epoch_id)
 
     def _store_pipeline_eval(self, db, epoch_id: int, config: EpochConfig, gen_id: int,
-                             name_to_cand: dict, stats: dict) -> None:
+                             gen: int, name_to_cand: dict, stats: dict) -> None:
         """Persist the detailed fitness fields (PLAN.md §3.2) and update the
         MESB archive with this generation's fully evaluated candidates. Only a
         strictly higher F replaces a cell's incumbent, so the archive is the
@@ -1188,8 +1191,13 @@ class C2State:
         complete = [n for n in stats if not stats[n]["incomplete"]
                     and name_to_cand.get(n) is not None]
         if complete:
-            archive.recalibrate(
-                [(stats[n]["behavior_x"], stats[n]["behavior_y"]) for n in complete])
+            # Recalibrate the sliding cell boundaries on a schedule (PLAN.md
+            # §3.3): every boundary_recalibrate_every generations. Gen 0 always
+            # recalibrates (0 % K == 0) to set the initial boundaries; in between,
+            # candidates are binned with the standing boundaries for stability.
+            if gen % config.boundary_recalibrate_every == 0:
+                archive.recalibrate(
+                    [(stats[n]["behavior_x"], stats[n]["behavior_y"]) for n in complete])
             for n in complete:
                 cell = archive.locate_cell(stats[n]["behavior_x"], stats[n]["behavior_y"])
                 if cell is None:

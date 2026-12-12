@@ -532,6 +532,9 @@ class TestEpochFlow(CoreFixture):
         write_dck(bad, "bad", {"Black Lotus": 4, "Mountain": 56})
         with self.assertRaises(C2Error):
             self.state.create_epoch(self.small_config(seed_decks=[str(bad)]))
+        # boundary_recalibrate_every must be a positive generation interval.
+        with self.assertRaises(C2Error):
+            self.state.create_epoch(self.small_config(boundary_recalibrate_every=0))
 
 
 class _ServerFixture:
@@ -724,7 +727,8 @@ class TestServerHTTP(_ServerFixture, unittest.TestCase):
             "breed_strategy": "mesb-lexicase", "seed_strategy": "files",
             "funnel": {"stage1_games_per_opp": 1},
             "archive_grid": [5, 5], "fitness_lambda": 0.5,
-            "lexicase_epsilon": 0.05, "name": "pipeline-epoch",
+            "lexicase_epsilon": 0.05, "boundary_recalibrate_every": 3,
+            "name": "pipeline-epoch",
         })
         self.assertEqual(status, 200, created)
         epoch_id = created["epoch_id"]
@@ -737,6 +741,7 @@ class TestServerHTTP(_ServerFixture, unittest.TestCase):
         self.assertEqual(cfg["archive_grid"], [5, 5])
         self.assertEqual(cfg["fitness_lambda"], 0.5)
         self.assertEqual(cfg["lexicase_epsilon"], 0.05)
+        self.assertEqual(cfg["boundary_recalibrate_every"], 3)
         # Cleanup: drop this epoch's pending units so they don't leak into
         # other tests sharing the server fixture's queue.
         status, _ = self._post(f"/api/epochs/{epoch_id}/stop")
@@ -1014,6 +1019,41 @@ class TestNewPipeline(CoreFixture):
         self.assertEqual(self.state._stage2_games_per_opp(config), 3)
         self.assertEqual(self.state._ucb_confidence(config), 0.95)
         self.assertEqual(self.state._castability_min(config), 0.85)
+
+    def test_boundary_recalibrate_every_gates_recalibration(self):
+        # The MESB cell boundaries are recalibrated on a schedule (PLAN.md §3.3):
+        # boundary_recalibrate_every=1 recalibrates every generation, =2 only the
+        # even ones. A spy on MESBArchive.recalibrate counts the calls across a
+        # two-generation epoch to pin the gating directly.
+        import deck_ga
+        calls: list[int] = []
+        orig = deck_ga.MESBArchive.recalibrate
+
+        def spy(archive, points):
+            calls.append(len(points))
+            return orig(archive, points)
+
+        deck_ga.MESBArchive.recalibrate = spy
+        try:
+            for k, expected in ((1, 2), (2, 1)):
+                calls.clear()
+                config = self.small_config(breed_strategy="mesb-lexicase",
+                                           seed_strategy="files", max_generations=2,
+                                           population=2, games_per_matchup=4,
+                                           boundary_recalibrate_every=k)
+                epoch_id = self.state.create_epoch(config)["epoch_id"]
+                drain_epoch(self.state)
+                self.assertEqual(
+                    self.state.conn.execute(
+                        "SELECT status FROM epochs WHERE epoch_id=?",
+                        (epoch_id,)).fetchone()[0], "complete")
+                # One recalibrate per generation that hits the schedule.
+                self.assertEqual(len(calls), expected, f"K={k}")
+                self.assertGreaterEqual(
+                    self._count("SELECT COUNT(*) FROM archive_members WHERE epoch_id=?",
+                                epoch_id), 1)
+        finally:
+            deck_ga.MESBArchive.recalibrate = orig
 
     def test_admin_epoch_detail_exposes_archive_and_funnel(self):
         import admin_api
