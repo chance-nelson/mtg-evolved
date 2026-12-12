@@ -637,6 +637,35 @@ class TestServerHTTP(_ServerFixture, unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("bogus", body["error"])
 
+    def test_request_connection_reset_raises_client_error(self):
+        # A server that resets the connection mid-response (like the C2
+        # restarting under a worker) must surface as a ClientError the main
+        # loop can retry — not kill the worker with a bare ConnectionResetError.
+        import socket
+        import struct
+        from client import ClientError, GameClient
+        srv = socket.socket()
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+
+        def _reset():
+            conn, _ = srv.accept()
+            # SO_LINGER with a zero timeout makes close() send an RST.
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                            struct.pack("ii", 1, 0))
+            conn.close()
+
+        t = threading.Thread(target=_reset)
+        t.start()
+        client = GameClient(f"http://127.0.0.1:{srv.getsockname()[1]}", "rst-test",
+                            work_dir=self.tmp / "rst-client", verbose=False)
+        try:
+            with self.assertRaises(ClientError):
+                client._request("/api/health")
+        finally:
+            t.join(timeout=5)
+            srv.close()
+
     def test_full_http_cycle_with_dry_run_client(self):
         status, created = self._post("/api/epochs", {
             "seed_decks": self.seeds, "pool": self.pool,

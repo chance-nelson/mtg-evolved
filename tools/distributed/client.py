@@ -102,6 +102,11 @@ class GameClient:
             raise ClientError(f"{path} -> HTTP {exc.code}: {detail}") from exc
         except urllib.error.URLError as exc:
             raise ClientError(f"{path} -> {exc.reason}") from exc
+        except OSError as exc:
+            # A connection reset mid-response (e.g. the C2 restarting under us)
+            # surfaces as a bare socket error, not a URLError — without this
+            # the worker dies instead of retrying the cycle.
+            raise ClientError(f"{path} -> {exc}") from exc
 
     def log(self, msg: str) -> None:
         if self.verbose:
