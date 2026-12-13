@@ -32,12 +32,18 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import secrets
 import sqlite3
 import sys
 import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+
+# Game action streams (jsonl) are stored as files under data_dir/streams/, not
+# in the DB. Uploads above the cap are skipped (the result is still accepted).
+STREAM_MAX_BYTES = 5 * 1024 * 1024
+_GAME_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 from pathlib import Path
 
 import numpy as np
@@ -837,6 +843,10 @@ class C2State:
     def submit_result(self, game_id: str, client_id: str, row: str,
                       metadata: dict | None = None) -> dict:
         """Record one finished game. Returns {"accepted": bool, "reason": ...}."""
+        metadata = dict(metadata or {})
+        # The jsonl action stream rides in metadata; it is persisted as a file
+        # (data_dir/streams/) and stripped before the DB row is written.
+        stream = metadata.pop("stream", None)
         with self._lock:
             unit = self.conn.execute(
                 "SELECT work_id, epoch_id, state, candidate, opp_name, seed, key_id "
@@ -861,12 +871,14 @@ class C2State:
             self.conn.execute(
                 """UPDATE work_units SET state='done', completed_at=?, row_text=?,
                    metadata_json=?, client_id=?, error=NULL WHERE work_id=?""",
-                (deck_ga_db._now(), row, json.dumps(metadata or {}), client_id, work_id),
+                (deck_ga_db._now(), row, json.dumps(metadata), client_id, work_id),
             )
             if unit_key_id is not None:
                 # Attribute the finished game to the key that leased the unit.
                 self._bump_key_stat(unit_key_id, client_id, "games_done")
             self.conn.commit()
+            if isinstance(stream, str) and stream:
+                self._store_stream(game_id, stream)
             self._ingest_game(epoch_id, row)
             self.check_generations(epoch_id)
         return {"accepted": True, "reason": "ok"}
@@ -898,6 +910,45 @@ class C2State:
             db.add_games(gen_id, [row], cands, pool_files)
         finally:
             db.close()
+
+    # -- game action streams ---------------------------------------------------
+
+    def known_game(self, game_id: str) -> bool:
+        """True if game_id is a real work unit — the match-view API uses this to
+        tell 'no such game' from 'stream not stored'."""
+        if not _GAME_ID_RE.fullmatch(game_id or ""):
+            return False
+        with self._lock:
+            return self.conn.execute(
+                "SELECT 1 FROM work_units WHERE game_id=?", (game_id,),
+            ).fetchone() is not None
+
+    def game_stream_file(self, game_id: str) -> Path | None:
+        """Path to a game's stored jsonl action stream, or None if not stored.
+        Callers should check known_game() first for a precise error."""
+        if not _GAME_ID_RE.fullmatch(game_id or ""):
+            return None
+        p = self.data_dir / "streams" / f"{game_id}.jsonl"
+        return p if p.is_file() else None
+
+    def _store_stream(self, game_id: str, text: str) -> None:
+        """Persist a game's action stream under data_dir/streams/. Best effort:
+        never fails the submit that carries it (the result is already committed)."""
+        try:
+            if not _GAME_ID_RE.fullmatch(game_id or ""):
+                return
+            data = text.encode("utf-8")
+            if len(data) > STREAM_MAX_BYTES:
+                print(f"[c2] stream for {game_id} too large ({len(data)} bytes) — skipped",
+                      flush=True)
+                return
+            sdir = self.data_dir / "streams"
+            sdir.mkdir(parents=True, exist_ok=True)
+            tmp = sdir / f"{game_id}.jsonl.tmp"
+            tmp.write_bytes(data)
+            tmp.replace(sdir / f"{game_id}.jsonl")
+        except OSError as exc:
+            print(f"[c2] stream store failed for {game_id}: {exc}", flush=True)
 
     # -- epochs -------------------------------------------------------------------
 

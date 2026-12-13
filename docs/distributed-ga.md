@@ -175,8 +175,21 @@ What it shows:
   full per-game record (opponent, seed, seat, outcome, turns, actions,
   duration, illegal actions, draw reasons/exceptions), and clickable
   ancestor/children chips to walk the family in either direction.
+- **Match view** — per-game record rows carrying an uploaded action stream
+  are clickable (▶): the game replays as a **semi-animated play-by-play** of
+  the engine's jsonl event log — turn/phase banner, the acting bot and its
+  action, both players' life (flashing on change), hand and battlefield as
+  named card chips (tapped/counter state, cards animating into zones), GY /
+  library / exile counts, a notable-event feed (damage, draws, decisions with
+  the bot's prompt and choice), a clickable turn timeline, and
+  play/pause/step/speed/seek controls with keyboard shortcuts. Workers
+  upload each finished game's stream with its result (≤5 MB; bigger or older
+  games simply have no ▶); the server stores streams as files under
+  `data_dir/streams/` and serves them via the token-guarded stream endpoint.
+  Streams of games killed mid-write may end truncated — the parser skips
+  malformed lines and says so instead of failing.
 
-The panel is read-only. Its data comes from four token-guarded endpoints
+The panel is read-only. Its data comes from five token-guarded endpoints
 (queries in `tools/distributed/admin_api.py`):
 
 | Endpoint | Returns |
@@ -185,6 +198,7 @@ The panel is read-only. Its data comes from four token-guarded endpoints
 | `GET /admin/api/epoch/<id>` | config, per-generation progress + fitness, champions |
 | `GET /admin/api/run/<run_id>/lineage` | every candidate with parent links |
 | `GET /admin/api/candidate/<cand_id>` | decklist, per-game record, ancestors, children |
+| `GET /admin/api/game/<game_id>/stream` | the game's raw jsonl action stream (ndjson) |
 
 ## Reliability model
 

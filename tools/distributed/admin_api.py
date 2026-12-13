@@ -395,10 +395,21 @@ def candidate(state, cand_id: int) -> dict:
                          "WHERE cand_id=? ORDER BY is_land DESC, count DESC, card_name",
                          (cand_id,))
         games = _rows(state.conn,
-                      """SELECT opp_name, seed, game_index, seat, outcome, winner_bot,
-                                turns, actions, duration_ms, completed, illegal_count,
-                                draw_reason, exception, salvaged
-                         FROM games WHERE cand_id=? ORDER BY game_index, opp_name""",
+                      """SELECT g.opp_name, g.seed, g.game_index, g.seat, g.outcome,
+                                g.winner_bot, g.turns, g.actions, g.duration_ms,
+                                g.completed, g.illegal_count, g.draw_reason,
+                                g.exception, g.salvaged,
+                                (SELECT wu.game_id
+                                   FROM work_units wu
+                                   JOIN epochs e ON e.epoch_id = wu.epoch_id
+                                  WHERE e.run_id = g.run_id
+                                    AND wu.candidate = (SELECT c2.name FROM candidates c2
+                                                         WHERE c2.cand_id = g.cand_id)
+                                    AND wu.opp_name = g.opp_name
+                                    AND wu.seed = g.seed
+                                  LIMIT 1) AS unit_game_id
+                           FROM games g
+                          WHERE g.cand_id=? ORDER BY g.game_index, g.opp_name""",
                       (cand_id,))
         meta = _rows(state.conn,
                      "SELECT total_cards, lands, deck_file FROM candidates WHERE cand_id=?",
@@ -406,6 +417,13 @@ def candidate(state, cand_id: int) -> dict:
         pool_json = _rows(state.conn,
                           "SELECT pool_json FROM epochs WHERE run_id=? LIMIT 1",
                           (run_id,))
+    # Match-view links: which work unit (if any) played this game, and whether
+    # its jsonl action stream was uploaded. Filesystem checks stay outside the
+    # DB lock; a missing stream file simply means the row isn't watchable yet.
+    streams_dir = state.data_dir / "streams"
+    for g in games:
+        g["has_stream"] = bool(g.get("unit_game_id")) and \
+            (streams_dir / f"{g['unit_game_id']}.jsonl").is_file()
     # Ancestors: BFS up the parent links (visited guards against data errors).
     ancestors, queue_, seen = [], [me["name"]], {me["name"]}
     while queue_:

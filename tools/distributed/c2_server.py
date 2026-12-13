@@ -34,6 +34,9 @@ Endpoints (all JSON):
                                             progress + fitness, champion track
   GET  /admin/api/run/<run_id>/lineage   -> every candidate with parent links
   GET  /admin/api/candidate/<cand_id>    -> decklist, per-game record, family
+  GET  /admin/api/game/<game_id>/stream  -> the game's jsonl action stream
+         (raw ndjson; 404 when the game is unknown or its stream was not
+         uploaded — the panel's match view replays these)
   GET  /admin/api/leaderboard            -> {leaderboard: [...]}  (per-key
          contribution stats, ranked, each with its workers nested)
 
@@ -124,6 +127,14 @@ class Handler(BaseHTTPRequestHandler):
         body = html.encode()
         self.send_response(code)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_text(self, code: int, text: str, ctype: str) -> None:
+        body = text.encode()
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -247,6 +258,25 @@ class Handler(BaseHTTPRequestHandler):
                 self._guarded(lambda i=int(ident):
                               self._send(200, admin_api.candidate(self.state, i)))
                 return
+        if path.startswith("/admin/api/game/") and path.endswith("/stream"):
+            game_id = path[len("/admin/api/game/"):-len("/stream")]
+            def _stream(gid=game_id):
+                if not self.state.known_game(gid):
+                    self._send(404, {"error": f"no such game {gid!r}"})
+                    return
+                p = self.state.game_stream_file(gid)
+                if p is None:
+                    self._send(404, {"error": "stream not available for this game"})
+                    return
+                try:
+                    data = p.read_bytes()
+                except OSError:
+                    self._send(404, {"error": "stream unreadable"})
+                    return
+                self._send_text(200, data.decode("utf-8", "replace"),
+                                "application/x-ndjson; charset=utf-8")
+            self._guarded(_stream)
+            return
         self._guarded(lambda: self._send(404, {"error": f"no route {path}"}))
 
     def do_POST(self):

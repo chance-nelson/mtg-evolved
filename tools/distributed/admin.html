@@ -104,6 +104,56 @@
   details { margin: 8px 0; }
   summary { cursor: pointer; color: var(--accent); }
   details[open] summary { margin-bottom: 6px; }
+  /* -- individual match view -- */
+  #gamestage { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 10px 0; }
+  .playerpanel { background: var(--panel); border: 1px solid var(--border);
+                 border-radius: 8px; padding: 10px; }
+  .playerpanel.cand { border-color: var(--accent); }
+  .pphead { display: flex; justify-content: space-between; align-items: baseline;
+            margin-bottom: 6px; }
+  .ppname { font-weight: bold; }
+  .pplife { font-size: 26px; font-weight: bold; display: inline-block; }
+  .pplife.changed { animation: lifeflash .5s ease; }
+  .pplife.up { color: var(--green); } .pplife.down { color: var(--red); }
+  @keyframes lifeflash { 0% { transform: scale(1); } 30% { transform: scale(1.3); }
+                         100% { transform: scale(1); } }
+  .ppzone { margin: 6px 0; }
+  .zlabel { font-size: 11px; color: var(--muted); text-transform: uppercase;
+            letter-spacing: .5px; }
+  .cards { display: flex; flex-wrap: wrap; gap: 4px; min-height: 24px; margin-top: 3px; }
+  .gcard { background: #21262d; border: 1px solid var(--border); border-radius: 5px;
+           padding: 2px 7px; font-size: 12px; white-space: nowrap; }
+  .gcard.appear { animation: cardin .35s ease; }
+  @keyframes cardin { from { opacity: 0; transform: translateY(6px) scale(.9); }
+                      to { opacity: 1; transform: none; } }
+  .gcard.tapped { opacity: .55; filter: grayscale(.5); }
+  .gcard .tapmark { font-style: normal; color: var(--amber); }
+  .gcard .ctr { font-style: normal; color: var(--green); margin-left: 3px; }
+  .ppcounts { font-size: 12px; margin-top: 6px; }
+  .turnbanner { font-size: 13px; color: var(--muted); margin-bottom: 4px; }
+  .actionline { font-size: 17px; font-weight: bold; margin: 4px 0 8px;
+                animation: slidein .3s ease; }
+  @keyframes slidein { from { opacity: 0; transform: translateX(-10px); }
+                       to { opacity: 1; transform: none; } }
+  .eventfeed { font-size: 13px; line-height: 1.5; }
+  .eventfeed div { padding: 1px 0; }
+  .eventfeed .turnmark { color: var(--accent); font-weight: bold; margin-top: 4px; }
+  .eventfeed .decision { color: var(--amber); }
+  .eventfeed .enter { color: var(--green); }
+  .eventfeed .loss { color: var(--red); }
+  .eventfeed .gain { color: var(--green); }
+  .turnstrip { display: flex; gap: 2px; margin-bottom: 8px; height: 18px; }
+  .turnseg { background: #21262d; border: 1px solid var(--border); border-radius: 3px;
+             min-width: 6px; cursor: pointer; position: relative; }
+  .turnseg:hover { background: #30363d; }
+  .turnseg.cur { background: var(--accent); border-color: var(--accent); }
+  .turnseg .tnum { position: absolute; inset: 0; text-align: center; font-size: 10px;
+                   line-height: 16px; color: var(--text); pointer-events: none; }
+  .controls { display: flex; align-items: center; gap: 6px; }
+  .controls button { min-width: 34px; }
+  .controls select { background: #21262d; color: var(--text); border: 1px solid var(--border);
+                     border-radius: 5px; padding: 4px; }
+  .controls input[type=range] { accent-color: var(--accent); }
 </style>
 </head>
 <body>
@@ -140,9 +190,10 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 let TOKEN = sessionStorage.getItem("c2-token") || "";
-let VIEW = null;            // {kind:"overview"} | {kind:"epoch", id} | {kind:"lineage", runId, name}
+let VIEW = null;            // {kind:"overview"} | {kind:"epoch", id} | {kind:"lineage", runId, name} | {kind:"game", gameId}
 let AUTO_TIMER = null;
 let IS_ADMIN = false;       // server token vs read-only api-key login
+let DRAWER_CTX = null;      // candidate context of the open drawer (match view uses it)
 
 // Apply the credential tier from /admin/api/session: api-key logins get the
 // panel read-only — the API-keys section (view + controls) is server-token only.
@@ -972,10 +1023,488 @@ async function openLineage(runId, name) {
   } catch (e) { $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`; }
 }
 // ---------- candidate drawer ----------
+// ---------- individual match view ----------
+// Click a game in the candidate drawer -> a play-by-play replay of the
+// engine's jsonl action stream. The stream is event-sourced (meta / setup /
+// action / end records); parseGameStream rebuilds the state after every step
+// (life, hand, battlefield, GY/library/exile counts) from the events, so
+// playback is just walking precomputed snapshots. Rendering is semi-animated:
+// auto-advance at a chosen speed, cards fade into zones, life flashes on
+// change. Parsing is pure — testable offline against real streams.
+let GAME = null;            // {gameId, g, i, playing, speed, timer, prevLife, prevIds}
+const GAME_BASE_MS = 1100;  // one step at 1x
+
+async function apiText(path) {
+  const r = await fetch(path, { headers: TOKEN ? { "X-C2-Token": TOKEN } : {} });
+  if (r.status === 401) { showLogin("token rejected"); throw new Error("401"); }
+  if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error(e.error || r.status); }
+  return r.text();
+}
+
+function parseGameStream(text) {
+  const recs = [];
+  let badLines = 0;
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    // Streams of games killed mid-write can end with a truncated line; skip
+    // whatever doesn't parse rather than losing the whole replay.
+    try { recs.push(JSON.parse(line)); } catch (e) { badLines++; }
+  }
+  const meta = recs.find((r) => r.type === "meta") || {};
+  const end = recs.find((r) => r.type === "end") || null;
+  const seats = { e0: meta.seat0 || {}, e1: meta.seat1 || {} };
+  const life = { e0: 20, e1: 20 };
+  const ent = new Map();       // entityId -> {id, name, owner, zone, tapped, counters}
+  const leftLib = { e0: new Set(), e1: new Set() };
+
+  const ensure = (id, name, owner, zone) => {
+    let e = ent.get(id);
+    if (!e) {
+      e = { id, name: name || "?", owner: owner || "?", zone, tapped: false, counters: {} };
+      ent.set(id, e);
+    }
+    if (name && e.name === "?") e.name = name;
+    return e;
+  };
+  // Events are applied in stream order. Draws are reported twice (a
+  // CardsDrawnEvent plus per-card ZoneChangeEvents); the entity-id-keyed zone
+  // map makes the double report idempotent.
+  const applyEvents = (events) => {
+    for (const ev of events || []) {
+      switch (ev.type) {
+        case "ZoneChangeEvent": {
+          const e = ensure(ev.entityId, ev.entityName, ev.ownerId, ev.toZone);
+          e.zone = ev.toZone;
+          if (ev.entityName) e.name = ev.entityName;
+          if (ev.ownerId) e.owner = ev.ownerId;
+          if (ev.fromZone === "Library" && leftLib[e.owner]) leftLib[e.owner].add(e.id);
+          if (ev.toZone !== "Battlefield") e.tapped = false;
+          break;
+        }
+        case "CardsDrawnEvent":
+          (ev.cardIds || []).forEach((id, i) => {
+            const e = ensure(id, (ev.cardNames || [])[i], ev.playerId, "Hand");
+            if (e.zone === "Library") e.zone = "Hand";
+            if (leftLib[e.owner]) leftLib[e.owner].add(id);
+          });
+          break;
+        case "CardsMilledEvent":
+          (ev.cardIds || []).forEach((id, i) => {
+            const e = ensure(id, (ev.cardNames || [])[i], (ev.ownerIds || [])[i], "Graveyard");
+            e.zone = "Graveyard";
+            if (leftLib[e.owner]) leftLib[e.owner].add(id);
+          });
+          break;
+        case "CardsDiscardedEvent":
+          (ev.cardIds || []).forEach((id, i) => {
+            const e = ensure(id, (ev.cardNames || [])[i], ev.playerId, "Graveyard");
+            e.zone = "Graveyard";
+          });
+          break;
+        case "TappedEvent": { const e = ent.get(ev.entityId); if (e) e.tapped = true; break; }
+        case "UntappedEvent": { const e = ent.get(ev.entityId); if (e) e.tapped = false; break; }
+        case "PermanentTappedForManaEvent": { const e = ent.get(ev.permanentId); if (e) e.tapped = true; break; }
+        case "LifeChangedEvent": if (life[ev.playerId] != null) life[ev.playerId] = ev.newLife; break;
+        case "CountersAddedEvent": { const e = ent.get(ev.entityId); if (e) e.counters[ev.counterType] = ev.totalCount; break; }
+      }
+    }
+  };
+  const zoneCards = (player, zone) => {
+    const out = [];
+    for (const e of ent.values()) if (e.owner === player && e.zone === zone) out.push(e);
+    return out;
+  };
+  const snap = () => {
+    const libOf = (p) => Math.max((seats[p].size || 0) - leftLib[p].size, 0);
+    return {
+      life: [life.e0, life.e1],
+      hand: { e0: zoneCards("e0", "Hand"), e1: zoneCards("e1", "Hand") },
+      bf: { e0: zoneCards("e0", "Battlefield"), e1: zoneCards("e1", "Battlefield") },
+      gy: { e0: zoneCards("e0", "Graveyard").length, e1: zoneCards("e1", "Graveyard").length },
+      ex: { e0: zoneCards("e0", "Exile").length, e1: zoneCards("e1", "Exile").length },
+      lib: { e0: libOf("e0"), e1: libOf("e1") },
+    };
+  };
+  const steps = [];
+  const setup = recs.find((r) => r.type === "setup");
+  if (setup) {
+    applyEvents(setup.events);
+    steps.push({ seq: 0, turn: 0, step: "SETUP", seat: null, bot: null, action: null,
+                 decision: null, response: null, error: null, events: [], state: snap(),
+                 setup: true });
+  }
+  for (const r of recs) {
+    if (r.type !== "action") continue;
+    applyEvents(r.events);
+    steps.push({ seq: r.seq, turn: r.turn, step: r.step, seat: r.seat, bot: r.bot,
+                 action: r.action || null, decision: r.decision || null,
+                 response: r.response || null, error: r.error || null,
+                 events: r.events || [], state: snap() });
+  }
+  const names = {};
+  for (const e of ent.values()) names[e.id] = e.name;
+  return { meta, end, seats, steps, names, badLines };
+}
+
+function gameActionLine(st) {
+  if (st.setup) return "Opening hands — 7 cards each";
+  const nm = (id) => (id && GAME.g.names[id]) || id || "?";
+  const a = st.action;
+  if (!a) {
+    if (st.decision) return `${st.bot || "?"} answers a decision (${st.decision.type || ""})`;
+    return "—";
+  }
+  const who = st.bot || a.playerId || "?";
+  switch (a.type) {
+    case "PassPriority": return `${who} passes`;
+    case "PlayLand": return `${who} plays ${nm(a.cardId)}`;
+    case "CastSpell": {
+      const tgts = (a.targets || [])
+        .map((t) => (typeof t === "string" ? nm(t) : nm(t.entityId || t.targetId || "")))
+        .filter(Boolean);
+      return `${who} casts ${nm(a.cardId)}${tgts.length ? " → " + tgts.join(", ") : ""}`;
+    }
+    case "DeclareAttackers": return `${who} declares attackers`;
+    case "DeclareBlockers": return `${who} declares blockers`;
+    case "ActivateAbility":
+      return `${who} activates an ability of ${nm(a.sourceId || a.permanentId || a.cardId)}`;
+    default:
+      return `${who}: ${String(a.type || "action").replace(/([A-Z])/g, " $1").toLowerCase()}`
+        + (a.cardId ? " — " + nm(a.cardId) : "");
+  }
+}
+
+function gameEventLines(st) {
+  const out = [];
+  const nm = (id) => (id && GAME.g.names[id]) || id || "?";
+  for (const ev of st.events) {
+    switch (ev.type) {
+      case "TurnChangedEvent":
+        out.push({ cls: "turnmark", text: `══ turn ${ev.turnNumber} — ${ev.activePlayerId} ══` });
+        break;
+      case "LifeChangedEvent": {
+        const d = ev.newLife - ev.oldLife;
+        out.push({ cls: d > 0 ? "gain" : "loss",
+                   text: `${ev.playerId} ${d > 0 ? "gains" : "loses"} ${Math.abs(d)} life (${ev.reason || ""})` });
+        break;
+      }
+      case "DamageDealtEvent":
+        out.push({ cls: "loss",
+                   text: `${ev.sourceName || nm(ev.sourceId)} deals ${ev.amount} to ${ev.targetName || nm(ev.targetId)}${ev.isCombatDamage ? " (combat)" : ""}` });
+        break;
+      case "CardsDrawnEvent":
+        out.push({ cls: "", text: `${ev.playerId} draws ${ev.count === 1
+          ? ((ev.cardNames || [])[0] || "a card")
+          : ev.count + " cards" + ((ev.cardNames || []).length ? ": " + ev.cardNames.join(", ") : "")}` });
+        break;
+      case "CardsDiscardedEvent":
+        out.push({ cls: "", text: `${ev.playerId} discards ${(ev.cardNames || []).join(", ") || "?"}${ev.asCyclingCost ? " (cycling)" : ""}` });
+        break;
+      case "CardsMilledEvent":
+        out.push({ cls: "", text: `milled: ${(ev.cardNames || []).join(", ") || "?"}` });
+        break;
+      case "ZoneChangeEvent":
+        if (ev.toZone === "Battlefield") out.push({ cls: "enter", text: `${ev.entityName} → battlefield (${ev.ownerId})` });
+        else if (ev.toZone === "Graveyard") out.push({ cls: "loss", text: `${ev.entityName} → graveyard` });
+        else if (ev.toZone === "Exile") out.push({ cls: "", text: `${ev.entityName} → exile` });
+        else if (ev.toZone === "Hand" && ev.fromZone !== "Library") out.push({ cls: "", text: `${ev.entityName} → hand` });
+        break;
+      case "AttackersDeclaredEvent":
+        if ((ev.attackerNames || []).length)
+          out.push({ cls: "", text: `${ev.attackingPlayerId} attacks with ${ev.attackerNames.join(", ")}` });
+        break;
+      case "BlockersDeclaredEvent": {
+        const bn = ev.blockerNames || (ev.blockers || []).map(nm);
+        if (bn && bn.length)
+          out.push({ cls: "", text: `${ev.blockingPlayerId || ev.playerId || ""} blocks with ${bn.join(", ")}` });
+        break;
+      }
+      case "AbilityResolvedEvent":
+        out.push({ cls: "", text: `${ev.sourceName || nm(ev.sourceId)}: ${ev.description || "ability resolves"}` });
+        break;
+      case "CountersAddedEvent":
+        out.push({ cls: "enter", text: `${ev.entityName} +${ev.amount} ${String(ev.counterType || "").toLowerCase().replace(/_/g, " ")}` });
+        break;
+      case "DecisionRequestedEvent":
+        out.push({ cls: "decision", text: `❓ ${ev.prompt || ev.decisionType || "decision"}` });
+        break;
+      case "PlayerLostEvent":
+        out.push({ cls: "loss", text: `${ev.playerId} loses the game (${ev.reason || ""})` });
+        break;
+      case "GameEndedEvent":
+        out.push({ cls: "turnmark", text: `🏁 game over — winner ${ev.winnerId} (${ev.reason || ""})` });
+        break;
+    }
+  }
+  if (st.response && Array.isArray(st.response.selectedCards) && st.response.selectedCards.length)
+    out.push({ cls: "decision", text: `→ chose ${st.response.selectedCards.map(nm).join(", ")}` });
+  if (st.error)
+    out.push({ cls: "loss", text: `⚠ illegal action: ${String(st.error).slice(0, 120)}` });
+  return out;
+}
+
+async function openGame(gameId) {
+  stopGameplay();
+  VIEW = { kind: "game", gameId };
+  renderSidebar();
+  $("main").innerHTML = `<div class="card muted">Loading game ${esc(gameId)}…</div>`;
+  let text;
+  try {
+    text = await apiText(`/admin/api/game/${encodeURIComponent(gameId)}/stream`);
+  } catch (e) {
+    $("main").innerHTML = `<div class="card"><span class="err">No stream for ${esc(gameId)}: ${esc(e.message)}</span>
+      <div class="muted" style="margin-top:6px">Only games played after the match-view update carry streams
+      (or games backfilled into the server's streams directory).</div>
+      <div style="margin-top:10px"><button onclick="closeGame()">◂ back</button></div></div>`;
+    return;
+  }
+  let g;
+  try { g = parseGameStream(text); }
+  catch (e) {
+    $("main").innerHTML = `<div class="card err">Malformed stream for ${esc(gameId)}: ${esc(e.message)}</div>`;
+    return;
+  }
+  GAME = { gameId, g, i: 0, playing: false, speed: 1, timer: null,
+           prevLife: [20, 20], prevIds: new Set() };
+  renderGameShell();
+  renderStep(0);
+}
+
+function playerPanel(side) {
+  const s = GAME.g.seats[side];
+  const isCand = DRAWER_CTX && DRAWER_CTX.cand && s.bot === DRAWER_CTX.cand;
+  return `<div class="playerpanel ${isCand ? "cand" : ""}">
+    <div class="pphead">
+      <span class="ppname">${esc(s.bot || side)}${isCand ? ' <span class="chip static">candidate</span>' : ""}</span>
+      <span class="pplife" id="life-${side}">20</span>
+    </div>
+    <div class="ppzone"><span class="zlabel">hand · <b id="handn-${side}">0</b></span>
+      <div class="cards" id="hand-${side}"></div></div>
+    <div class="ppzone"><span class="zlabel">battlefield · <b id="bfn-${side}">0</b></span>
+      <div class="cards" id="bf-${side}"></div></div>
+    <div class="ppcounts muted">GY <b id="gy-${side}">0</b> · LIB <b id="lib-${side}">0</b> · EX <b id="ex-${side}">0</b></div>
+  </div>`;
+}
+
+function renderGameShell() {
+  const { g, gameId } = GAME;
+  const s0 = g.seats.e0, s1 = g.seats.e1;
+  const end = g.end;
+  let badge = '<span class="muted">in progress / unknown</span>';
+  if (end) {
+    const winBot = end.winnerSeat === 0 ? s0.bot : end.winnerSeat === 1 ? s1.bot : null;
+    let cls = "draw", label = "draw";
+    if (end.completed === false) {
+      label = end.drawReason ? `draw — ${end.drawReason}` : "incomplete";
+    } else if (winBot) {
+      label = `${winBot} wins`;
+      if (DRAWER_CTX && DRAWER_CTX.cand) {
+        const candWon = winBot === DRAWER_CTX.cand;
+        cls = candWon ? "win" : "loss";
+        if (candWon) label += " · your candidate";
+      } else cls = "win";
+    }
+    badge = `<span class="${cls}">${esc(label)}</span>`
+      + (end.drawReason ? ` <span class="muted">${esc(end.drawReason)}</span>` : "");
+  }
+  $("main").innerHTML = `
+    <div class="card">
+      <h3>Game ${esc(gameId)}
+        <button style="float:right" onclick="closeGame()">✕ close</button>
+        <button style="float:right" onclick="gameSeek(0)">↺ replay</button>
+      </h3>
+      <div class="kv">
+        <span class="k">matchup</span><span>${esc(s0.bot || "?")} (${s0.size ?? "?"}) vs ${esc(s1.bot || "?")} (${s1.size ?? "?"})</span>
+        <span class="k">result</span><span>${badge}</span>
+        <span class="k">seed · agent</span><span class="muted">${g.meta.seed ?? "?"} · ${esc(g.meta.agent || "?")} · maxTurns ${g.meta.maxTurns ?? "?"} · timeout ${g.meta.gameTimeoutSec ?? "?"}s</span>
+        <span class="k">end record</span><span class="muted">${end ? `${end.turns} turns · ${end.actions} actions · life ${Array.isArray(end.life) ? end.life.join("–") : "?"} · hash ${esc(end.actionStreamHash || "?")}` : "—"}</span>
+        ${(g.badLines || !end) ? `<span class="k">log</span><span class="draw">${g.badLines ? `${g.badLines} malformed line(s) skipped` : ""}${g.badLines && !end ? " · " : ""}${!end ? "no end record — stream truncated (game interrupted mid-write)" : ""}</span>` : ""}
+      </div>
+    </div>
+    <div id="gamestage">${playerPanel("e0")}${playerPanel("e1")}</div>
+    <div class="card">
+      <div id="turnbanner" class="turnbanner"></div>
+      <div id="actionline" class="actionline"></div>
+      <div id="eventfeed" class="eventfeed"></div>
+    </div>
+    <div class="card">
+      <div id="turnstrip" class="turnstrip"></div>
+      <div class="controls">
+        <button onclick="gameSeek(0)" title="first (Home)">⏮</button>
+        <button onclick="gameStepBy(-1)" title="back (←)">◀</button>
+        <button id="playbtn" class="primary" onclick="gameTogglePlay()" title="play/pause (space)" style="min-width:44px">▶</button>
+        <button onclick="gameStepBy(1)" title="forward (→)">▶|</button>
+        <button onclick="gameSeek(GAME.g.steps.length - 1)" title="last (End)">⏭</button>
+        <select id="speedsel" onchange="GAME.speed = +this.value" title="playback speed">
+          <option value="0.5">0.5×</option><option value="1" selected>1×</option>
+          <option value="2">2×</option><option value="4">4×</option><option value="8">8×</option>
+        </select>
+        <input type="range" id="seekbar" min="0" max="${Math.max(g.steps.length - 1, 0)}" value="0"
+               oninput="gameSeek(+this.value)" style="flex:1;min-width:120px">
+        <span id="stepdisp" class="muted" style="white-space:nowrap"></span>
+      </div>
+    </div>`;
+  buildTurnStrip();
+}
+
+function buildTurnStrip() {
+  const segs = [];
+  let cur = null;
+  GAME.g.steps.forEach((st, i) => {
+    const t = st.turn || 0;
+    if (!cur || cur.turn !== t) { cur = { turn: t, start: i, count: 0 }; segs.push(cur); }
+    cur.count++;
+  });
+  $("turnstrip").innerHTML = segs.map((s) =>
+    `<div class="turnseg" data-turn="${s.turn}" style="flex:${s.count}"
+        onclick="gameSeek(${s.start})" title="turn ${s.turn} — ${s.count} steps">
+       <span class="tnum">${s.turn || "∅"}</span></div>`).join("");
+}
+
+function highlightTurn(turn) {
+  document.querySelectorAll(".turnseg").forEach((el) => {
+    el.classList.toggle("cur", +el.dataset.turn === (turn || 0));
+  });
+}
+
+function renderCards(el, cards, prevIds, showTap) {
+  el.innerHTML = cards.map((c) => {
+    const cls = ["gcard"];
+    if (!prevIds.has(c.id)) cls.push("appear");
+    if (showTap && c.tapped) cls.push("tapped");
+    const ctr = Object.entries(c.counters || {})
+      .map(([t, n]) => `<i class="ctr" title="${esc(t)}">+${n}</i>`).join("");
+    return `<span class="${cls.join(" ")}" title="${esc(c.name)}">${esc(c.name)}`
+      + (showTap && c.tapped ? ' <i class="tapmark">⟳</i>' : "") + ctr + "</span>";
+  }).join("");
+}
+
+function renderStep(i) {
+  if (!GAME) return;
+  const st = GAME.g.steps[i];
+  if (!st) return;
+  GAME.i = i;
+  const s = st.state;
+  for (const side of ["e0", "e1"]) {
+    const idx = side === "e0" ? 0 : 1;
+    const lifeEl = $(`life-${side}`);
+    if (lifeEl) {
+      const prev = GAME.prevLife[idx];
+      lifeEl.textContent = s.life[idx];
+      if (s.life[idx] !== prev) {
+        lifeEl.classList.remove("changed", "up", "down");
+        void lifeEl.offsetWidth;  // restart the animation
+        lifeEl.classList.add("changed", s.life[idx] > prev ? "up" : "down");
+      }
+    }
+    if ($(`hand-${side}`)) renderCards($(`hand-${side}`), s.hand[side], GAME.prevIds, false);
+    if ($(`bf-${side}`)) renderCards($(`bf-${side}`), s.bf[side], GAME.prevIds, true);
+    if ($(`handn-${side}`)) $(`handn-${side}`).textContent = s.hand[side].length;
+    if ($(`bfn-${side}`)) $(`bfn-${side}`).textContent = s.bf[side].length;
+    if ($(`gy-${side}`)) $(`gy-${side}`).textContent = s.gy[side];
+    if ($(`lib-${side}`)) $(`lib-${side}`).textContent = s.lib[side];
+    if ($(`ex-${side}`)) $(`ex-${side}`).textContent = s.ex[side];
+  }
+  GAME.prevLife = [s.life[0], s.life[1]];
+  const ids = new Set();
+  for (const side of ["e0", "e1"]) {
+    for (const c of s.hand[side].concat(s.bf[side])) ids.add(c.id);
+  }
+  GAME.prevIds = ids;
+  const banner = $("turnbanner");
+  if (banner) banner.textContent = st.setup
+    ? "Setup — opening hands"
+    : `Turn ${st.turn || 0} · ${st.bot || "?"} · ${st.step || ""}`;
+  const al = $("actionline");
+  if (al) {
+    al.textContent = gameActionLine(st);
+    al.style.animation = "none";
+    void al.offsetWidth;
+    al.style.animation = "";
+  }
+  const feed = $("eventfeed");
+  if (feed) {
+    const lines = gameEventLines(st);
+    feed.innerHTML = lines.length
+      ? lines.map((l) => `<div class="${l.cls || ""}">${esc(l.text)}</div>`).join("")
+      : '<div class="muted">—</div>';
+  }
+  const bar = $("seekbar");
+  if (bar) bar.value = i;
+  const disp = $("stepdisp");
+  if (disp) disp.textContent = `step ${i + 1}/${GAME.g.steps.length}`;
+  highlightTurn(st.turn);
+}
+
+function gameTick() {
+  if (!GAME || !GAME.playing || !VIEW || VIEW.kind !== "game") {
+    if (GAME) GAME.playing = false;
+    return;
+  }
+  if (GAME.i >= GAME.g.steps.length - 1) { gamePause(); return; }
+  renderStep(GAME.i + 1);
+  if (GAME.i >= GAME.g.steps.length - 1) { gamePause(); return; }
+  GAME.timer = setTimeout(gameTick, GAME_BASE_MS / GAME.speed);
+}
+
+function gameTogglePlay() {
+  if (!GAME) return;
+  if (GAME.playing) { gamePause(); return; }
+  if (GAME.i >= GAME.g.steps.length - 1) { GAME.prevIds = new Set(); renderStep(0); }
+  GAME.playing = true;
+  const b = $("playbtn");
+  if (b) b.textContent = "⏸";
+  GAME.timer = setTimeout(gameTick, GAME_BASE_MS / GAME.speed);
+}
+
+function gamePause() {
+  if (!GAME) return;
+  GAME.playing = false;
+  clearTimeout(GAME.timer);
+  GAME.timer = null;
+  const b = $("playbtn");
+  if (b) b.textContent = "▶";
+}
+
+function gameSeek(i) {
+  if (!GAME) return;
+  i = Math.max(0, Math.min(i, GAME.g.steps.length - 1));
+  GAME.prevIds = new Set();  // seeking rebuilds the board with entry animations
+  renderStep(i);
+}
+
+function gameStepBy(d) {
+  if (!GAME) return;
+  gamePause();
+  gameSeek(GAME.i + d);
+}
+
+function stopGameplay() {
+  if (GAME) { clearTimeout(GAME.timer); GAME.timer = null; GAME = null; }
+}
+
+function closeGame() {
+  stopGameplay();
+  VIEW = null;
+  openOverview();
+  if (DRAWER_CTX && DRAWER_CTX.candId) openCandidate(DRAWER_CTX.candId);
+}
+
+document.addEventListener("keydown", (ev) => {
+  if (!GAME || !VIEW || VIEW.kind !== "game") return;
+  if (ev.target && /^(INPUT|SELECT|TEXTAREA)$/.test(ev.target.tagName)) return;
+  if (ev.code === "Space") { ev.preventDefault(); gameTogglePlay(); }
+  else if (ev.key === "ArrowLeft") { ev.preventDefault(); gameStepBy(-1); }
+  else if (ev.key === "ArrowRight") { ev.preventDefault(); gameStepBy(1); }
+  else if (ev.key === "Home") { ev.preventDefault(); gameSeek(0); }
+  else if (ev.key === "End") { ev.preventDefault(); gameSeek(GAME.g.steps.length - 1); }
+});
+
 async function openCandidate(candId) {
   try {
     const d = await api(`/admin/api/candidate/${candId}`);
     const c = d.candidate;
+    DRAWER_CTX = { candId: c.cand_id, cand: c.name };
     const nonlands = d.decklist.filter((x) => !x.is_land);
     const lands = d.decklist.filter((x) => x.is_land);
     const outcomes = { win: "win", loss: "loss", draw: "draw" };
@@ -1029,9 +1558,10 @@ async function openCandidate(candId) {
       <div class="card" style="padding:10px">
         <h3>Games (${d.games.length})</h3>
         <div class="scroll"><table>
-          <tr><th>opp</th><th>seed</th><th>seat</th><th>result</th><th>turns</th><th>actions</th><th>time</th><th>illegal</th><th>note</th></tr>
+          <tr><th></th><th>opp</th><th>seed</th><th>seat</th><th>result</th><th>turns</th><th>actions</th><th>time</th><th>illegal</th><th>note</th></tr>
           ${d.games.map((g) => `
-          <tr><td title="${esc(d.pool_names[g.opp_name] || "")}">${esc(g.opp_name)}</td>
+          <tr${g.unit_game_id ? ` data-game="${esc(g.unit_game_id)}" class="clickable" title="▶ watch this game"` : ""}><td>${g.unit_game_id ? "▶" : ""}</td>
+              <td title="${esc(d.pool_names[g.opp_name] || "")}">${esc(g.opp_name)}</td>
               <td class="muted">${g.seed}</td><td>${g.seat}</td>
               <td class="${outcomes[g.outcome] || ""}">${esc(g.outcome || "?")}</td>
               <td class="muted">${g.turns ?? "?"}</td>
@@ -1058,6 +1588,11 @@ function stopAuto() { if (AUTO_TIMER) clearInterval(AUTO_TIMER); }
 
 // ---------- boot ----------
 (async function boot() {
+  // Match view: game rows in the candidate drawer open the play-by-play replay.
+  $("drawer").addEventListener("click", (ev) => {
+    const tr = ev.target.closest("tr[data-game]");
+    if (tr && tr.dataset.game) openGame(tr.dataset.game);
+  });
   if (!TOKEN) { showLogin(""); return; }
   try {
     const ov = await api("/admin/api/overview");

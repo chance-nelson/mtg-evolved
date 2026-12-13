@@ -13,8 +13,9 @@ One client instance owns `capacity` parallel game slots. Each poll cycle:
 3. A background thread heartbeats and renews the lease on the in-flight games
    every lease/3 seconds, so a batch longer than the lease is not requeued.
 4. Parse results.csv, map each row back to its game_id by (bot-name pair,
-   seed), and POST /api/results with metadata (wall time, engine commit).
-   Units whose rows are missing (crash, timeout kill) are simply not
+   seed), and POST /api/results with metadata (wall time, engine commit)
+   plus the game's jsonl action stream (the panel's match view plays these
+   back). Units whose rows are missing (crash, timeout kill) are simply not
    submitted — their leases expire server-side and the work is redone.
 
 `--dry-run` swaps the engine for a deterministic fake: useful for testing the
@@ -47,6 +48,31 @@ RESULT_FIELDS = [
     "turns", "actions", "durationMs", "seat0Life", "seat1Life", "completed",
     "illegalCount", "drawReason", "exception", "actionStreamHash",
 ]
+
+# Per-game jsonl action streams ride along with results so the panel's match
+# view can replay them. Streams above this size are skipped (the result is
+# still submitted) — a normal game logs a few hundred KB.
+STREAM_MAX_BYTES = 5 * 1024 * 1024
+
+
+def attach_streams(results: list[dict], games_dir: Path) -> int:
+    """Attach each finished game's jsonl action stream to its result metadata.
+
+    Missing or oversized files are skipped silently — the result itself is
+    what matters; the stream only powers the panel's match view. Returns the
+    number of streams attached.
+    """
+    attached = 0
+    for r in results:
+        try:
+            f = Path(games_dir) / f"{r['game_id']}.jsonl"
+            if f.is_file() and f.stat().st_size <= STREAM_MAX_BYTES:
+                r["metadata"]["stream"] = f.read_text(encoding="utf-8",
+                                                      errors="replace")
+                attached += 1
+        except OSError:
+            pass
+    return attached
 
 
 class ClientError(Exception):
@@ -178,7 +204,8 @@ class GameClient:
                 self._active_game_ids = []
         wall_ms = int((time.time() - started) * 1000)
 
-        submitted = self._submit(games, rows, wall_ms)
+        submitted = self._submit(games, rows, wall_ms,
+                                 games_dir=batch_dir / "out" / "games")
         self.log(f"submitted {submitted}/{len(games)} results "
                  f"({wall_ms / 1000:.1f}s wall)")
         return submitted
@@ -271,7 +298,8 @@ class GameClient:
             ]))
         return rows
 
-    def _submit(self, games: list[dict], rows: list[str], wall_ms: int) -> int:
+    def _submit(self, games: list[dict], rows: list[str], wall_ms: int,
+                games_dir: Path | None = None) -> int:
         """Map result rows back to game ids by (sorted bot names, seed) and submit."""
         by_key = {
             (tuple(sorted([g["deck_a"]["name"], g["deck_b"]["name"]])), g["seed"]): g["game_id"]
@@ -301,6 +329,10 @@ class GameClient:
             })
         if not results:
             return 0
+        if games_dir is not None:
+            n_str = attach_streams(results, games_dir)
+            if n_str:
+                self.log(f"attached {n_str}/{len(results)} action streams")
         resp = self._request("/api/results", {"client_id": self.client_id,
                                               "results": results}, timeout=120.0)
         for rej in resp.get("rejected", []):
