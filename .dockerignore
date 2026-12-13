@@ -4,6 +4,10 @@
 .git
 .gitignore
 .gitattributes
+# the engine submodule arrives as its own additional build context (see
+# Dockerfile.worker); keep it out of the root context (the C2 image needs it
+# only as a runtime mount, not a build input)
+engine/
 runs/
 vectors
 card_database

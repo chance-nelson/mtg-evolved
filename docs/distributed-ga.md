@@ -33,7 +33,7 @@ also runs bare-metal for development.
 | C2 server | `tools/distributed/c2_server.py` | thin HTTP shell over the core + a tick thread |
 | Client | `tools/distributed/client.py` | poll → batch spec → engine → map rows → submit; heartbeat/lease-renew thread; `--dry-run` fake engine |
 | Docker | `distributed/docker/` | `Dockerfile.c2`, compose stack, `.env.example`, `create-epoch.sh` |
-| Worker image | `distributed/docker/Dockerfile.worker` (engine via additional build context) | pre-built engine (Gradle cache baked in) + python |
+| Worker image | `distributed/docker/Dockerfile.worker` (engine = `engine/` submodule, via additional build context) | pre-built engine (Gradle cache baked in) + python |
 
 The server reuses the local driver's GA machinery by import — `deck_ga.py`
 (card graph, mutator, crossover, repair, fitness) and `deck_ga_db.py` (the
@@ -65,9 +65,10 @@ docker compose exec c2 python3 /app/tools/distributed/../../tools/deck_ga_db.py 
 The C2 server needs read-only mounts of: the vector corpus (`VECTORS_DIR`,
 mutation graph), the Scryfall oracle dump (`ORACLE_FILE`, land
 classification), the deck database (`DECK_DB_DIR`, seed/pool decks) and an
-engine checkout (`ENGINE_DIR`, implemented-card validation). Worker images
-bake the engine in, so workers need no mounts beyond the client script
-(`REPO_DIR/tools/distributed`, bind-mounted read-only).
+engine checkout (`ENGINE_DIR` — defaults to the `engine/` git submodule,
+implemented-card validation). Worker images bake the engine in, so workers
+need no mounts beyond the client script (`REPO_DIR/tools/distributed`,
+bind-mounted read-only).
 
 ## Bare metal (development)
 

@@ -1,0 +1,4 @@
+[submodule "engine"]
+	path = engine
+	url = https://github.com/chance-nelson/argentum-engine.git
+	branch = worktree-ougi-pool-cards

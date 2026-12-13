@@ -7,21 +7,26 @@ Two standard images run the distributed deck-GA stack:
 | `mtg-c2:latest` | `distributed/docker/Dockerfile.c2` | this repo's root | python 3.12 + numpy + ripgrep + git, all server code from `tools/`. State lives in the `/data` volume; inputs are mounted. ~430 MB. |
 | `mtg-worker:latest` | `distributed/docker/Dockerfile.worker` | this repo's root; the **engine checkout** arrives as an additional build context | temurin JDK 25 + python 3, the engine copied to `/engine` with the AI test classes **pre-built** (`:ai:testClasses`) — containers start games immediately, no dependency downloads and no compile at run time. ~4 GB (engine + Gradle cache). The client code is baked in at `/client` (donor-ready); compose overrides it with a read-only host mount, so fleet client changes never rebuild this image. |
 
-The engine checkout must have `engine-patches/` applied (batch mode is what
-workers run). Point `ENGINE_DIR` at such a checkout — e.g. a worktree whose
-branch carries the patch commits. It is pulled into the worker build as an
-additional build context (`COPY --from=engine`) and mounted read-only into
-the C2 (funnel engine evaluation).
+The engine lives in this repo as a **git submodule** (`engine/`), pinned to
+the exact engine state the fleet runs (batch mode included). `ENGINE_DIR`
+defaults to it; override only to build against a custom engine. (The
+`engine-patches/` exports in the repo root are superseded by the pin — they
+remain as a reference for what changed vs. upstream.) It is pulled into the
+worker build as an additional build context (`COPY --from=engine`) and
+mounted read-only into the C2 (funnel engine evaluation).
 
 ## Prerequisites
 
-- Docker with the compose plugin.
+- Git + Docker with the compose plugin.
+- Clone with submodules: `git clone --recursive <repo>` — or, if you already
+  cloned, `git submodule update --init engine` (this fetches the pinned
+  engine into `engine/`).
 - Host data (all read-only mounts):
   - `vectors/` — the `.mtgvec` corpus for the mutation graph,
   - `reports/scryfall-cache/oracle-cards.jsonl.gz` — oracle dump,
   - `card_database/atomic_cards.json` — atomic-card db (mana solver / static gate),
   - `deck_database/` — `.dck` pool + seed decks,
-  - the patched engine checkout.
+  - the `engine/` submodule (fetched by the step above).
 - In this repo, `scripts/link-data.sh [DATA_SRC]` symlinks the large assets
   (`vectors`, `card_database`, …) from a data workspace (default
   `$MTG_BOT_DATA` or `../mtg-bot`) so the paths above exist locally.
@@ -42,7 +47,7 @@ cp .env.example .env        # then edit: token + the five host paths
 | `CLIENT_CONCURRENCY` | game slots per worker (default 8) |
 | `CLIENT_POLL_SEC` | idle poll interval (default 5) |
 | `REPO_DIR` | this repository (the client script is mounted from here) |
-| `ENGINE_DIR` | patched engine checkout (worker image's additional build context + C2 engine mount) |
+| `ENGINE_DIR` | engine checkout — defaults to the `engine/` submodule (worker image's additional build context + C2 engine mount) |
 | `VECTORS_DIR`, `DECK_DB_DIR`, `ORACLE_FILE`, `CARD_DB_FILE` | the read-only inputs above |
 | `ENGINE_COMMIT` | stamped into worker result metadata (the image has no `.git`, so the client cannot ask) |
 

@@ -4,8 +4,8 @@
 # The engine arrives as an ADDITIONAL build context (see docker-compose.yml:
 #   additional_contexts:
 #     engine: ${ENGINE_DIR}
-# ) so this repo stays self-contained: point ENGINE_DIR at any engine
-# checkout with this repo's engine-patches/ applied (see engine-patches/README.md).
+# ). ENGINE_DIR defaults to the repo's engine/ git submodule, pinned to the
+# exact engine state the fleet runs.
 #
 # Build context: this repo's root (docker-compose sets it).
 # Build args: ENGINE_COMMIT (informational; the client logs it).
