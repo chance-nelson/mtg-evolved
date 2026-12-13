@@ -1172,6 +1172,9 @@ function queueCardImages(names) {
       added = true;
     }
   }
+  // Patch placeholders whose images are already cached (warm-cache renders
+  // queue nothing, so the fetch-resolve fill would never run for them).
+  fillCardImages();
   if (added) pumpCardImages();
 }
 
@@ -1179,10 +1182,15 @@ function pumpCardImages() {
   if (cardImgBusy) return;
   cardImgBusy = true;
   const batch = cardImgQueue.splice(0, 75);
+  // Timeout: a hung connection must not wedge cardImgBusy forever (which
+  // would silence every later lookup until reload).
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 15000);
   fetch(SCRY_COLLECTION_URL, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ identifiers: batch.map((n) => ({ name: n })) }),
+    signal: ctl.signal,
   })
     .then((r) => (r.ok ? r.json() : Promise.reject(new Error("HTTP " + r.status))))
     .then((d) => {
@@ -1209,9 +1217,10 @@ function pumpCardImages() {
       fillCardImages(found);
     })
     .catch(() => {
-      // Network/5xx: don't cache (a reload retries); placeholders stay.
+      // Network/5xx/timeout: don't cache (a later view retries); placeholders stay.
     })
     .finally(() => {
+      clearTimeout(timer);
       cardImgBusy = false;
       if (cardImgQueue.length) setTimeout(pumpCardImages, 120);
     });
@@ -1219,16 +1228,20 @@ function pumpCardImages() {
 
 // Point already-rendered placeholders at their resolved images (or drop them
 // for definitive misses — the name caption remains, i.e. the old chip).
+// Also sweeps every remaining placeholder against the cache: a re-render with
+// a warm cache queues nothing (names already cached), so without this sweep
+// fresh placeholders would never receive their already-resolved URLs.
 function fillCardImages(found) {
-  for (const [name, url] of found) {
+  for (const [name, url] of found || []) {
     const sel = `img[data-card="${String(name).replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"]`;
     let els;
     try { els = document.querySelectorAll(sel); } catch (e) { continue; }
     for (const el of els) { el.src = url; el.removeAttribute("data-card"); }
   }
-  // Definitive misses lose their placeholder (the name caption remains).
   document.querySelectorAll("img[data-card]").forEach((el) => {
-    if (cardImgCached(el.getAttribute("data-card")) === null) el.remove();
+    const v = cardImgCached(el.getAttribute("data-card"));
+    if (v) { el.src = v; el.removeAttribute("data-card"); }
+    else if (v === null) el.remove();  // definitive miss — the name remains
   });
 }
 
