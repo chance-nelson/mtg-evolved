@@ -1,0 +1,57 @@
+# Production-shaped, C2-only stack for a dedicated container host.
+#
+# Workers run elsewhere and connect over the network with an API key; this
+# file starts just the coordination server. For the dev stack (C2 + local
+# worker) use docker-compose.yml instead.
+#
+# Start (note the explicit --env-file — the dev .env in this directory is
+# NOT used by this file):
+#
+#   cp .env.c2.example .env.c2      # then edit: token + host paths
+#   docker compose -f docker-compose.c2.yml --env-file .env.c2 up -d --build
+#
+# Restoring an existing C2's state into this stack: see RESTORE.md.
+
+name: mtg-c2
+
+services:
+  c2:
+    image: mtg-c2:latest
+    build:
+      context: ../..
+      dockerfile: distributed/docker/Dockerfile.c2
+    environment:
+      # Auth + tuning (from .env.c2).
+      C2_TOKEN: ${C2_TOKEN:?set C2_TOKEN in .env.c2}
+      C2_TICK_SEC: ${C2_TICK_SEC:-15}
+      C2_LEASE_SEC: ${C2_LEASE_SEC:-900}
+      C2_MAX_ATTEMPTS: ${C2_MAX_ATTEMPTS:-3}
+      # Container-internal input paths (fixed by the volume layout below).
+      C2_VECTORS: /vectors
+      C2_ENGINE: /engine
+      C2_ORACLE: /oracle.jsonl.gz
+      C2_CARD_DB: /card_database/atomic_cards.json
+      C2_LAND_TABLE: /data/land_table.json
+    ports:
+      # Put a reverse proxy in front for TLS + public exposure. The default
+      # publishes on loopback only; for a proxy on another host bind
+      # C2_BIND=0.0.0.0 and firewall the port to the proxy's address.
+      - "${C2_BIND:-127.0.0.1}:${C2_PUBLISH_PORT:-8090}:8080"
+    volumes:
+      - c2-data:/data                        # SQLite DB + epoch artifacts + land-table cache
+      - ${VECTORS_DIR:?set VECTORS_DIR in .env.c2}:/vectors:ro
+      - ${DECK_DB_DIR:?set DECK_DB_DIR in .env.c2}:/deck_database:ro
+      - ${CARD_DB_FILE:?set CARD_DB_FILE in .env.c2}:/card_database/atomic_cards.json:ro
+      - ${ENGINE_DIR:?set ENGINE_DIR in .env.c2}:/engine:ro
+      - ${ORACLE_FILE:?set ORACLE_FILE in .env.c2}:/oracle.jsonl.gz:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+    restart: unless-stopped
+
+volumes:
+  c2-data:

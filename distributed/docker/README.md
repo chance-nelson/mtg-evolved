@@ -1,5 +1,10 @@
 # Docker deployment — C2 server & worker clients
 
+> **Production C2 on a dedicated host?** Use `docker-compose.c2.yml` +
+> `.env.c2.example` (C2 only, no worker), and `RESTORE.md` for migrating an
+> existing C2's state or rolling out updates. The rest of this doc covers the
+> dev stack (C2 + local worker).
+
 Two standard images run the distributed deck-GA stack:
 
 | Image | Built from | Context | Contents |
