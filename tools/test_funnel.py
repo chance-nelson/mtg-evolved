@@ -84,7 +84,7 @@ class MigrationTest(unittest.TestCase):
             self.assertEqual(
                 s2.conn.execute(
                     "SELECT value FROM meta WHERE key='schema_version'").fetchone()[0],
-                "3")
+                "4")
             self.assertIn("stage", self._cols(s2, "work_units"))
             self.assertIn("fitness_F", self._cols(s2, "candidates"))
             tables = {r[0] for r in s2.conn.execute(
@@ -114,10 +114,11 @@ class MigrationTest(unittest.TestCase):
             self.assertIn("archive_members", tables)
             self.assertIn("generation_funnel", tables)
             self.assertIn("gauntlet_state", tables)
+            self.assertIn("api_keys", tables)
             self.assertEqual(
                 s2.conn.execute(
                     "SELECT value FROM meta WHERE key='schema_version'").fetchone()[0],
-                "3")
+                "4")
             s2.conn.close()
 
 

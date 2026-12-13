@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import random
+import secrets
 import sqlite3
 import sys
 import time
@@ -50,7 +51,7 @@ import deck_ga                                    # noqa: E402
 import deck_ga_db                                 # noqa: E402
 from deck_ga_db import GARunDB                    # noqa: E402
 
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 
 #: Operational tables, applied on top of the deck_ga_db schema.
 OPERATIONAL_SCHEMA = """
@@ -106,6 +107,17 @@ CREATE TABLE IF NOT EXISTS work_units (
 );
 CREATE INDEX IF NOT EXISTS idx_wu_state ON work_units(state, work_id);
 CREATE INDEX IF NOT EXISTS idx_wu_epoch_gen ON work_units(epoch_id, generation, state);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+  key_id         INTEGER PRIMARY KEY AUTOINCREMENT,
+  name           TEXT NOT NULL,
+  token          TEXT NOT NULL UNIQUE,
+  created_at     TEXT NOT NULL,
+  revoked_at     TEXT,
+  last_used_at   TEXT,
+  last_client_id TEXT,
+  use_count      INTEGER NOT NULL DEFAULT 0
+);
 """
 
 #: Game seeds follow the engine's vs-pool pairing (MatchSeriesConfig.poolSeedFor),
@@ -314,6 +326,9 @@ class C2State:
         v3 (hyperparameter spec): a gauntlet_state table holding the dynamic
         gauntlet's membership. Existing rows keep their defaults, so legacy
         epochs are untouched.
+        v4 (donor auth): an api_keys table (in OPERATIONAL_SCHEMA) holding
+        per-donor worker tokens. The server token keeps working as the admin
+        credential; keys authenticate worker endpoints only.
         """
         wu_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(work_units)")}
         if "stage" not in wu_cols:
@@ -353,6 +368,104 @@ class C2State:
               state_json  TEXT NOT NULL,
               updated_at  TEXT NOT NULL
             )""")
+
+    # -- API keys (donor/worker auth) ------------------------------------------
+
+    _API_KEY_COLS = ("key_id, name, token, created_at, revoked_at,"
+                     " last_used_at, last_client_id, use_count")
+
+    @staticmethod
+    def _api_key_dict(row) -> dict:
+        return dict(zip(("key_id", "name", "token", "created_at", "revoked_at",
+                         "last_used_at", "last_client_id", "use_count"), row))
+
+    def create_api_key(self, name: str) -> dict:
+        """Mint a worker token.
+
+        Keys are credentials for donors/hosts, not bindings to a client_id:
+        any number of machines may share one key, and a key authenticates the
+        worker endpoints (register/heartbeat/work/renew/results) only — admin
+        endpoints stay on the server token. Names are labels for the panel.
+        """
+        name = (name or "").strip()
+        if not name:
+            raise C2Error("key name is required")
+        token = "c2k_" + secrets.token_urlsafe(24)
+        with self._lock:
+            self.conn.execute(
+                "INSERT INTO api_keys(name, token, created_at) VALUES (?, ?, ?)",
+                (name, token, deck_ga_db._now()))
+            self.conn.commit()
+        return self._api_key_dict(self.conn.execute(
+            f"SELECT {self._API_KEY_COLS} FROM api_keys WHERE token = ?",
+            (token,)).fetchone())
+
+    def list_api_keys(self) -> list[dict]:
+        rows = self.conn.execute(
+            f"SELECT {self._API_KEY_COLS} FROM api_keys ORDER BY key_id").fetchall()
+        return [self._api_key_dict(r) for r in rows]
+
+    def authenticate_api_key(self, token: str) -> dict | None:
+        """The row for a valid, unrevoked key, else None."""
+        row = self.conn.execute(
+            f"SELECT {self._API_KEY_COLS} FROM api_keys"
+            " WHERE token = ? AND revoked_at IS NULL", (token,)).fetchone()
+        return self._api_key_dict(row) if row else None
+
+    def _api_key_or_404(self, key_id: int) -> dict:
+        row = self.conn.execute(
+            f"SELECT {self._API_KEY_COLS} FROM api_keys WHERE key_id = ?",
+            (key_id,)).fetchone()
+        if row is None:
+            raise C2Error(f"no such key {key_id}", 404)
+        return self._api_key_dict(row)
+
+    def revoke_api_key(self, key_id: int) -> dict:
+        key = self._api_key_or_404(key_id)
+        if not key["revoked_at"]:
+            now = deck_ga_db._now()
+            with self._lock:
+                self.conn.execute("UPDATE api_keys SET revoked_at = ? WHERE key_id = ?",
+                                  (now, key_id))
+                self.conn.commit()
+            key["revoked_at"] = now
+        return key
+
+    def restore_api_key(self, key_id: int) -> dict:
+        key = self._api_key_or_404(key_id)
+        if key["revoked_at"]:
+            with self._lock:
+                self.conn.execute("UPDATE api_keys SET revoked_at = NULL WHERE key_id = ?",
+                                  (key_id,))
+                self.conn.commit()
+            key["revoked_at"] = None
+        return key
+
+    def rename_api_key(self, key_id: int, name: str) -> dict:
+        name = (name or "").strip()
+        if not name:
+            raise C2Error("key name is required")
+        self._api_key_or_404(key_id)
+        with self._lock:
+            self.conn.execute("UPDATE api_keys SET name = ? WHERE key_id = ?",
+                              (name, key_id))
+            self.conn.commit()
+        return self._api_key_or_404(key_id)
+
+    def record_key_use(self, key_id: int, client_id: str | None = None) -> None:
+        """Panel bookkeeping: when a key was last seen and from which client."""
+        now = deck_ga_db._now()
+        with self._lock:
+            if client_id:
+                self.conn.execute(
+                    "UPDATE api_keys SET last_used_at = ?, last_client_id = ?,"
+                    " use_count = use_count + 1 WHERE key_id = ?",
+                    (now, client_id, key_id))
+            else:
+                self.conn.execute(
+                    "UPDATE api_keys SET last_used_at = ?, use_count = use_count + 1"
+                    " WHERE key_id = ?", (now, key_id))
+            self.conn.commit()
 
     # -- PLAN.md new pipeline: helpers ----------------------------------------
 

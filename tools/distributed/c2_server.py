@@ -2,19 +2,36 @@
 """
 Command-and-control server: HTTP shell over `c2_core.C2State`.
 
-Endpoints (all JSON; mutating ones require the `X-C2-Token` header when the
-server was started with `--token` / `$C2_TOKEN`):
+Auth (when the server was started with `--token` / `$C2_TOKEN`; with no token
+everything stays open, local/test mode):
+  * the server token is the admin credential — it works everywhere;
+  * a valid, unrevoked api key (`c2k_…`, managed via /admin/api/keys)
+    authenticates the worker endpoints only. Keys are donor credentials, not
+    per-machine bindings: any client_id may present any key, and one key may
+    be shared by many machines.
 
+Endpoints (all JSON):
+
+  Worker endpoints (server token or api key):
   POST /api/register    {client_id, capacity, engine_commit?, info?}
   POST /api/heartbeat   {client_id, capacity, engine_commit?, info?}
   POST /api/work        {client_id, capacity}      -> {games: [...], lease_sec}
   POST /api/renew       {client_id, game_ids: [...]}  -> {renewed}
   POST /api/results     {client_id, results: [{game_id, row, metadata?}, ...]}
+
+  Admin endpoints (server token only):
   POST /api/epochs      <EpochConfig fields>       -> {epoch_id, run_id, run_dir}
+  POST /api/epochs/<id>/stop -> {ok, status}
+  GET  /admin/api/keys                       -> {keys: [...]}
+  POST /admin/api/keys          {name}       -> {key}   (token in the response)
+  POST /admin/api/keys/<id>/revoke           -> {key}
+  POST /admin/api/keys/<id>/restore          -> {key}
+  POST /admin/api/keys/<id>/rename  {name}   -> {key}
+
+  Open:
   GET  /api/epochs      -> {epochs: [...]}
   GET  /api/epochs/<id> -> epoch status + queue counts
-  POST /api/epochs/<id>/stop -> {ok, status}
-  GET  /api/health      -> queue summary + client count (no token needed)
+  GET  /api/health      -> queue summary + client count
 
 Admin panel (read-only views over the same state; the data APIs require the
  token like the mutating ones, the page itself is open):
@@ -77,6 +94,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "c2/1.0"
     state: C2State
     token: str | None = None
+    auth_key: dict | None = None   # set per-request by _authenticate when a key is used
 
     # -- plumbing ---------------------------------------------------------------
 
@@ -111,18 +129,41 @@ class Handler(BaseHTTPRequestHandler):
             raise C2Error("body must be a JSON object")
         return obj
 
-    def _check_token(self) -> None:
-        if self.token and self.headers.get("X-C2-Token") != self.token:
-            raise C2Error("bad or missing X-C2-Token", 401)
+    def _authenticate(self, admin: bool = False) -> None:
+        """Two-tier auth: the server token is the admin credential; a valid,
+        unrevoked api key authenticates worker endpoints only. With no server
+        token configured everything stays open (local/test mode)."""
+        self.auth_key = None
+        if not self.token:
+            return
+        provided = self.headers.get("X-C2-Token")
+        if provided == self.token:
+            return
+        if provided:
+            key = self.state.authenticate_api_key(provided)
+            if key is not None:
+                if admin:
+                    raise C2Error("api keys cannot access admin endpoints", 403)
+                self.auth_key = key
+                return
+        raise C2Error("bad or missing X-C2-Token", 401)
 
-    def _guarded(self, fn) -> None:
+    def _guarded(self, fn, admin: bool = False) -> None:
         try:
-            self._check_token()
+            self._authenticate(admin)
             fn()
         except C2Error as exc:
             self._send(exc.status, {"error": str(exc)})
         except Exception as exc:  # pragma: no cover - safety net
             self._send(500, {"error": f"internal: {exc}"})
+
+    def _note_use(self, client_id) -> None:
+        """Panel bookkeeping for key usage — best effort, never fails a request."""
+        if self.auth_key:
+            try:
+                self.state.record_key_use(self.auth_key["key_id"], client_id)
+            except Exception:  # pragma: no cover
+                pass
 
     # -- routes -------------------------------------------------------------------
 
@@ -151,26 +192,34 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as exc:
                 self._send(500, {"error": f"admin.html unreadable: {exc}"})
             return
+        if path == "/admin/api/keys":
+            self._guarded(lambda: self._send(200, {"keys": self.state.list_api_keys()}),
+                          admin=True)
+            return
         if path == "/admin/api/overview":
-            self._guarded(lambda: self._send(200, admin_api.overview(self.state)))
+            self._guarded(lambda: self._send(200, admin_api.overview(self.state)),
+                          admin=True)
             return
         if path.startswith("/admin/api/epoch/"):
             ident = path.rsplit("/", 1)[1]
             if ident.isdigit():
                 self._guarded(lambda i=int(ident):
-                              self._send(200, admin_api.epoch_detail(self.state, i)))
+                              self._send(200, admin_api.epoch_detail(self.state, i)),
+                              admin=True)
                 return
         if path.startswith("/admin/api/run/") and path.endswith("/lineage"):
             ident = path.split("/")[4]
             if ident.isdigit():
                 self._guarded(lambda i=int(ident):
-                              self._send(200, admin_api.lineage(self.state, i)))
+                              self._send(200, admin_api.lineage(self.state, i)),
+                              admin=True)
                 return
         if path.startswith("/admin/api/candidate/"):
             ident = path.rsplit("/", 1)[1]
             if ident.isdigit():
                 self._guarded(lambda i=int(ident):
-                              self._send(200, admin_api.candidate(self.state, i)))
+                              self._send(200, admin_api.candidate(self.state, i)),
+                              admin=True)
                 return
         self._send(404, {"error": f"no route {path}"})
 
@@ -188,9 +237,15 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/results":
             self._guarded(self._handle_results)
         elif path == "/api/epochs":
-            self._guarded(self._handle_create_epoch)
+            self._guarded(self._handle_create_epoch, admin=True)
         elif path.startswith("/api/epochs/") and path.endswith("/stop"):
-            self._guarded(self._handle_stop_epoch)
+            self._guarded(self._handle_stop_epoch, admin=True)
+        elif path == "/admin/api/keys":
+            self._guarded(self._handle_create_key, admin=True)
+        elif path.startswith("/admin/api/keys/") and path.rsplit("/", 1)[1] in (
+                "revoke", "restore", "rename"):
+            action = path.rsplit("/", 1)[1]
+            self._guarded(lambda: self._handle_key_action(action), admin=True)
         else:
             self._send(404, {"error": f"no route {path}"})
 
@@ -202,6 +257,7 @@ class Handler(BaseHTTPRequestHandler):
         capacity = body.get("capacity")
         if not client_id or not isinstance(capacity, int) or capacity < 1:
             raise C2Error("client_id and a positive integer capacity are required")
+        self._note_use(client_id)
         result = self.state.heartbeat(client_id, capacity, body.get("engine_commit"),
                                       body.get("info"))
         self._send(200, result)
@@ -212,6 +268,7 @@ class Handler(BaseHTTPRequestHandler):
         capacity = body.get("capacity")
         if not client_id or not isinstance(capacity, int) or capacity < 1:
             raise C2Error("client_id and a positive integer capacity are required")
+        self._note_use(client_id)
         self.state.heartbeat(client_id, capacity, body.get("engine_commit"), body.get("info"))
         games = self.state.assign_work(client_id, capacity)
         self._send(200, {"games": games, "lease_sec": self.state.LEASE_SEC})
@@ -222,6 +279,7 @@ class Handler(BaseHTTPRequestHandler):
         game_ids = body.get("game_ids")
         if not client_id or not isinstance(game_ids, list):
             raise C2Error("client_id and a game_ids list are required")
+        self._note_use(client_id)
         renewed = self.state.renew_leases(client_id, [str(g) for g in game_ids])
         self._send(200, {"renewed": renewed})
 
@@ -231,6 +289,7 @@ class Handler(BaseHTTPRequestHandler):
         results = body.get("results")
         if not client_id or not isinstance(results, list):
             raise C2Error("client_id and a results list are required")
+        self._note_use(client_id)
         accepted, rejected = [], []
         for entry in results:
             if not isinstance(entry, dict) or "game_id" not in entry or "row" not in entry:
@@ -270,6 +329,24 @@ class Handler(BaseHTTPRequestHandler):
         epoch_id = int(self.path.split("/")[3])
         result = self.state.stop_epoch(epoch_id)
         self._send(200, result)
+
+    def _handle_create_key(self):
+        body = self._read_json()
+        key = self.state.create_api_key(body.get("name"))
+        self._send(200, {"key": key})
+
+    def _handle_key_action(self, action: str):
+        ident = self.path.split("/")[4]
+        if not ident.isdigit():
+            raise C2Error("bad key id", 404)
+        key_id = int(ident)
+        if action == "revoke":
+            self._send(200, {"key": self.state.revoke_api_key(key_id)})
+        elif action == "restore":
+            self._send(200, {"key": self.state.restore_api_key(key_id)})
+        else:  # rename
+            body = self._read_json()
+            self._send(200, {"key": self.state.rename_api_key(key_id, body.get("name"))})
 
 
 def _load_card_list(path: str | None) -> set[str] | None:

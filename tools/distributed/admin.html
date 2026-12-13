@@ -111,6 +111,8 @@
     <div id="clientlist" class="muted">—</div>
     <h2>Queue</h2>
     <div id="queuestats" class="muted">—</div>
+    <h2>API keys</h2>
+    <div class="sideitem" id="keysnavitem" onclick="openKeys()">Manage keys</div>
   </nav>
   <main id="main"><div class="card muted">Log in with the server token to load data.</div></main>
 </div>
@@ -281,6 +283,8 @@ function renderSidebar() {
   document.querySelectorAll("[data-epoch]").forEach((el) => {
     if (VIEW && VIEW.kind === "epoch" && +el.dataset.epoch === VIEW.id) el.classList.add("active");
   });
+  const kn = $("keysnavitem");
+  if (kn && VIEW && VIEW.kind === "keys") kn.classList.add("active");
 }
 
 async function refreshOverview() {
@@ -290,6 +294,7 @@ async function refreshOverview() {
     renderSidebar();
     if (!VIEW || VIEW.kind === "overview") renderOverviewBody();
     else if (VIEW.kind === "epoch") openEpoch(VIEW.id, true);
+    else if (VIEW.kind === "keys" && !RENAMING) loadKeys();
   } catch (e) { $("statusdot").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
 }
 
@@ -334,6 +339,112 @@ function renderOverviewBody() {
       </table>` : `<div class="muted">No clients registered.</div>`}
     </div>`;
 }
+
+// ---------- api keys ----------
+let KEYS = null;
+let RENAMING = 0;
+let KEY_CREATED = null;   // last-created key, shown until the next create
+
+async function openKeys() {
+  VIEW = { kind: "keys" };
+  renderSidebar();
+  await loadKeys();
+}
+
+async function loadKeys() {
+  try {
+    KEYS = (await api("/admin/api/keys")).keys;
+    if (VIEW && VIEW.kind === "keys") renderKeysView();
+  } catch (e) { $("statusdot").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+}
+
+function ageIso(iso) {
+  if (!iso) return null;
+  return Math.max(0, (Date.now() - new Date(iso.endsWith("Z") ? iso : iso + "Z").getTime()) / 1000);
+}
+
+function renderKeysView() {
+  $("main").innerHTML = `
+    <div class="card">
+      <h3>API keys</h3>
+      <div class="muted" style="margin-bottom:8px">Worker auth tokens. Give a key to a donor — they run
+        client.py with <code>--token</code> and any client-id they like. Keys authenticate worker
+        endpoints only; the server token stays the admin credential.</div>
+      <div style="display:flex;gap:8px;margin-bottom:8px">
+        <input id="newkeyname" placeholder="name (e.g. alice-laptop)" style="flex:1"
+               onkeydown="if(event.key==='Enter')createKey()">
+        <button class="primary" onclick="createKey()">Create key</button>
+      </div>
+      ${KEY_CREATED ? `<div class="muted" style="margin:4px 0">Key &ldquo;${esc(KEY_CREATED.name)}&rdquo; created — give this token to the worker:</div>
+        <div style="font-family:monospace;margin-bottom:8px">${esc(KEY_CREATED.token)}</div>` : ""}
+      ${KEYS.length ? `<table>
+        <tr><th>id</th><th>name</th><th>token</th><th>created</th><th>last used</th>
+            <th>last client</th><th>uses</th><th>status</th><th></th></tr>
+        ${KEYS.map((k) => `
+        <tr${k.revoked_at ? ` class="muted"` : ""}>
+          <td>${k.key_id}</td>
+          <td>${RENAMING === k.key_id
+            ? `<input id="renameinput" value="${esc(k.name)}" style="width:130px"
+                 onkeydown="if(event.key==='Enter')saveRename(${k.key_id});if(event.key==='Escape')cancelRename()">`
+            : esc(k.name)}</td>
+          <td><span class="muted" style="font-family:monospace;font-size:11px">${esc(k.token)}</span>
+              <button onclick="copyText('${esc(k.token)}')">copy</button></td>
+          <td class="muted">${esc((k.created_at || "").replace("T", " ").slice(0, 19))}</td>
+          <td class="muted">${k.last_used_at ? relSec(ageIso(k.last_used_at)) : "never"}</td>
+          <td>${esc(k.last_client_id || "—")}</td>
+          <td>${k.use_count}</td>
+          <td><span class="badge ${k.revoked_at ? "stopped" : "running"}">${k.revoked_at ? "revoked" : "active"}</span></td>
+          <td>${RENAMING === k.key_id
+            ? `<button onclick="saveRename(${k.key_id})">save</button>`
+            : `<button onclick="startRename(${k.key_id})">rename</button>
+               ${k.revoked_at
+                 ? `<button onclick="restoreKey(${k.key_id})">restore</button>`
+                 : `<button onclick="revokeKey(${k.key_id})">revoke</button>`}`}</td>
+        </tr>`).join("")}
+      </table>` : `<div class="muted">No keys yet — create one above.</div>`}
+    </div>`;
+  if (RENAMING) { const i = $("renameinput"); if (i) { i.focus(); i.select(); } }
+}
+
+async function keysFetch(path, body) {
+  const r = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...(TOKEN ? { "X-C2-Token": TOKEN } : {}) },
+    body: JSON.stringify(body || {}),
+  });
+  const b = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(b.error || r.status);
+  return b;
+}
+
+async function createKey() {
+  const name = $("newkeyname").value.trim();
+  if (!name) { $("statusdot").innerHTML = `<span class="err">name required</span>`; return; }
+  try {
+    const b = await keysFetch("/admin/api/keys", { name });
+    KEY_CREATED = b.key;
+    await loadKeys();
+  } catch (e) { $("statusdot").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+}
+
+async function keyAction(id, action, body) {
+  try {
+    await keysFetch(`/admin/api/keys/${id}/${action}`, body);
+  } catch (e) { $("statusdot").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+  await loadKeys();
+}
+
+function revokeKey(id) { keyAction(id, "revoke"); }
+function restoreKey(id) { keyAction(id, "restore"); }
+function startRename(id) { RENAMING = id; loadKeys(); }
+function cancelRename() { RENAMING = 0; loadKeys(); }
+async function saveRename(id) {
+  const name = $("renameinput").value.trim();
+  RENAMING = 0;
+  if (!name) { await loadKeys(); return; }
+  await keyAction(id, "rename", { name });
+}
+function copyText(t) { if (navigator.clipboard) navigator.clipboard.writeText(t); }
 
 // ---------- epoch detail ----------
 async function openEpoch(id, keepDrawer) {

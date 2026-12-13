@@ -1104,5 +1104,107 @@ class TestNewPipeline(CoreFixture):
         self.assertEqual(detail["config"]["funnel"], {"stage1_games_per_opp": 1})
 
 
+class TestAPIKeys(_ServerFixture, unittest.TestCase):
+    """Donor api keys: create/list/rename/revoke/restore + the auth split."""
+
+    def _create(self, name="donor-1"):
+        status, body = self._post("/admin/api/keys", {"name": name})
+        self.assertEqual(status, 200)
+        return body["key"]
+
+    def test_create_requires_name_and_mints_token(self):
+        status, _ = self._post("/admin/api/keys", {"name": "   "})
+        self.assertEqual(status, 400)
+        key = self._create("alice-laptop")
+        self.assertTrue(key["token"].startswith("c2k_"))
+        self.assertEqual(key["name"], "alice-laptop")
+        self.assertIsNone(key["revoked_at"])
+        self.assertEqual(key["use_count"], 0)
+
+    def test_duplicate_names_allowed(self):
+        # Names are panel labels, not bindings — two donors may share a name.
+        self._create("shared")
+        self._create("shared")
+
+    def test_key_authenticates_worker_endpoints_and_records_use(self):
+        key = self._create("bob")
+        for path, body in (("/api/register", {"client_id": "bob-box", "capacity": 2}),
+                           ("/api/renew", {"client_id": "bob-box", "game_ids": []})):
+            status, _ = self._post(path, body, token=key["token"])
+            self.assertEqual(status, 200)
+        status, listing = self._get("/admin/api/keys")
+        row = [k for k in listing["keys"] if k["key_id"] == key["key_id"]][0]
+        self.assertEqual(row["use_count"], 2)
+        self.assertEqual(row["last_client_id"], "bob-box")
+        self.assertIsNotNone(row["last_used_at"])
+
+    def test_one_key_many_clients(self):
+        # The donor use case: a shared key, any number of machines.
+        key = self._create("family-share")
+        for cid in ("alice-pc", "bob-laptop", "carol-server"):
+            status, _ = self._post("/api/register",
+                                   {"client_id": cid, "capacity": 4},
+                                   token=key["token"])
+            self.assertEqual(status, 200)
+        status, listing = self._get("/admin/api/keys")
+        row = [k for k in listing["keys"] if k["key_id"] == key["key_id"]][0]
+        self.assertEqual(row["use_count"], 3)
+        self.assertEqual(row["last_client_id"], "carol-server")
+
+    def test_key_cannot_reach_admin_endpoints(self):
+        key = self._create("mallory")
+        status, _ = self._post("/api/epochs",
+                               {"seed_decks": self.seeds, "pool": self.pool},
+                               token=key["token"])
+        self.assertEqual(status, 403)
+        for path in ("/admin/api/overview", "/admin/api/keys"):
+            status, _ = self._get(path, token=key["token"])
+            self.assertEqual(status, 403)
+        status, _ = self._post("/admin/api/keys", {"name": "x"}, token=key["token"])
+        self.assertEqual(status, 403)
+        # The server token keeps full admin access.
+        status, _ = self._get("/admin/api/overview")
+        self.assertEqual(status, 200)
+
+    def test_revoke_and_restore(self):
+        key = self._create("temp")
+        status, _ = self._post("/api/register", {"client_id": "c", "capacity": 1},
+                               token=key["token"])
+        self.assertEqual(status, 200)
+        status, body = self._post(f"/admin/api/keys/{key['key_id']}/revoke")
+        self.assertEqual(status, 200)
+        self.assertIsNotNone(body["key"]["revoked_at"])
+        # Revoked keys are rejected on worker endpoints...
+        status, _ = self._post("/api/register", {"client_id": "c", "capacity": 1},
+                               token=key["token"])
+        self.assertEqual(status, 401)
+        # ...and revoking twice is a no-op, not an error.
+        status, body = self._post(f"/admin/api/keys/{key['key_id']}/revoke")
+        self.assertEqual(status, 200)
+        status, body = self._post(f"/admin/api/keys/{key['key_id']}/restore")
+        self.assertEqual(status, 200)
+        self.assertIsNone(body["key"]["revoked_at"])
+        status, _ = self._post("/api/register", {"client_id": "c", "capacity": 1},
+                               token=key["token"])
+        self.assertEqual(status, 200)
+
+    def test_rename_and_404s(self):
+        key = self._create("old-name")
+        status, body = self._post(f"/admin/api/keys/{key['key_id']}/rename",
+                                  {"name": "new-name"})
+        self.assertEqual(status, 200)
+        self.assertEqual(body["key"]["name"], "new-name")
+        status, _ = self._post(f"/admin/api/keys/{key['key_id']}/rename", {"name": ""})
+        self.assertEqual(status, 400)
+        for action in ("revoke", "restore", "rename"):
+            status, _ = self._post(f"/admin/api/keys/999999/{action}", {"name": "x"})
+            self.assertEqual(status, 404)
+
+    def test_unknown_token_rejected_on_worker_endpoints(self):
+        status, _ = self._post("/api/register", {"client_id": "x", "capacity": 1},
+                               token="c2k_not_a_real_key")
+        self.assertEqual(status, 401)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
