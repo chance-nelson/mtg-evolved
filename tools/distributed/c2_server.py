@@ -4,11 +4,16 @@ Command-and-control server: HTTP shell over `c2_core.C2State`.
 
 Auth (when the server was started with `--token` / `$C2_TOKEN`; with no token
 everything stays open, local/test mode):
-  * the server token is the admin credential — it works everywhere;
-  * a valid, unrevoked api key (`c2k_…`, managed via /admin/api/keys)
-    authenticates the worker endpoints only. Keys are donor credentials, not
-    per-machine bindings: any client_id may present any key, and one key may
-    be shared by many machines.
+  * every API request must present a valid credential in X-C2-Token — the
+    server token or an unrevoked api key. Missing or bad credentials get an
+    immediate 401, before any other evaluation. GET /admin (the panel page
+    and its assets) is the only public route.
+  * the server token is the admin credential — it works everywhere.
+  * an api key (`c2k_…`, managed via /admin/api/keys) is a donor credential,
+    not a per-machine binding: any client_id may present any key, and one
+    key may be shared by many machines. Keys serve the worker endpoints and
+    read-only panel data; api-key management and epoch mutations reject them
+    with 403.
 
 Endpoints (all JSON):
 
@@ -18,8 +23,21 @@ Endpoints (all JSON):
   POST /api/work        {client_id, capacity}      -> {games: [...], lease_sec}
   POST /api/renew       {client_id, game_ids: [...]}  -> {renewed}
   POST /api/results     {client_id, results: [{game_id, row, metadata?}, ...]}
+  GET  /api/health      -> queue summary + client count
+  GET  /api/epochs      -> {epochs: [...]}
+  GET  /api/epochs/<id> -> epoch status + queue counts
 
-  Admin endpoints (server token only):
+  Read-only panel data (server token or api key):
+  GET  /admin/api/session                 -> {admin, credential, key_name}
+  GET  /admin/api/overview               -> epochs + progress + clients + queue
+  GET  /admin/api/epoch/<id>             -> one epoch: config, per-generation
+                                            progress + fitness, champion track
+  GET  /admin/api/run/<run_id>/lineage   -> every candidate with parent links
+  GET  /admin/api/candidate/<cand_id>    -> decklist, per-game record, family
+  GET  /admin/api/leaderboard            -> {leaderboard: [...]}  (per-key
+         contribution stats, ranked, each with its workers nested)
+
+  Admin endpoints (server token only — api keys get 403):
   POST /api/epochs      <EpochConfig fields>       -> {epoch_id, run_id, run_dir}
   POST /api/epochs/<id>/stop -> {ok, status}
   GET  /admin/api/keys                       -> {keys: [...]}
@@ -28,23 +46,9 @@ Endpoints (all JSON):
   POST /admin/api/keys/<id>/restore          -> {key}
   POST /admin/api/keys/<id>/delete           -> {ok, deleted}  (revoked only)
   POST /admin/api/keys/<id>/rename  {name}   -> {key}
-  GET  /admin/api/leaderboard                -> {leaderboard: [...]}  (per-key
-         contribution stats, ranked, each with its workers nested)
 
-  Open:
-  GET  /api/epochs      -> {epochs: [...]}
-  GET  /api/epochs/<id> -> epoch status + queue counts
-  GET  /api/health      -> queue summary + client count
-
-Admin panel (read-only views over the same state; the data APIs require the
- token like the mutating ones, the page itself is open):
-
-  GET  /admin                            -> the panel (admin.html)
-  GET  /admin/api/overview               -> epochs + progress + clients + queue
-  GET  /admin/api/epoch/<id>             -> one epoch: config, per-generation
-                                            progress + fitness, champion track
-  GET  /admin/api/run/<run_id>/lineage   -> every candidate with parent links
-  GET  /admin/api/candidate/<cand_id>    -> decklist, per-game record, family
+  Public (no credential):
+  GET  /admin                            -> the panel page (admin.html)
 
 A background thread runs `C2State.tick()` every `--tick-sec` seconds: expired
 leases go back to the queue and completed generations advance the epoch.
@@ -101,6 +105,7 @@ class Handler(BaseHTTPRequestHandler):
     state: C2State
     token: str | None = None
     auth_key: dict | None = None   # set per-request by _authenticate when a key is used
+    is_admin: bool = False         # set per-request by _authenticate
 
     # -- plumbing ---------------------------------------------------------------
 
@@ -136,23 +141,30 @@ class Handler(BaseHTTPRequestHandler):
         return obj
 
     def _authenticate(self, admin: bool = False) -> None:
-        """Two-tier auth: the server token is the admin credential; a valid,
-        unrevoked api key authenticates worker endpoints only. With no server
+        """Credential gate + tiered authorization. Every API request must
+        present the server token or a valid, unrevoked api key in
+        X-C2-Token — a missing or bad credential is an immediate 401, before
+        any other evaluation. Tiers: api keys serve the worker endpoints and
+        read-only panel data; endpoints marked admin=True (api-key
+        management, epoch mutations) reject keys with 403. With no server
         token configured everything stays open (local/test mode)."""
         self.auth_key = None
+        self.is_admin = False
         if not self.token:
+            self.is_admin = True  # open mode: no credentials exist
             return
         provided = self.headers.get("X-C2-Token")
+        if not provided:
+            raise C2Error("missing X-C2-Token", 401)
         if provided == self.token:
+            self.is_admin = True
             return
-        if provided:
-            key = self.state.authenticate_api_key(provided)
-            if key is not None:
-                if admin:
-                    raise C2Error("api keys cannot access admin endpoints", 403)
-                self.auth_key = key
-                return
-        raise C2Error("bad or missing X-C2-Token", 401)
+        key = self.state.authenticate_api_key(provided)
+        if key is None:
+            raise C2Error("bad X-C2-Token", 401)
+        if admin:
+            raise C2Error("api keys cannot access admin endpoints", 403)
+        self.auth_key = key
 
     def _guarded(self, fn, admin: bool = False) -> None:
         try:
@@ -176,20 +188,22 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0].rstrip("/") or "/"
         if path == "/api/health":
-            summary = self.state.queue_summary()
-            self._send(200, {"ok": True, **summary})
+            self._guarded(lambda: self._send(
+                200, {"ok": True, **self.state.queue_summary()}))
             return
         if path == "/api/epochs":
-            self._send(200, {"epochs": self.state.list_epochs()})
+            self._guarded(lambda: self._send(200, {"epochs": self.state.list_epochs()}))
             return
         if path.startswith("/api/epochs/"):
             parts = path.split("/")
             if len(parts) == 4 and parts[3].isdigit():
-                epoch = self.state.epoch(int(parts[3]))
-                if epoch is None:
-                    self._send(404, {"error": "no such epoch"})
-                else:
-                    self._send(200, epoch)
+                def _epoch(ident=int(parts[3])):
+                    epoch = self.state.epoch(ident)
+                    if epoch is None:
+                        self._send(404, {"error": "no such epoch"})
+                    else:
+                        self._send(200, epoch)
+                self._guarded(_epoch)
                 return
         # -- admin panel ------------------------------------------------------
         if path == "/admin":
@@ -198,40 +212,42 @@ class Handler(BaseHTTPRequestHandler):
             except OSError as exc:
                 self._send(500, {"error": f"admin.html unreadable: {exc}"})
             return
+        if path == "/admin/api/session":
+            self._guarded(lambda: self._send(200, {
+                "admin": self.is_admin,
+                "credential": "server-token" if self.is_admin else "api-key",
+                "key_name": self.auth_key["name"] if self.auth_key else None,
+            }))
+            return
         if path == "/admin/api/keys":
             self._guarded(lambda: self._send(200, {"keys": self.state.list_api_keys()}),
                           admin=True)
             return
         if path == "/admin/api/leaderboard":
-            self._guarded(lambda: self._send(200, {"leaderboard": self.state.leaderboard()}),
-                          admin=True)
+            self._guarded(lambda: self._send(200, {"leaderboard": self.state.leaderboard()}))
             return
         if path == "/admin/api/overview":
-            self._guarded(lambda: self._send(200, admin_api.overview(self.state)),
-                          admin=True)
+            self._guarded(lambda: self._send(200, admin_api.overview(self.state)))
             return
         if path.startswith("/admin/api/epoch/"):
             ident = path.rsplit("/", 1)[1]
             if ident.isdigit():
                 self._guarded(lambda i=int(ident):
-                              self._send(200, admin_api.epoch_detail(self.state, i)),
-                              admin=True)
+                              self._send(200, admin_api.epoch_detail(self.state, i)))
                 return
         if path.startswith("/admin/api/run/") and path.endswith("/lineage"):
             ident = path.split("/")[4]
             if ident.isdigit():
                 self._guarded(lambda i=int(ident):
-                              self._send(200, admin_api.lineage(self.state, i)),
-                              admin=True)
+                              self._send(200, admin_api.lineage(self.state, i)))
                 return
         if path.startswith("/admin/api/candidate/"):
             ident = path.rsplit("/", 1)[1]
             if ident.isdigit():
                 self._guarded(lambda i=int(ident):
-                              self._send(200, admin_api.candidate(self.state, i)),
-                              admin=True)
+                              self._send(200, admin_api.candidate(self.state, i)))
                 return
-        self._send(404, {"error": f"no route {path}"})
+        self._guarded(lambda: self._send(404, {"error": f"no route {path}"}))
 
     def do_POST(self):
         path = self.path.split("?")[0].rstrip("/") or "/"
@@ -257,7 +273,7 @@ class Handler(BaseHTTPRequestHandler):
             action = path.rsplit("/", 1)[1]
             self._guarded(lambda: self._handle_key_action(action), admin=True)
         else:
-            self._send(404, {"error": f"no route {path}"})
+            self._guarded(lambda: self._send(404, {"error": f"no route {path}"}))
 
     # -- handlers -------------------------------------------------------------------
 

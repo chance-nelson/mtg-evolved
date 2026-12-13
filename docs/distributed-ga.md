@@ -88,8 +88,12 @@ python3 tools/distributed/client.py --c2-url http://localhost:8080 \
 
 ## API
 
-All endpoints are JSON. Mutating endpoints require `X-C2-Token` when the
-server runs with `--token`/`$C2_TOKEN`.
+All endpoints are JSON. When the server runs with `--token`/`$C2_TOKEN`,
+every API request must present `X-C2-Token` — the server token or a valid,
+unrevoked API key; a missing or bad credential is an immediate 401, before
+any other evaluation. The panel page (`GET /admin`) is the only public
+route. API keys serve the worker endpoints and read-only panel data; the
+api-key management endpoints and epoch mutations reject keys with 403.
 
 | Endpoint | Body | Returns |
 |---|---|---|
@@ -100,7 +104,7 @@ server runs with `--token`/`$C2_TOKEN`.
 | `POST /api/epochs` | epoch config fields (see `EpochConfig`) | `{epoch_id, run_id, run_dir}` |
 | `GET /api/epochs`, `GET /api/epochs/<id>` | — | status + queue counts per generation |
 | `POST /api/epochs/<id>/stop` | — | `{ok, status}` — pending units dropped, in-flight still accepted |
-| `GET /api/health` | — | queue summary + live client count (no token) |
+| `GET /api/health` | — | queue summary + live client count (credential required) |
 
 A work unit carries everything a game needs — no deck files on the worker:
 
@@ -125,8 +129,10 @@ in a local run.
 
 `GET /admin` serves a single-file web panel (no external dependencies — it
 ships as `tools/distributed/admin.html` and is baked into the `mtg-c2` image).
-Log in with the server token (stored in `sessionStorage`; the data APIs
-require `X-C2-Token` like the mutating endpoints, the page itself is open).
+Log in with the server token (full access) or any valid API key (read-only:
+the API-keys view and its controls are hidden). The credential is stored in
+`sessionStorage`; the page itself is open, but every data API requires
+`X-C2-Token`.
 On a remote box, reach it through an SSH tunnel:
 
 ```bash

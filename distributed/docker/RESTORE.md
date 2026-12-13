@@ -120,12 +120,16 @@ directories themselves.)
 ```bash
 docker compose -f docker-compose.c2.yml --env-file .env.c2 up -d --build
 docker compose -f docker-compose.c2.yml --env-file .env.c2 ps    # healthcheck
-curl -s http://127.0.0.1:8090/api/health
+curl -s -H "X-C2-Token: $(grep '^C2_TOKEN=' .env.c2 | cut -d= -f2)" \
+  http://127.0.0.1:8090/api/health
 ```
+
+(Every API endpoint requires `X-C2-Token` — the server token or an API key;
+the panel page is the only public route.)
 
 ## 7. Verify the restore
 
-1. `GET /api/health` responds; `done`/`pending`/`assigned` counts are
+1. `GET /api/health` responds (with `X-C2-Token`); `done`/`pending`/`assigned` counts are
    non-zero and match the kit's `MANIFEST` (± in-flight games).
 2. The admin panel (`http://.../admin`) lists the expected epochs with the
    expected status/generation counters.
@@ -160,7 +164,8 @@ docker compose -f docker-compose.c2.yml --env-file .env.c2 exec -T c2 \
 docker compose -f docker-compose.c2.yml --env-file .env.c2 build c2
 docker tag mtg-c2:latest mtg-c2:$(git rev-parse --short HEAD)   # rollback point
 docker compose -f docker-compose.c2.yml --env-file .env.c2 up -d c2
-curl -s http://127.0.0.1:8090/api/health
+curl -s -H "X-C2-Token: $(grep '^C2_TOKEN=' .env.c2 | cut -d= -f2)" \
+  http://127.0.0.1:8090/api/health
 ```
 
 Rollback on a failed update:

@@ -45,8 +45,9 @@ services:
       - ${ENGINE_DIR:?set ENGINE_DIR in .env.c2}:/engine:ro
       - ${ORACLE_FILE:?set ORACLE_FILE in .env.c2}:/oracle.jsonl.gz:ro
     healthcheck:
+      # /api/health requires a credential (universal gate) — send the token.
       test: ["CMD", "python3", "-c",
-             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/health', timeout=5)"]
+             "import os,urllib.request; r=urllib.request.Request('http://127.0.0.1:8080/api/health', headers={'X-C2-Token': os.environ.get('C2_TOKEN', '')}); urllib.request.urlopen(r, timeout=5)"]
       interval: 30s
       timeout: 10s
       retries: 3

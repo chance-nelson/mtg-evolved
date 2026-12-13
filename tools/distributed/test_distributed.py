@@ -626,10 +626,34 @@ class TestServerHTTP(_ServerFixture, unittest.TestCase):
         self.assertEqual(status, 401)
         status, _ = self._post("/api/epochs", {"seed_decks": [], "pool": []}, token="wrong")
         self.assertEqual(status, 401)
-        # Health stays open.
+        # The universal gate: even the formerly-open read endpoints demand a
+        # credential — missing or bad -> immediate 401.
+        for token in (None, "wrong"):
+            status, _ = self._get("/api/health", token=token)
+            self.assertEqual(status, 401)
         status, body = self._get("/api/health")
         self.assertEqual(status, 200)
         self.assertTrue(body["ok"])
+
+    def test_universal_gate_covers_every_api_route(self):
+        # The panel page (assets) stays public; every API route 401s on a
+        # missing or bad credential — including unknown routes and admin
+        # routes, where the credential check runs before the 404/403 tier.
+        status, body, _ = self._get_raw("/admin", token=None)
+        self.assertEqual(status, 200)
+        self.assertIn("C2 Admin Panel", body)
+        gated = ("/api/health", "/api/epochs", "/api/epochs/1",
+                 "/admin/api/session", "/admin/api/overview",
+                 "/admin/api/leaderboard", "/admin/api/keys", "/api/nope")
+        for path in gated:
+            for token in (None, "wrong"):
+                status, _ = self._get(path, token=token)
+                self.assertEqual(status, 401, f"{path} token={token}")
+        status, _ = self._post("/api/epochs", {}, token=None)
+        self.assertEqual(status, 401)  # 401, not 403 — auth precedes the tier
+        # With a valid credential, an unknown route 404s as before.
+        status, _ = self._get("/api/nope")
+        self.assertEqual(status, 404)
 
     def test_unknown_epoch_field_rejected(self):
         status, body = self._post("/api/epochs", {"seed_decks": self.seeds,
@@ -1170,18 +1194,31 @@ class TestAPIKeys(_ServerFixture, unittest.TestCase):
         self.assertEqual(row["use_count"], 3)
         self.assertEqual(row["last_client_id"], "carol-server")
 
-    def test_key_cannot_reach_admin_endpoints(self):
+    def test_key_tier_reads_panel_admin_only_controls(self):
         key = self._create("mallory")
+        # Read-only panel data is open to keys (the panel-login tier)...
+        for path in ("/admin/api/overview", "/admin/api/leaderboard", "/api/health"):
+            status, _ = self._get(path, token=key["token"])
+            self.assertEqual(status, 200, path)
+        # ...the session reports the key tier...
+        status, sess = self._get("/admin/api/session", token=key["token"])
+        self.assertEqual(status, 200)
+        self.assertFalse(sess["admin"])
+        self.assertEqual(sess["credential"], "api-key")
+        self.assertEqual(sess["key_name"], "mallory")
+        # ...but api-key management and epoch mutations stay server-token only.
+        status, _ = self._get("/admin/api/keys", token=key["token"])
+        self.assertEqual(status, 403)
+        status, _ = self._post("/admin/api/keys", {"name": "x"}, token=key["token"])
+        self.assertEqual(status, 403)
         status, _ = self._post("/api/epochs",
                                {"seed_decks": self.seeds, "pool": self.pool},
                                token=key["token"])
         self.assertEqual(status, 403)
-        for path in ("/admin/api/overview", "/admin/api/keys"):
-            status, _ = self._get(path, token=key["token"])
-            self.assertEqual(status, 403)
-        status, _ = self._post("/admin/api/keys", {"name": "x"}, token=key["token"])
-        self.assertEqual(status, 403)
         # The server token keeps full admin access.
+        status, sess = self._get("/admin/api/session")
+        self.assertTrue(sess["admin"])
+        self.assertEqual(sess["credential"], "server-token")
         status, _ = self._get("/admin/api/overview")
         self.assertEqual(status, 200)
 
@@ -1197,6 +1234,10 @@ class TestAPIKeys(_ServerFixture, unittest.TestCase):
         status, _ = self._post("/api/register", {"client_id": "c", "capacity": 1},
                                token=key["token"])
         self.assertEqual(status, 401)
+        # ...and on panel reads too (the gate is uniform)...
+        for path in ("/api/health", "/admin/api/overview"):
+            status, _ = self._get(path, token=key["token"])
+            self.assertEqual(status, 401, path)
         # ...and revoking twice is a no-op, not an error.
         status, body = self._post(f"/admin/api/keys/{key['key_id']}/revoke")
         self.assertEqual(status, 200)
@@ -1253,10 +1294,12 @@ class TestAPIKeys(_ServerFixture, unittest.TestCase):
                                token=key["token"])
         self.assertEqual(status, 403)
 
-    def test_leaderboard_endpoint_admin_only(self):
+    def test_leaderboard_is_panel_read_data(self):
+        # The leaderboard is a panel view: api-key users can read it (it
+        # carries key names and stats, never tokens), as can the server token.
         key = self._create("donor-x")
         status, _ = self._get("/admin/api/leaderboard", token=key["token"])
-        self.assertEqual(status, 403)
+        self.assertEqual(status, 200)
         status, body = self._get("/admin/api/leaderboard")
         self.assertEqual(status, 200)
         names = [r["name"] for r in body["leaderboard"]]

@@ -97,8 +97,9 @@
 <header>
   <h1>&#x2b21; C2 Admin Panel</h1>
   <span id="statusdot"></span>
+  <span id="modebadge" class="chip static" style="display:none"></span>
   <div id="loginbar">
-    <input id="token" type="password" placeholder="X-C2-Token" autocomplete="off">
+    <input id="token" type="password" placeholder="server token or API key" autocomplete="off">
     <button id="loginbtn" class="primary">Login</button>
   </div>
   <label id="autolabel" style="display:none"><input id="autochk" type="checkbox" checked> auto 5s</label>
@@ -111,12 +112,14 @@
     <div id="clientlist" class="muted">—</div>
     <h2>Queue</h2>
     <div id="queuestats" class="muted">—</div>
-    <h2>API keys</h2>
-    <div class="sideitem" id="keysnavitem" onclick="openKeys()">Manage keys</div>
+    <div id="keyssection" style="display:none">
+      <h2>API keys</h2>
+      <div class="sideitem" id="keysnavitem" onclick="openKeys()">Manage keys</div>
+    </div>
     <h2>Leaderboard</h2>
     <div class="sideitem" id="lbnavitem" onclick="openLeaderboard()">Contributions</div>
   </nav>
-  <main id="main"><div class="card muted">Log in with the server token to load data.</div></main>
+  <main id="main"><div class="card muted">Log in with the server token or an API key to load data.</div></main>
 </div>
 <div id="drawer"></div>
 
@@ -126,6 +129,21 @@ const $ = (id) => document.getElementById(id);
 let TOKEN = sessionStorage.getItem("c2-token") || "";
 let VIEW = null;            // {kind:"overview"} | {kind:"epoch", id} | {kind:"lineage", runId, name}
 let AUTO_TIMER = null;
+let IS_ADMIN = false;       // server token vs read-only api-key login
+
+// Apply the credential tier from /admin/api/session: api-key logins get the
+// panel read-only — the API-keys section (view + controls) is server-token only.
+function applySession(sess) {
+  IS_ADMIN = !!sess.admin;
+  const ks = $("keyssection");
+  if (ks) ks.style.display = IS_ADMIN ? "" : "none";
+  const mb = $("modebadge");
+  if (mb) {
+    mb.style.display = "";
+    mb.textContent = IS_ADMIN ? "admin" : "read-only" + (sess.key_name ? " · " + sess.key_name : "");
+    mb.title = IS_ADMIN ? "server token" : "api key — panel reads only";
+  }
+}
 
 // ---------- api ----------
 async function api(path) {
@@ -147,11 +165,13 @@ async function tryLogin() {
   if (!TOKEN) { showLogin("enter the token"); return; }
   try {
     const ov = await api("/admin/api/overview");
+    const sess = await api("/admin/api/session");
     sessionStorage.setItem("c2-token", TOKEN);
     $("loginbar").style.display = "none";
     $("autolabel").style.display = "flex";
     $("statusdot").textContent = "connected";
     OVERVIEW = ov;
+    applySession(sess);
     renderSidebar();
     openOverview();
     startAuto();
@@ -351,6 +371,10 @@ let RENAMING = 0;
 let KEY_CREATED = null;   // last-created key, shown until the next create
 
 async function openKeys() {
+  if (!IS_ADMIN) {
+    $("statusdot").innerHTML = `<span class="err">api-key management is server-token only</span>`;
+    return;
+  }
   VIEW = { kind: "keys" };
   renderSidebar();
   await loadKeys();
@@ -890,9 +914,11 @@ function stopAuto() { if (AUTO_TIMER) clearInterval(AUTO_TIMER); }
   if (!TOKEN) { showLogin(""); return; }
   try {
     const ov = await api("/admin/api/overview");
+    const sess = await api("/admin/api/session");
     $("loginbar").style.display = "none";
     $("autolabel").style.display = "flex";
     OVERVIEW = ov;
+    applySession(sess);
     renderSidebar();
     openOverview();
     startAuto();

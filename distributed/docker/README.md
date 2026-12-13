@@ -45,7 +45,7 @@ cp .env.example .env        # then edit: token + the five host paths
 
 | Variable | Meaning |
 |---|---|
-| `C2_TOKEN` | shared secret; required on mutating + admin endpoints |
+| `C2_TOKEN` | shared secret / admin credential; every API endpoint requires `X-C2-Token` (server token or API key) — the panel page is the only public route |
 | `C2_PORT` | host port for the C2 (default 8080) |
 | `C2_LEASE_SEC` | work lease length — **must exceed the worst-case batch wall time** (Gradle startup + longest game). Rule of thumb: `timeout_sec + 300`. The client syncs its keepalive to whatever the server grants. |
 | `C2_MAX_ATTEMPTS` | lease-expiry retries before a unit fails (default 3) |
@@ -63,7 +63,8 @@ docker compose build                 # both images (worker build is long once; l
 docker compose up -d                 # C2 + one worker
 docker compose up -d --scale client=3   # more workers, any time
 docker compose logs -f client        # watch a worker lease + play
-curl -s localhost:8080/api/health    # queue summary
+curl -s -H "X-C2-Token: $(grep '^C2_TOKEN=' .env | cut -d= -f2)" \
+  localhost:8080/api/health           # queue summary
 ```
 
 Create epochs from the host (deck paths under `DECK_DB_DIR` are translated to
@@ -80,7 +81,10 @@ Or POST `/api/epochs` directly with the `X-C2-Token` header (fields are
 `/deck_database/dck/Amulet_Titan.dck`).
 
 Watch progress in the admin panel: `http://localhost:8080/admin` — epochs,
-clients, queue, **API keys**, and the **contribution leaderboard**.
+clients, queue, **API keys**, and the **contribution leaderboard**. Log in
+with the server token (full access) or any valid API key (read-only — the
+API-keys view and epoch mutations are server-token only). The panel page is
+the only public route; every data API requires `X-C2-Token`.
 
 ## External / donor workers
 
