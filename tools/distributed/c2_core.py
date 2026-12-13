@@ -457,6 +457,23 @@ class C2State:
             key["revoked_at"] = None
         return key
 
+    def delete_api_key(self, key_id: int) -> dict:
+        """Remove a key's records entirely (panel/leaderboard no longer show
+        it). Only revoked keys can be deleted — revoke first, so an active
+        key (e.g. one the fleet is running on) cannot be removed by accident.
+        The key's per-(key, client) stats go with it; work_units keeps its
+        historical key_id stamp (no FK; the leaderboard ignores unknown ids).
+        """
+        key = self._api_key_or_404(key_id)
+        if not key["revoked_at"]:
+            raise C2Error("revoke the key before deleting it", 409)
+        with self._lock:
+            self.conn.execute("DELETE FROM key_client_stats WHERE key_id = ?",
+                              (key_id,))
+            self.conn.execute("DELETE FROM api_keys WHERE key_id = ?", (key_id,))
+            self.conn.commit()
+        return {"ok": True, "deleted": key}
+
     def rename_api_key(self, key_id: int, name: str) -> dict:
         name = (name or "").strip()
         if not name:

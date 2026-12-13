@@ -1205,6 +1205,35 @@ class TestAPIKeys(_ServerFixture, unittest.TestCase):
                                token="c2k_not_a_real_key")
         self.assertEqual(status, 401)
 
+    def test_delete_requires_revoke_then_removes_key(self):
+        key = self._create("temp-delete")
+        # An active key cannot be deleted.
+        status, body = self._post(f"/admin/api/keys/{key['key_id']}/delete")
+        self.assertEqual(status, 409)
+        self.assertIn("revoke", body["error"])
+        status, _ = self._post(f"/admin/api/keys/{key['key_id']}/revoke")
+        self.assertEqual(status, 200)
+        status, body = self._post(f"/admin/api/keys/{key['key_id']}/delete")
+        self.assertEqual(status, 200)
+        self.assertTrue(body["ok"])
+        status, listing = self._get("/admin/api/keys")
+        ids = [k["key_id"] for k in listing["keys"]]
+        self.assertNotIn(key["key_id"], ids)
+        # Gone from the leaderboard too; a second delete is a 404.
+        status, body = self._get("/admin/api/leaderboard")
+        names = [r["name"] for r in body["leaderboard"]]
+        self.assertNotIn("temp-delete", names)
+        status, _ = self._post(f"/admin/api/keys/{key['key_id']}/delete")
+        self.assertEqual(status, 404)
+
+    def test_delete_is_admin_only(self):
+        # An ACTIVE key authenticates but is refused on admin endpoints (403).
+        # (A revoked key never authenticates — it 401s before the admin check.)
+        key = self._create("temp-x")
+        status, _ = self._post(f"/admin/api/keys/{key['key_id']}/delete",
+                               token=key["token"])
+        self.assertEqual(status, 403)
+
     def test_leaderboard_endpoint_admin_only(self):
         key = self._create("donor-x")
         status, _ = self._get("/admin/api/leaderboard", token=key["token"])
@@ -1310,6 +1339,23 @@ class TestLeaderboard(CoreFixture):
                          ["alice-pc", "alice-laptop"])
         self.assertEqual(lb[0]["clients"][0]["games_done"], 4)
         self.assertEqual(lb[1]["games_done"], 1)
+
+    def test_delete_removes_key_stats_and_leaderboard_entry(self):
+        self.state.create_epoch(self.small_config())
+        key = self.state.create_api_key("gone-forever")
+        u = self.state.assign_work("pc", 1, key_id=key["key_id"])
+        self.state.submit_result(u[0]["game_id"], "pc", self.fake_row(u[0]))
+        self.state.record_key_use(key["key_id"], "pc")
+        self.assertEqual(self.state.leaderboard()[0]["games_done"], 1)
+        self.state.revoke_api_key(key["key_id"])
+        self.state.delete_api_key(key["key_id"])
+        # Key and its stats are gone; the leaderboard no longer shows it.
+        self.assertEqual(self.state.list_api_keys(), [])
+        rows = self.state.conn.execute(
+            "SELECT COUNT(*) FROM key_client_stats WHERE key_id=?",
+            (key["key_id"],)).fetchone()[0]
+        self.assertEqual(rows, 0)
+        self.assertEqual(self.state.leaderboard(), [])
 
     def test_revoked_keys_still_listed_with_flag(self):
         self.state.create_epoch(self.small_config())

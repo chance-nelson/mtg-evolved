@@ -26,6 +26,7 @@ Endpoints (all JSON):
   POST /admin/api/keys          {name}       -> {key}   (token in the response)
   POST /admin/api/keys/<id>/revoke           -> {key}
   POST /admin/api/keys/<id>/restore          -> {key}
+  POST /admin/api/keys/<id>/delete           -> {ok, deleted}  (revoked only)
   POST /admin/api/keys/<id>/rename  {name}   -> {key}
   GET  /admin/api/leaderboard                -> {leaderboard: [...]}  (per-key
          contribution stats, ranked, each with its workers nested)
@@ -249,7 +250,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/admin/api/keys":
             self._guarded(self._handle_create_key, admin=True)
         elif path.startswith("/admin/api/keys/") and path.rsplit("/", 1)[1] in (
-                "revoke", "restore", "rename"):
+                "revoke", "restore", "rename", "delete"):
             action = path.rsplit("/", 1)[1]
             self._guarded(lambda: self._handle_key_action(action), admin=True)
         else:
@@ -351,6 +352,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, {"key": self.state.revoke_api_key(key_id)})
         elif action == "restore":
             self._send(200, {"key": self.state.restore_api_key(key_id)})
+        elif action == "delete":
+            self._send(200, self.state.delete_api_key(key_id))
         else:  # rename
             body = self._read_json()
             self._send(200, {"key": self.state.rename_api_key(key_id, body.get("name"))})

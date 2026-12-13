@@ -403,7 +403,8 @@ function renderKeysView() {
             ? `<button onclick="saveRename(${k.key_id})">save</button>`
             : `<button onclick="startRename(${k.key_id})">rename</button>
                ${k.revoked_at
-                 ? `<button onclick="restoreKey(${k.key_id})">restore</button>`
+                 ? `<button onclick="restoreKey(${k.key_id})">restore</button>
+                    <button onclick="deleteKey(${k.key_id})">delete</button>`
                  : `<button onclick="revokeKey(${k.key_id})">revoke</button>`}`}</td>
         </tr>`).join("")}
       </table>` : `<div class="muted">No keys yet — create one above.</div>`}
@@ -441,6 +442,14 @@ async function keyAction(id, action, body) {
 
 function revokeKey(id) { keyAction(id, "revoke"); }
 function restoreKey(id) { keyAction(id, "restore"); }
+async function deleteKey(id) {
+  const k = (KEYS || []).find((x) => x.key_id === id);
+  if (!confirm(`Delete key "${k ? k.name : id}" and its stats? This cannot be undone.`)) return;
+  try {
+    await keysFetch(`/admin/api/keys/${id}/delete`);
+  } catch (e) { $("statusdot").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+  await loadKeys();
+}
 function startRename(id) { RENAMING = id; loadKeys(); }
 function cancelRename() { RENAMING = 0; loadKeys(); }
 async function saveRename(id) {
