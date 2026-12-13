@@ -72,6 +72,30 @@
   #drawer.open { display: block; }
   #drawer .close { float: right; }
   #drawer h3 { color: var(--accent); margin: 0 0 4px; }
+  /* full-screen candidate overlay */
+  #candfull { position: fixed; inset: 0; z-index: 30; background: var(--bg);
+              overflow-y: auto; padding: 16px 20px; display: none; }
+  #candfull.open { display: block; }
+  #candfull .cfclose { float: right; }
+  #candfull .cfbar { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap;
+                     border-bottom: 1px solid var(--border);
+                     padding-bottom: 10px; margin-bottom: 14px; }
+  #candfull .cfbar h2 { margin: 0; color: var(--accent); }
+  #candfull .cfgrid { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+                      gap: 14px; align-items: start; }
+  #candfull .cfstack > .card { margin-bottom: 14px; }
+  @media (max-width: 980px) { #candfull .cfgrid { grid-template-columns: 1fr; } }
+  .deckgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 10px; }
+  .dcell { position: relative; text-align: center; }
+  .dcell img { width: 100%; aspect-ratio: 146 / 204; object-fit: cover; display: block;
+               border-radius: 6px; border: 1px solid var(--border); background: #21262d; }
+  .dcell .dcnt { position: absolute; top: 4px; right: 4px; background: #0d1117e0;
+                 border: 1px solid var(--accent); color: var(--accent); font-weight: bold;
+                 font-size: 12px; border-radius: 6px; padding: 0 6px; }
+  .dcell .dname { font-size: 11px; margin-top: 3px; line-height: 1.25;
+                  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+                  overflow: hidden; }
+  #drawer .cfexpand { float: right; margin-right: 8px; }
   .deckcols { columns: 2; column-gap: 18px; font-size: 12.5px; }
   .deckcols div { break-inside: avoid; }
   .cnt { color: var(--accent); font-weight: bold; }
@@ -207,6 +231,7 @@
   <main id="main"><div class="card muted">Log in with the server token or an API key to load data.</div></main>
 </div>
 <div id="drawer"></div>
+<div id="candfull"></div>
 
 <script>
 "use strict";
@@ -218,6 +243,8 @@ let IS_ADMIN = false;       // server token vs read-only api-key login
 let DRAWER_CTX = null;      // candidate context of the open drawer (match view uses it)
 let NAV_GEN = 0;            // bumped by every view-render call; stale in-flight renders abort
 let DRAWER_GEN = 0;         // bumped by drawer open/close; stale candidate renders abort
+let FULL_GEN = 0;           // bumped by full-screen candidate open/close; stale renders abort
+let FULL_OPEN_ID = null;    // candidate id the full-screen overlay shows (set synchronously)
 let REFRESH_BUSY = false;   // only one overview refresh in flight at a time
 let MAIN_ROUTE = "#overview"; // last non-candidate route (drawer-close returns here)
 let ROUTE_SUPPRESS = false;   // true while the router drives a render (no hash rewrites)
@@ -1711,6 +1738,130 @@ document.addEventListener("keydown", (ev) => {
   else if (ev.key === "End") { ev.preventDefault(); gameSeek(GAME.g.steps.length - 1); }
 });
 
+// ---------- full-screen candidate view ----------
+// A full-screen overlay above the drawer: the same candidate data, but the
+// deck renders as a grid of large card images (the drawer's 21px thumbnails
+// are hard to read). Deep-linkable as #candidate/<id>/full; Esc/✕ returns to
+// the drawer underneath (history) or to the parent main route.
+function hideCandFull() {
+  FULL_OPEN_ID = null;
+  $("candfull").classList.remove("open");
+}
+
+function closeFull() {
+  hideCandFull();
+  if ($("drawer").classList.contains("open")) {
+    history.back();  // back to the drawer route underneath
+  } else {
+    history.replaceState(null, "", MAIN_ROUTE);
+    applyRoute(MAIN_ROUTE);
+  }
+}
+
+async function openCandidateFull(candId) {
+  const gen = ++FULL_GEN;
+  FULL_OPEN_ID = candId;  // sync, so the router's bounce-back is a no-op
+  syncHash(`#candidate/${candId}/full`);
+  $("candfull").innerHTML =
+    `<div class="loadingcard"><span class="spinner"></span>Loading candidate…</div>`;
+  $("candfull").classList.add("open");
+  try {
+    const d = await api(`/admin/api/candidate/${candId}`);
+    if (gen !== FULL_GEN) return;
+    renderCandidateFull(d);
+    queueCardImages(d.decklist.map((x) => x.card));
+  } catch (e) {
+    if (gen !== FULL_GEN) return;
+    $("candfull").innerHTML = `<button class="close" onclick="closeFull()">✕</button>
+      <div class="err">Could not load candidate: ${esc(e.message)}</div>`;
+  }
+}
+
+function deckCell(x) {
+  return `<div class="dcell" title="${esc(x.card)} ×${x.count}">`
+    + `<img data-card="${esc(x.card)}" alt="" loading="lazy">`
+    + `<span class="dcnt">×${x.count}</span>`
+    + `<div class="dname">${esc(x.card)}</div></div>`;
+}
+
+function renderCandidateFull(d) {
+  const c = d.candidate;
+  const nonlands = d.decklist.filter((x) => !x.is_land);
+  const lands = d.decklist.filter((x) => x.is_land);
+  const outcomes = { win: "win", loss: "loss", draw: "draw" };
+  const sum = (xs) => xs.reduce((s, x) => s + x.count, 0);
+  $("candfull").innerHTML = `
+    <button class="close cfclose" onclick="closeFull()" title="close (Esc)">✕</button>
+    <div class="cfbar">
+      <h2>${esc(c.name)}</h2>
+      <span class="fit" style="color:${fitColor(c.fitness)}">${fitText(c.fitness)}</span>
+      <span>${markers(c)}</span>
+      <span class="muted">agent ${esc(c.agent || "?")} · run ${c.run_id} · gen ${c.gen} ·
+        ${c.wins}-${c.losses}${c.draws ? "-" + c.draws : ""} in ${c.games} games
+        ${d.gen_rank ? `· rank ${d.gen_rank}/${d.gen_size} this generation` : ""}
+        ${c.incomplete ? '<span class="draw">(incomplete)</span>' : ""}</span>
+    </div>
+    <div class="cfgrid">
+      <div>
+        <div class="card" style="padding:12px">
+          <h3>Deck — nonlands (${nonlands.length} distinct · ${sum(nonlands)} cards)</h3>
+          <div class="deckgrid">${nonlands.map(deckCell).join("")}</div>
+        </div>
+        <div class="card" style="padding:12px;margin-top:14px">
+          <h3>Lands (${lands.length} distinct · ${sum(lands)} cards)</h3>
+          <div class="deckgrid">${lands.map(deckCell).join("")}</div>
+        </div>
+      </div>
+      <div class="cfstack">
+        ${(d.per_opp || []).length ? `<div class="card" style="padding:12px">
+          <h3>By opponent</h3>
+          ${d.per_opp.map((o) => `<span class="chip static" title="${esc(d.pool_names[o.opp] || "")}">vs ${esc(o.opp)}${d.pool_names[o.opp] ? " → " + esc(d.pool_names[o.opp]) : ""}:
+            <b class="win">${o.wins}</b>-<b class="loss">${o.losses}</b>${o.draws ? "-" + o.draws : ""}</span>`).join("")}
+        </div>` : ""}
+        <div class="card" style="padding:12px">
+          <h3>Parents</h3>
+          ${c.parent_a || c.parent_b
+            ? [c.parent_a, c.parent_b].filter(Boolean).map((p) =>
+                `<span class="chip static">${esc(p)}</span>`).join("")
+            : '<span class="muted">none (seed/immigrant)</span>'}
+        </div>
+        <div class="card" style="padding:12px">
+          <h3>Mutation trail</h3>
+          ${(c.mutation_ops || []).length
+            ? (c.mutation_ops || []).map((o) => `<div style="font-size:12.5px">• ${esc(o)}</div>`).join("")
+            : '<span class="muted">—</span>'}
+        </div>
+        ${d.ancestors.length ? `<div class="card" style="padding:12px">
+          <h3>Ancestors</h3>
+          ${d.ancestors.map((a) => `<span class="chip" onclick="openCandidate(${a.cand_id})">
+            ${esc(a.name)} <b style="color:${fitColor(a.fitness)}">${fitText(a.fitness)}</b></span>`).join("")}
+        </div>` : ""}
+        ${d.children.length ? `<div class="card" style="padding:12px">
+          <h3>Children</h3>
+          ${d.children.map((ch) => `<span class="chip" onclick="openCandidate(${ch.cand_id})">
+            ${esc(ch.name)} <b style="color:${fitColor(ch.fitness)}">${fitText(ch.fitness)}</b></span>`).join("")}
+        </div>` : ""}
+      </div>
+    </div>
+    <div class="card" style="padding:12px;margin-top:14px">
+      <h3>Games (${d.games.length})</h3>
+      <table>
+        <tr><th></th><th>opp</th><th>seed</th><th>seat</th><th>result</th><th>turns</th><th>actions</th><th>time</th><th>illegal</th><th>note</th></tr>
+        ${d.games.map((g) => `
+        <tr${g.unit_game_id ? ` data-game="${esc(g.unit_game_id)}" class="clickable" title="▶ watch this game"` : ""}><td>${g.unit_game_id ? "▶" : ""}</td>
+            <td title="${esc(d.pool_names[g.opp_name] || "")}">${esc(g.opp_name)}</td>
+            <td class="muted">${g.seed}</td><td>${g.seat}</td>
+            <td class="${outcomes[g.outcome] || ""}">${esc(g.outcome || "?")}</td>
+            <td class="muted">${g.turns ?? "?"}</td>
+            <td class="muted">${g.actions ?? "?"}</td>
+            <td class="muted">${fmtMs(g.duration_ms)}</td>
+            <td class="${g.illegal_count ? "err" : "muted"}">${g.illegal_count ?? 0}</td>
+            <td class="muted" style="font-size:11px">${esc(g.draw_reason || g.exception || (g.salvaged ? "salvaged" : ""))}</td></tr>`).join("")}
+      </table>
+    </div>
+    <div class="muted" style="font-size:11px;word-break:break-all;margin-top:10px">${esc(c.deck_hash)}<br>${esc(c.deck_file || "")}</div>`;
+}
+
 async function openCandidate(candId) {
   const gen = ++DRAWER_GEN;
   DRAWER_ROUTE_ID = candId;  // sync, so the router's bounce-back is a no-op
@@ -1730,6 +1881,7 @@ async function openCandidate(candId) {
     const outcomes = { win: "win", loss: "loss", draw: "draw" };
     $("drawer").innerHTML = `
       <button class="close" onclick="closeDrawer()">✕</button>
+      <button class="close cfexpand" onclick="openCandidateFull(${c.cand_id})" title="full-screen candidate view">⛶</button>
       <h3>${esc(c.name)}
         <span class="fit" style="color:${fitColor(c.fitness)}">${fitText(c.fitness)}</span>
         <span class="muted" style="font-weight:normal">${markers(c)}</span></h3>
@@ -1812,7 +1964,11 @@ function closeDrawer() {
     applyRoute(MAIN_ROUTE);
   }
 }
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if ($("candfull").classList.contains("open")) closeFull();
+  else closeDrawer();
+});
 
 // ---------- auto refresh ----------
 function startAuto() {
@@ -1828,7 +1984,7 @@ function stopAuto() { if (AUTO_TIMER) clearInterval(AUTO_TIMER); }
 // a debounced hashchange handler applies it, so browser back/forward traverse
 // panel views and shared links land on the right view after login.
 const ROUTE_RE =
-  /^#(overview|keys|leaderboard|epoch\/\d+|lineage\/\d+|candidate\/\d+|game\/[A-Za-z0-9._-]+)$/;
+  /^#(overview|keys|leaderboard|epoch\/\d+|lineage\/\d+|candidate\/\d+(\/full)?|game\/[A-Za-z0-9._-]+)$/;
 
 function routeOfVIEW(v) {
   if (!v) return "#overview";
@@ -1861,14 +2017,23 @@ function applyRoute(hash) {
   try {
     const parts = route.slice(1).split("/");
     const name = parts[0], arg = parts[1];
+    if (name === "candidate" && parts[2] === "full") {
+      // Full-screen candidate overlay — the view underneath (and the drawer,
+      // if open) stay as they are.
+      if (FULL_OPEN_ID === +arg && $("candfull").classList.contains("open")) return;
+      openCandidateFull(+arg);
+      return;
+    }
     if (name === "candidate") {
       // Drawer overlay — the main view underneath stays as it is.
+      hideCandFull();  // focus left the full-screen overlay
       if (DRAWER_ROUTE_ID === +arg && $("drawer").classList.contains("open")) return;
       openCandidate(+arg);
       return;
     }
     MAIN_ROUTE = route;
     if ($("drawer").classList.contains("open")) closeDrawer();
+    hideCandFull();
     // Already showing this view? Skip the re-render (back/forward is instant).
     // VIEW=null (fresh load) must NOT match — the overview still has to render.
     if (VIEW && route === routeOfVIEW(VIEW)) return;
@@ -1892,6 +2057,11 @@ window.addEventListener("hashchange", () => {
 (async function boot() {
   // Match view: game rows in the candidate drawer open the play-by-play replay.
   $("drawer").addEventListener("click", (ev) => {
+    const tr = ev.target.closest("tr[data-game]");
+    if (tr && tr.dataset.game) openGame(tr.dataset.game);
+  });
+  // Full-screen candidate view: game rows open the replay too.
+  $("candfull").addEventListener("click", (ev) => {
     const tr = ev.target.closest("tr[data-game]");
     if (tr && tr.dataset.game) openGame(tr.dataset.game);
   });
