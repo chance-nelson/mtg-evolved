@@ -75,8 +75,20 @@
   .deckcols { columns: 2; column-gap: 18px; font-size: 12.5px; }
   .deckcols div { break-inside: avoid; }
   .cnt { color: var(--accent); font-weight: bold; }
-  #treewrap { overflow: auto; background: var(--panel); border: 1px solid var(--border);
-              border-radius: 8px; padding: 8px; }
+  #treewrap { overflow: hidden; position: relative; background: var(--panel);
+              border: 1px solid var(--border); border-radius: 8px;
+              height: calc(100vh - 340px); min-height: 420px; }
+  #treewrap svg { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; }
+  #treewrap svg.panning { cursor: grabbing; }
+  /* level of detail: far = coloured dots only, mid = + edges, near = full text */
+  #treesvg.lod-far .edge, #treesvg.lod-far .node text, #treesvg.lod-far .genlabel { display: none; }
+  #treesvg.lod-mid .node text, #treesvg.lod-mid .genlabel { display: none; }
+  #treesvg.dimmed .node:not(.hl), #treesvg.dimmed .edge:not(.hl) { opacity: 0.12; }
+  #treesvg .node.hl rect { stroke: var(--accent); stroke-width: 2; }
+  #zoombar { position: absolute; top: 10px; right: 10px; z-index: 5; display: flex;
+             gap: 6px; align-items: center; padding: 4px 8px; font-size: 12px;
+             background: var(--bg); border: 1px solid var(--border); border-radius: 8px; }
+  #zoombar button { min-width: 26px; }
   svg text { font-family: inherit; }
   .node { cursor: pointer; }
   .node:hover rect { stroke: var(--accent); stroke-width: 2; }
@@ -652,32 +664,44 @@ async function openLineage(runId, name) {
     VIEW = { kind: "lineage", runId, name };
     renderSidebar();
     const cands = d.candidates;
-    const maxGen = Math.max(...cands.map((c) => c.gen), 0);
+    if (!cands.length) {
+      $("main").innerHTML = `<div class="card muted">No candidates in run ${d.run_id}.</div>`;
+      return;
+    }
     const byName = {};
     for (const c of cands) byName[c.name] = c;
     const byGen = {};
     for (const c of cands) (byGen[c.gen] ||= []).push(c);
     for (const k in byGen) byGen[k].sort((a, b) => a.cand_id - b.cand_id);
+    const maxGen = Math.max(...cands.map((c) => c.gen), 0);
+    $("main").innerHTML =
+      `<div class="card muted">Building tree for ${cands.length} candidates…</div>`;
+    await new Promise((r) => setTimeout(r, 30)); // let the message paint first
 
-    // ── tree layout ──────────────────────────────────────────────────────
-    // Each generation is a column (x = time). Within a column, a node is
-    // placed vertically at the mean position of its parents, so children sit
-    // under the branch they came from; a collision pass keeps a minimum gap,
-    // and the block is then centred over its parents. Solid edge = parent A
-    // lineage, dashed = parent B (the crossover partner). The result reads as
-    // a family tree instead of a grid.
-    const NW = 150, NH = 38, GX = 225, SPACING = 50, PAD = 34;
-    const ypos = {};
+    // ── tree layout (top-to-bottom) ──────────────────────────────────────
+    // Each generation is a row (y = time, growing downward). Within a row a
+    // node is placed at the mean x of its parents, so children sit under the
+    // branch they came from; a collision pass keeps a minimum gap, and the
+    // block is then centred over its parents. Solid edge = parent A lineage,
+    // dashed = parent B (the crossover partner). The tree renders once into a
+    // zoomable/pannable world; CSS level-of-detail classes hide text and
+    // edges at small scales, so an overview of a huge run stays legible
+    // (dots -> structure -> full labels as you zoom in).
+    const NW = 150, NH = 38;            // node size
+    const CPX = 176;                    // horizontal pitch within a generation
+    const GY = 118;                     // vertical pitch between generations
+    const LM = 130, PT = 26, PAD = 40;  // left margin (gen labels), top, right/bottom
+    const xpos = {};
     for (let g = 0; g <= maxGen; g++) {
       const nodes = byGen[g] || [];
       if (!nodes.length) continue;
       if (g === 0) {
-        nodes.forEach((c, i) => { ypos[c.name] = i * SPACING; });
+        nodes.forEach((c, i) => { xpos[c.name] = LM + i * CPX; });
         continue;
       }
       const rows = nodes.map((c) => {
-        const ps = [c.parent_a, c.parent_b].filter((p) => p && ypos[p] != null);
-        return { c, target: ps.length ? ps.reduce((s, p) => s + ypos[p], 0) / ps.length : null };
+        const ps = [c.parent_a, c.parent_b].filter((p) => p && xpos[p] != null);
+        return { c, target: ps.length ? ps.reduce((s, p) => s + xpos[p], 0) / ps.length : null };
       });
       // parented children first (ordered by their target), parentless last
       rows.sort((a, b) => {
@@ -689,10 +713,10 @@ async function openLineage(runId, name) {
       const placed = [];
       let last = null;
       for (const r of rows) {
-        let y;
-        if (r.target == null) y = last == null ? 0 : last + SPACING;
-        else y = last == null ? r.target : Math.max(r.target, last + SPACING);
-        placed.push(y); last = y;
+        let x;
+        if (r.target == null) x = last == null ? LM : last + CPX;
+        else x = last == null ? r.target : Math.max(r.target, last + CPX);
+        placed.push(x); last = x;
       }
       const tgt = rows.filter((r) => r.target != null);
       if (tgt.length) {
@@ -702,34 +726,35 @@ async function openLineage(runId, name) {
         const shift = meanT - meanP;
         for (let i = 0; i < placed.length; i++) placed[i] += shift;
       }
-      rows.forEach((r, i) => { ypos[r.c.name] = placed[i]; });
+      rows.forEach((r, i) => { xpos[r.c.name] = placed[i]; });
     }
-    const ys0 = Object.values(ypos);
-    const minY = Math.min(...ys0);
-    for (const k in ypos) ypos[k] = ypos[k] - minY + PAD;
-    const width = PAD * 2 + maxGen * GX + NW;
-    const height = Math.max(...Object.values(ypos)) + NH + PAD;
+    const minX = Math.min(...Object.values(xpos));
+    const shiftX = LM - minX;
+    for (const k in xpos) xpos[k] += shiftX;
+    const width = Math.max(...Object.values(xpos)) + NW + PAD;
+    const height = PT + maxGen * GY + NH + PAD;
+    const rowY = (g) => PT + g * GY;
 
     let edges = "";
     for (const c of cands) {
-      const cp = { x: PAD + c.gen * GX, y: ypos[c.name] };
+      const cx = xpos[c.name] + NW / 2, cy = rowY(c.gen);
       for (const [p, primary] of [[c.parent_a, true], [c.parent_b, false]]) {
-        if (!p || ypos[p] == null || !byName[p]) continue;
-        const pp = { x: PAD + byName[p].gen * GX, y: ypos[p] };
-        const x1 = pp.x + NW, y1 = pp.y + NH / 2, x2 = cp.x, y2 = cp.y + NH / 2;
+        if (!p || xpos[p] == null || !byName[p]) continue;
+        const x1 = xpos[p] + NW / 2, y1 = rowY(byName[p].gen) + NH;
+        const x2 = cx, y2 = cy;
         edges += `<path class="edge" data-from="${esc(p)}" data-to="${esc(c.name)}"
-                   d="M ${x1} ${y1} C ${x1 + 75} ${y1}, ${x2 - 75} ${y2}, ${x2} ${y2}"
+                   d="M ${x1} ${y1} C ${x1} ${y1 + 62}, ${x2} ${y2 - 62}, ${x2} ${y2}"
                    fill="none" stroke="${primary ? "#57606a" : "#3d4450"}"
                    stroke-width="${primary ? 1.8 : 1.3}"${primary ? "" : ' stroke-dasharray="5 4"'} opacity="0.9"/>`;
       }
     }
     let nodes = "";
     for (const c of cands) {
-      const x = PAD + c.gen * GX, y = ypos[c.name];
+      const x = xpos[c.name], y = rowY(c.gen);
       const fill = fitColor(c.fitness);
       const dark = c.fitness != null && c.fitness >= 0.55;
       const fg = dark ? "#0d1117" : "#c9d1d9";
-      nodes += `<g class="node" data-name="${esc(c.name)}" transform="translate(${x},${y})" onclick="openCandidate(${c.cand_id})">
+      nodes += `<g class="node" data-name="${esc(c.name)}" transform="translate(${x},${y})" onclick="if(!window.__panned) openCandidate(${c.cand_id})">
         <rect width="${NW}" height="${NH}" rx="7" fill="${fill}" stroke="#0d1117" stroke-width="1.5"/>
         <text x="9" y="15" font-size="12" font-weight="bold" fill="${fg}">${esc(c.name)}</text>
         <text x="9" y="30" font-size="11" fill="${fg}">${fitText(c.fitness)}
@@ -742,8 +767,8 @@ async function openLineage(runId, name) {
     let genlabels = "";
     for (let g = 0; g <= maxGen; g++) {
       const sim = simByGen[g];
-      genlabels += `<text x="${PAD + g * GX + NW / 2}" y="16" font-size="11"
-                    text-anchor="middle" fill="#8b949e">gen ${g}${sim != null ? ` · sim ${sim.toFixed(2)}` : ""}</text>`;
+      genlabels += `<text class="genlabel" x="12" y="${rowY(g) + NH / 2 + 4}" font-size="11"
+                    fill="#8b949e">gen ${g}${sim != null ? ` · sim ${sim.toFixed(2)}` : ""}</text>`;
     }
     $("main").innerHTML = `
       <div class="card">
@@ -760,70 +785,139 @@ async function openLineage(runId, name) {
           <span>S seed · E elite · I immigrant · ★ champion · ◆ gen-best</span>
           <span><svg width="26" height="8"><line x1="0" y1="4" x2="26" y2="4" stroke="#57606a" stroke-width="2"/></svg> parent A
           <svg width="26" height="8"><line x1="0" y1="4" x2="26" y2="4" stroke="#3d4450" stroke-width="1.5" stroke-dasharray="5 4"/></svg> parent B (crossover)</span>
-          <span class="muted">hover a node to light up its whole family · click for details</span>
+          <span class="muted">scroll = zoom · drag = pan · hover a node to light up its whole family · click for details</span>
         </div>
-        <div id="treewrap"><svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg">
-          ${edges}${nodes}${genlabels}
-        </svg></div>
+        <div id="treewrap">
+          <div id="zoombar">
+            <button onclick="zOut()" title="zoom out">−</button>
+            <span id="zoomlvl" class="muted">100%</span>
+            <button onclick="zIn()" title="zoom in">+</button>
+            <button onclick="zFit()">fit</button>
+            <button onclick="zOne()">1:1</button>
+          </div>
+          <svg id="treesvg" xmlns="http://www.w3.org/2000/svg"><g id="world">${edges}${nodes}${genlabels}</g></svg>
+        </div>
       </div>`;
 
+    // ── zoom & pan ────────────────────────────────────────────────────────
+    const svg = $("treesvg"), wrap = $("treewrap"), world = $("world");
+    let z = { s: 1, x: 0, y: 0 };
+    const zApply = () => {
+      world.setAttribute("transform", `translate(${z.x},${z.y}) scale(${z.s})`);
+      // level of detail: far = coloured dots, mid = + edges, near = full text
+      svg.classList.toggle("lod-far", z.s < 0.22);
+      svg.classList.toggle("lod-mid", z.s >= 0.22 && z.s < 0.6);
+      $("zoomlvl").textContent = Math.round(z.s * 100) + "%";
+    };
+    const zAt = (ns, mx, my) => {
+      ns = Math.min(8, Math.max(0.02, ns));
+      z = { s: ns, x: mx - (mx - z.x) * (ns / z.s), y: my - (my - z.y) * (ns / z.s) };
+      zApply();
+    };
+    window.zFit = () => {
+      const r = wrap.getBoundingClientRect();
+      const s = Math.max(0.02, Math.min((r.width - 12) / width, (r.height - 12) / height));
+      z = { s, x: (r.width - width * s) / 2, y: (r.height - height * s) / 2 };
+      zApply();
+    };
+    window.zIn = () => { const r = wrap.getBoundingClientRect(); zAt(z.s * 1.5, r.width / 2, r.height / 2); };
+    window.zOut = () => { const r = wrap.getBoundingClientRect(); zAt(z.s / 1.5, r.width / 2, r.height / 2); };
+    window.zOne = () => { z = { s: 1, x: 0, y: 0 }; zApply(); };
+    wrap.addEventListener("wheel", (ev) => {
+      ev.preventDefault();
+      const r = wrap.getBoundingClientRect();
+      zAt(z.s * Math.exp(-ev.deltaY * 0.0016), ev.clientX - r.left, ev.clientY - r.top);
+    }, { passive: false });
+    let pan = null;
+    svg.addEventListener("pointerdown", (ev) => {
+      if (ev.button !== 0) return;
+      pan = { x: ev.clientX, y: ev.clientY, zx: z.x, zy: z.y, moved: false };
+      window.__panned = false;
+      const move = (e2) => {
+        if (!pan) return;
+        const dx = e2.clientX - pan.x, dy = e2.clientY - pan.y;
+        if (!pan.moved && Math.abs(dx) + Math.abs(dy) > 3) {
+          pan.moved = true; window.__panned = true; svg.classList.add("panning");
+        }
+        if (pan.moved) { z.x = pan.zx + dx; z.y = pan.zy + dy; zApply(); }
+      };
+      const up = () => {
+        pan = null; svg.classList.remove("panning");
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", up);
+      };
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", up);
+    });
+    zFit();
+
     // ── hover: highlight the full relatedness (ancestors + descendants) ──
+    // Family sets are computed lazily and memoised per hovered node (the old
+    // all-nodes precompute was quadratic-ish on large runs), and dimming is
+    // one root class plus .hl on the family — a hover only touches the
+    // highlighted elements, never every element in the tree.
     const childrenOf = {};
     for (const c of cands) {
       for (const p of [c.parent_a, c.parent_b]) {
         if (p) (childrenOf[p] ||= []).push(c.name);
       }
     }
-    const related = {};
-    for (const c of cands) {
-      const set = new Set([c.name]);
-      const up = [c.name];                       // ancestors via both parents
+    const nodeEls = {};
+    svg.querySelectorAll(".node").forEach((el) => { nodeEls[el.dataset.name] = el; });
+    const edgeEls = svg.querySelectorAll(".edge");
+    const famCache = {};
+    const familyOf = (n) => {
+      if (famCache[n]) return famCache[n];
+      const set = new Set([n]);
+      const up = [n];
       while (up.length) {
-        const n = up.pop();
-        const node = byName[n];
+        const node = byName[up.pop()];
         if (!node) continue;
         for (const p of [node.parent_a, node.parent_b]) {
           if (p && byName[p] && !set.has(p)) { set.add(p); up.push(p); }
         }
       }
-      const down = [c.name];                     // descendants
+      const down = [n];
       while (down.length) {
-        const n = down.pop();
-        for (const ch of (childrenOf[n] || [])) {
+        const m = down.pop();
+        for (const ch of (childrenOf[m] || [])) {
           if (!set.has(ch)) { set.add(ch); down.push(ch); }
         }
       }
-      related[c.name] = set;
-    }
-    const main = $("main");
-    if (typeof main.querySelectorAll === "function") {
-      const paint = (name) => {
-        const set = name ? related[name] : null;
-        main.querySelectorAll(".node, .edge").forEach((el) => {
-          let on = true;
-          if (set) {
-            on = el.classList.contains("node")
-              ? set.has(el.dataset.name)
-              : (set.has(el.dataset.from) && set.has(el.dataset.to));
-          }
-          el.style.opacity = set ? (on ? "1" : "0.12") : "";
-        });
-      };
-      main.onmouseover = (ev) => {
-        const t = ev.target;
-        const g = t && t.closest ? t.closest(".node") : null;
-        if (g && g.dataset && g.dataset.name) paint(g.dataset.name);
-      };
-      main.onmouseout = (ev) => {
-        const t = ev.target;
-        const g = t && t.closest ? t.closest(".node") : null;
-        if (g) paint(null);
-      };
-    }
+      famCache[n] = set;
+      return set;
+    };
+    let hlEls = [];
+    const paint = (nm) => {
+      for (const el of hlEls) el.classList.remove("hl");
+      hlEls = [];
+      if (!nm) { svg.classList.remove("dimmed"); return; }
+      const set = familyOf(nm);
+      svg.classList.add("dimmed");
+      for (const n of set) {
+        const el = nodeEls[n];
+        if (el) { el.classList.add("hl"); hlEls.push(el); }
+      }
+      for (const el of edgeEls) {
+        if (set.has(el.dataset.from) && set.has(el.dataset.to)) {
+          el.classList.add("hl"); hlEls.push(el);
+        }
+      }
+    };
+    svg.addEventListener("mouseover", (ev) => {
+      const g = ev.target.closest ? ev.target.closest(".node") : null;
+      if (g && g.dataset.name) paint(g.dataset.name);
+    });
+    svg.addEventListener("mouseout", (ev) => {
+      const g = ev.target.closest ? ev.target.closest(".node") : null;
+      if (!g) return;
+      const to = ev.relatedTarget && ev.relatedTarget.closest
+        ? ev.relatedTarget.closest(".node") : null;
+      if (to !== g) paint(null);
+    });
     closeDrawer();
   } catch (e) { $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`; }
 }
-
 // ---------- candidate drawer ----------
 async function openCandidate(candId) {
   try {

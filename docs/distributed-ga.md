@@ -152,12 +152,17 @@ What it shows:
   in-flight units with their errors, and collapsible decklists for every
   seed and pool deck.
 - **Lineage** — an SVG family tree per run, laid out so each child sits under
-  the branch it came from: one column per generation (labelled with that
-  generation's deck diversity), nodes coloured by fitness, a **solid edge for
-  the parent-A lineage and a dashed edge for the parent-B crossover partner**,
-  markers for seeds (S), elites (E), immigrants (I), champions (★) and
-  generation bests (◆). **Hovering a node lights up its whole family** (all
-  ancestors and descendants, via either parent) and dims the rest; clicking
+  the branch it came from: one row per generation growing top-to-bottom
+  (generation labels on the left carry that generation's deck diversity),
+  nodes coloured by fitness, a **solid edge for the parent-A lineage and a
+  dashed edge for the parent-B crossover partner**, markers for seeds (S),
+  elites (E), immigrants (I), champions (★) and generation bests (◆). The
+  tree is **zoomable and pannable** (scroll / drag, plus fit and 1:1
+  buttons) with level-of-detail rendering — at overview zoom a huge run shows
+  coloured dots per generation band, edges appear at mid zoom, full node
+  labels at close zoom — so very large generations stay usable. **Hovering a
+  node lights up its whole family** (all ancestors and descendants, via
+  either parent; computed lazily per hover) and dims the rest; clicking
   opens the detail drawer.
 - **Individuals** — clicking a node opens a drawer with the decklist
   (nonbasics + lands), the mutation trail, a per-opponent win/loss breakdown
