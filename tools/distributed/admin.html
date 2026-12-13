@@ -190,6 +190,7 @@
 </header>
 <div id="layout">
   <nav id="sidebar">
+    <div class="sideitem" id="homenavitem" onclick="openOverview()">Overview</div>
     <h2>Epochs</h2>
     <div id="epochlist" class="muted">—</div>
     <h2>Clients</h2>
@@ -218,6 +219,10 @@ let DRAWER_CTX = null;      // candidate context of the open drawer (match view 
 let NAV_GEN = 0;            // bumped by every view-render call; stale in-flight renders abort
 let DRAWER_GEN = 0;         // bumped by drawer open/close; stale candidate renders abort
 let REFRESH_BUSY = false;   // only one overview refresh in flight at a time
+let MAIN_ROUTE = "#overview"; // last non-candidate route (drawer-close returns here)
+let ROUTE_SUPPRESS = false;   // true while the router drives a render (no hash rewrites)
+let ROUTE_TIMER = null;       // hashchange debounce handle
+let DRAWER_ROUTE_ID = null;   // candidate id the drawer route points at (set synchronously)
 
 // Apply the credential tier from /admin/api/session: api-key logins get the
 // panel read-only — the API-keys section (view + controls) is server-token only.
@@ -261,7 +266,7 @@ async function tryLogin() {
     OVERVIEW = ov;
     applySession(sess);
     renderSidebar();
-    openOverview();
+    applyRoute(location.hash || "#overview");  // deep link lands on its view
     startAuto();
   } catch (e) { if (e.message !== "401") showLogin("error: " + e.message); }
 }
@@ -393,10 +398,12 @@ function renderSidebar() {
   document.querySelectorAll("[data-epoch]").forEach((el) => {
     if (VIEW && VIEW.kind === "epoch" && +el.dataset.epoch === VIEW.id) el.classList.add("active");
   });
+  const hn = $("homenavitem");
+  if (hn) hn.classList.toggle("active", !VIEW || VIEW.kind === "overview");
   const kn = $("keysnavitem");
-  if (kn && VIEW && VIEW.kind === "keys") kn.classList.add("active");
+  if (kn) kn.classList.toggle("active", !!VIEW && VIEW.kind === "keys");
   const ln = $("lbnavitem");
-  if (ln && VIEW && VIEW.kind === "leaderboard") ln.classList.add("active");
+  if (ln) ln.classList.toggle("active", !!VIEW && VIEW.kind === "leaderboard");
 }
 
 async function refreshOverview() {
@@ -416,6 +423,7 @@ async function refreshOverview() {
 
 function openOverview() {
   NAV_GEN++;  // synchronous nav — still invalidate in-flight view renders
+  syncHash("#overview");
   VIEW = { kind: "overview" };
   renderSidebar();
   renderOverviewBody();
@@ -467,6 +475,7 @@ async function openKeys() {
     $("statusdot").innerHTML = `<span class="err">api-key management is server-token only</span>`;
     return;
   }
+  syncHash("#keys");
   VIEW = { kind: "keys" };
   renderSidebar();
   await loadKeys();
@@ -583,6 +592,7 @@ let LB = null;
 let LB_EXPANDED = new Set();   // key ids whose worker table is open (survives refresh)
 
 async function openLeaderboard() {
+  syncHash("#leaderboard");
   VIEW = { kind: "leaderboard" };
   renderSidebar();
   await loadLeaderboard();
@@ -652,6 +662,7 @@ function renderLeaderboard() {
 // ---------- epoch detail ----------
 async function openEpoch(id, keepDrawer) {
   const gen = ++NAV_GEN;
+  syncHash(`#epoch/${id}`);
   // A refresh re-render of the epoch already on screen stays spinner-free;
   // a fresh navigation shows a loading card immediately.
   const wasCurrent = VIEW && VIEW.kind === "epoch" && VIEW.id === id;
@@ -793,6 +804,7 @@ function resolveRuns(rows, gap) {
 
 async function openLineage(runId, name) {
   const gen = ++NAV_GEN;
+  syncHash(`#lineage/${runId}`);
   VIEW = { kind: "lineage", runId, name };
   renderSidebar();
   closeDrawer();
@@ -1424,6 +1436,7 @@ function gameEventLines(st) {
 
 async function openGame(gameId) {
   const gen = ++NAV_GEN;
+  syncHash(`#game/${encodeURIComponent(gameId)}`);
   stopGameplay();
   VIEW = { kind: "game", gameId };
   renderSidebar();
@@ -1682,6 +1695,7 @@ function stopGameplay() {
 
 function closeGame() {
   stopGameplay();
+  MAIN_ROUTE = "#overview";  // the candidate drawer re-focuses over overview
   VIEW = null;
   openOverview();
   if (DRAWER_CTX && DRAWER_CTX.candId) openCandidate(DRAWER_CTX.candId);
@@ -1699,6 +1713,8 @@ document.addEventListener("keydown", (ev) => {
 
 async function openCandidate(candId) {
   const gen = ++DRAWER_GEN;
+  DRAWER_ROUTE_ID = candId;  // sync, so the router's bounce-back is a no-op
+  syncHash(`#candidate/${candId}`);
   // Open immediately with a spinner so the click feels instant; a stale
   // response (drawer closed or another candidate opened meanwhile) aborts.
   $("drawer").innerHTML =
@@ -1787,7 +1803,14 @@ async function openCandidate(candId) {
 
 function closeDrawer() {
   DRAWER_GEN++;  // invalidate any in-flight candidate render
+  DRAWER_ROUTE_ID = null;
   $("drawer").classList.remove("open");
+  // If the drawer was the focused route, hand the URL back to the underlying
+  // main view (replaceState — closing must not add a history entry).
+  if (!ROUTE_SUPPRESS && /^#candidate\//.test(location.hash)) {
+    history.replaceState(null, "", MAIN_ROUTE);
+    applyRoute(MAIN_ROUTE);
+  }
 }
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
 
@@ -1797,6 +1820,73 @@ function startAuto() {
   AUTO_TIMER = setInterval(() => { if ($("autochk").checked) refreshOverview(); }, 5000);
 }
 function stopAuto() { if (AUTO_TIMER) clearInterval(AUTO_TIMER); }
+
+// ---------- deep links / browser history ----------
+// The URL hash is the panel's addressable state: #overview, #epoch/<id>,
+// #lineage/<runId>, #candidate/<candId> (a drawer overlay over the last main
+// route), #game/<gameId>, #keys, #leaderboard. View functions sync the hash;
+// a debounced hashchange handler applies it, so browser back/forward traverse
+// panel views and shared links land on the right view after login.
+const ROUTE_RE =
+  /^#(overview|keys|leaderboard|epoch\/\d+|lineage\/\d+|candidate\/\d+|game\/[A-Za-z0-9._-]+)$/;
+
+function routeOfVIEW(v) {
+  if (!v) return "#overview";
+  switch (v.kind) {
+    case "epoch": return `#epoch/${v.id}`;
+    case "lineage": return `#lineage/${v.runId}`;
+    case "game": return `#game/${encodeURIComponent(v.gameId)}`;
+    case "keys": return "#keys";
+    case "leaderboard": return "#leaderboard";
+    default: return "#overview";
+  }
+}
+
+// Hash navigation from a view function: suppressed while the router is
+// applying a route (prevents bounce loops); a no-op when already on the
+// route, so repeated clicks don't pile up history entries.
+function syncHash(route) {
+  if (ROUTE_SUPPRESS) return;
+  // Track the drawer's parent route even when the hash already matches
+  // (direct/repeat navigation must not leave MAIN_ROUTE stale).
+  if (!/^#candidate\//.test(route)) MAIN_ROUTE = route;
+  if (location.hash === route) return;
+  location.hash = route;
+}
+
+function applyRoute(hash) {
+  let route = hash || "#overview";
+  if (!ROUTE_RE.test(route)) route = "#overview";  // garbage -> home
+  ROUTE_SUPPRESS = true;
+  try {
+    const parts = route.slice(1).split("/");
+    const name = parts[0], arg = parts[1];
+    if (name === "candidate") {
+      // Drawer overlay — the main view underneath stays as it is.
+      if (DRAWER_ROUTE_ID === +arg && $("drawer").classList.contains("open")) return;
+      openCandidate(+arg);
+      return;
+    }
+    MAIN_ROUTE = route;
+    if ($("drawer").classList.contains("open")) closeDrawer();
+    // Already showing this view? Skip the re-render (back/forward is instant).
+    // VIEW=null (fresh load) must NOT match — the overview still has to render.
+    if (VIEW && route === routeOfVIEW(VIEW)) return;
+    if (name === "overview") openOverview();
+    else if (name === "epoch") openEpoch(+arg);
+    else if (name === "lineage") openLineage(+arg, "");
+    else if (name === "game") openGame(arg);
+    else if (name === "keys") openKeys();
+    else if (name === "leaderboard") openLeaderboard();
+  } finally { ROUTE_SUPPRESS = false; }
+}
+
+window.addEventListener("hashchange", () => {
+  clearTimeout(ROUTE_TIMER);
+  // Debounce: rapid hash changes (closeGame pushes overview + candidate in
+  // one go) apply once, against the final hash.
+  ROUTE_TIMER = setTimeout(() => applyRoute(location.hash), 0);
+});
 
 // ---------- boot ----------
 (async function boot() {
@@ -1814,7 +1904,7 @@ function stopAuto() { if (AUTO_TIMER) clearInterval(AUTO_TIMER); }
     OVERVIEW = ov;
     applySession(sess);
     renderSidebar();
-    openOverview();
+    applyRoute(location.hash || "#overview");  // deep link lands on its view
     startAuto();
   } catch (e) { showLogin(""); }
 })();
