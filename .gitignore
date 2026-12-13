@@ -22,6 +22,7 @@ __pycache__/
 
 # ── secrets and local configuration ────────────────────────────────────────
 distributed/docker/.env
+distributed/docker/.env.c2
 
 # ── databases (experiment records live in runs/, never in the repo) ────────
 *.db
