@@ -144,6 +144,12 @@
   .deckrow { display: flex; align-items: center; gap: 5px; margin: 2px 0; }
   .dimg { width: 21px; height: 29px; object-fit: cover; border-radius: 2px;
           border: 1px solid var(--border); background: #21262d; flex: none; }
+  /* loading feedback */
+  .spinner { display: inline-block; width: 15px; height: 15px; border: 2px solid var(--border);
+             border-top-color: var(--accent); border-radius: 50%;
+             animation: c2spin .8s linear infinite; vertical-align: -3px; margin-right: 8px; }
+  @keyframes c2spin { to { transform: rotate(360deg); } }
+  .loadingcard { padding: 16px; color: var(--muted); }
   .ppcounts { font-size: 12px; margin-top: 6px; }
   .turnbanner { font-size: 13px; color: var(--muted); margin-bottom: 4px; }
   .actionline { font-size: 17px; font-weight: bold; margin: 4px 0 8px;
@@ -209,6 +215,9 @@ let VIEW = null;            // {kind:"overview"} | {kind:"epoch", id} | {kind:"l
 let AUTO_TIMER = null;
 let IS_ADMIN = false;       // server token vs read-only api-key login
 let DRAWER_CTX = null;      // candidate context of the open drawer (match view uses it)
+let NAV_GEN = 0;            // bumped by every view-render call; stale in-flight renders abort
+let DRAWER_GEN = 0;         // bumped by drawer open/close; stale candidate renders abort
+let REFRESH_BUSY = false;   // only one overview refresh in flight at a time
 
 // Apply the credential tier from /admin/api/session: api-key logins get the
 // panel read-only — the API-keys section (view + controls) is server-token only.
@@ -391,6 +400,8 @@ function renderSidebar() {
 }
 
 async function refreshOverview() {
+  if (REFRESH_BUSY) return;  // a slow response must not stack refreshes
+  REFRESH_BUSY = true;
   try {
     OVERVIEW = await api("/admin/api/overview");
     $("statusdot").textContent = "connected";
@@ -400,9 +411,11 @@ async function refreshOverview() {
     else if (VIEW.kind === "keys" && !RENAMING) loadKeys();
     else if (VIEW.kind === "leaderboard") loadLeaderboard();
   } catch (e) { $("statusdot").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+  finally { REFRESH_BUSY = false; }
 }
 
 function openOverview() {
+  NAV_GEN++;  // synchronous nav — still invalidate in-flight view renders
   VIEW = { kind: "overview" };
   renderSidebar();
   renderOverviewBody();
@@ -460,8 +473,10 @@ async function openKeys() {
 }
 
 async function loadKeys() {
+  const gen = ++NAV_GEN;
   try {
     KEYS = (await api("/admin/api/keys")).keys;
+    if (gen !== NAV_GEN) return;
     if (VIEW && VIEW.kind === "keys") renderKeysView();
   } catch (e) { $("statusdot").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
 }
@@ -574,8 +589,10 @@ async function openLeaderboard() {
 }
 
 async function loadLeaderboard() {
+  const gen = ++NAV_GEN;
   try {
     LB = (await api("/admin/api/leaderboard")).leaderboard;
+    if (gen !== NAV_GEN) return;
     if (VIEW && VIEW.kind === "leaderboard") renderLeaderboard();
   } catch (e) { $("statusdot").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
 }
@@ -634,10 +651,17 @@ function renderLeaderboard() {
 
 // ---------- epoch detail ----------
 async function openEpoch(id, keepDrawer) {
+  const gen = ++NAV_GEN;
+  // A refresh re-render of the epoch already on screen stays spinner-free;
+  // a fresh navigation shows a loading card immediately.
+  const wasCurrent = VIEW && VIEW.kind === "epoch" && VIEW.id === id;
+  VIEW = { kind: "epoch", id };
+  renderSidebar();
+  if (!keepDrawer) closeDrawer();
+  if (!wasCurrent) $("main").innerHTML = loadingCard(`epoch #${id}`);
   try {
     const d = await api(`/admin/api/epoch/${id}`);
-    VIEW = { kind: "epoch", id };
-    renderSidebar();
+    if (gen !== NAV_GEN) return;  // a newer navigation won — don't stomp it
     const g = d.generations;
     const ri = d.run_info || {};
     $("main").innerHTML = `
@@ -720,8 +744,9 @@ async function openEpoch(id, keepDrawer) {
             ${s.cards.length ? "" : '<span class="muted">(not queued yet)</span>'}</summary>
           ${s.cards.length ? deckListCards(s.cards) : ""}</details>`).join("")}
       </div>`;
-    if (!keepDrawer) closeDrawer();
-  } catch (e) { $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`; }
+  } catch (e) {
+    if (gen === NAV_GEN) $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`;
+  }
 }
 
 // ---------- lineage tree ----------
@@ -767,10 +792,14 @@ function resolveRuns(rows, gap) {
 }
 
 async function openLineage(runId, name) {
+  const gen = ++NAV_GEN;
+  VIEW = { kind: "lineage", runId, name };
+  renderSidebar();
+  closeDrawer();
+  $("main").innerHTML = loadingCard(`lineage for run ${runId}`);
   try {
     const d = await api(`/admin/api/run/${runId}/lineage`);
-    VIEW = { kind: "lineage", runId, name };
-    renderSidebar();
+    if (gen !== NAV_GEN) return;  // a newer navigation won — don't stomp it
     const cands = d.candidates;
     if (!cands.length) {
       $("main").innerHTML = `<div class="card muted">No candidates in run ${d.run_id}.</div>`;
@@ -785,6 +814,7 @@ async function openLineage(runId, name) {
     $("main").innerHTML =
       `<div class="card muted">Building tree for ${cands.length} candidates…</div>`;
     await new Promise((r) => setTimeout(r, 30)); // let the message paint first
+    if (gen !== NAV_GEN) return;
 
     // ── tree layout (top-to-bottom) ──────────────────────────────────────
     // Each generation is a row (y = time, growing downward). Within a row a
@@ -1034,8 +1064,9 @@ async function openLineage(runId, name) {
         ? ev.relatedTarget.closest(".node") : null;
       if (to !== g) paint(heldNode);
     });
-    closeDrawer();
-  } catch (e) { $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`; }
+  } catch (e) {
+    if (gen === NAV_GEN) $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`;
+  }
 }
 // ---------- candidate drawer ----------
 // ---------- card images (Scryfall, fetched browser-side) ----------
@@ -1183,6 +1214,10 @@ async function apiText(path) {
   if (r.status === 401) { showLogin("token rejected"); throw new Error("401"); }
   if (!r.ok) { const e = await r.json().catch(() => ({})); throw new Error(e.error || r.status); }
   return r.text();
+}
+
+function loadingCard(label) {
+  return `<div class="card loadingcard"><span class="spinner"></span>Loading ${esc(label)}…</div>`;
 }
 
 function parseGameStream(text) {
@@ -1388,23 +1423,27 @@ function gameEventLines(st) {
 }
 
 async function openGame(gameId) {
+  const gen = ++NAV_GEN;
   stopGameplay();
   VIEW = { kind: "game", gameId };
   renderSidebar();
-  $("main").innerHTML = `<div class="card muted">Loading game ${esc(gameId)}…</div>`;
+  $("main").innerHTML = loadingCard(`game ${gameId}`);
   let text;
   try {
     text = await apiText(`/admin/api/game/${encodeURIComponent(gameId)}/stream`);
   } catch (e) {
+    if (gen !== NAV_GEN) return;
     $("main").innerHTML = `<div class="card"><span class="err">No stream for ${esc(gameId)}: ${esc(e.message)}</span>
       <div class="muted" style="margin-top:6px">Only games played after the match-view update carry streams
       (or games backfilled into the server's streams directory).</div>
       <div style="margin-top:10px"><button onclick="closeGame()">◂ back</button></div></div>`;
     return;
   }
+  if (gen !== NAV_GEN) return;  // navigated away while the stream was loading
   let g;
   try { g = parseGameStream(text); }
   catch (e) {
+    if (gen !== NAV_GEN) return;
     $("main").innerHTML = `<div class="card err">Malformed stream for ${esc(gameId)}: ${esc(e.message)}</div>`;
     return;
   }
@@ -1659,8 +1698,15 @@ document.addEventListener("keydown", (ev) => {
 });
 
 async function openCandidate(candId) {
+  const gen = ++DRAWER_GEN;
+  // Open immediately with a spinner so the click feels instant; a stale
+  // response (drawer closed or another candidate opened meanwhile) aborts.
+  $("drawer").innerHTML =
+    `<div class="loadingcard"><span class="spinner"></span>Loading candidate…</div>`;
+  $("drawer").classList.add("open");
   try {
     const d = await api(`/admin/api/candidate/${candId}`);
+    if (gen !== DRAWER_GEN) return;
     const c = d.candidate;
     DRAWER_CTX = { candId: c.cand_id, cand: c.name };
     const nonlands = d.decklist.filter((x) => !x.is_land);
@@ -1732,10 +1778,17 @@ async function openCandidate(candId) {
       <div class="muted" style="font-size:11px;word-break:break-all">${esc(c.deck_hash)}<br>${esc(c.deck_file || "")}</div>`;
     $("drawer").classList.add("open");
     queueCardImages(d.decklist.map((x) => x.card));  // decklist thumbnails
-  } catch (e) { /* keep drawer as-is */ }
+  } catch (e) {
+    if (gen !== DRAWER_GEN) return;
+    $("drawer").innerHTML = `<button class="close" onclick="closeDrawer()">✕</button>
+      <div class="err">Could not load candidate: ${esc(e.message)}</div>`;
+  }
 }
 
-function closeDrawer() { $("drawer").classList.remove("open"); }
+function closeDrawer() {
+  DRAWER_GEN++;  // invalidate any in-flight candidate render
+  $("drawer").classList.remove("open");
+}
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
 
 // ---------- auto refresh ----------
