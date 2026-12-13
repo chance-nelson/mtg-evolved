@@ -1,0 +1,127 @@
+# Docker deployment — C2 server & worker clients
+
+Two standard images run the distributed deck-GA stack:
+
+| Image | Built from | Context | Contents |
+|---|---|---|---|
+| `mtg-c2:latest` | `distributed/docker/Dockerfile.c2` | this repo's root | python 3.12 + numpy + ripgrep + git, all server code from `tools/`. State lives in the `/data` volume; inputs are mounted. ~430 MB. |
+| `mtg-worker:latest` | `$ENGINE_DIR/docker/Dockerfile.worker` | the **engine checkout** | temurin JDK 25 + python 3, the engine copied to `/engine` with the AI test classes **pre-built** (`:ai:testClasses`) — containers start games immediately, no dependency downloads and no compile at run time. ~4 GB (engine + Gradle cache). The client script is *not* baked in; it is bind-mounted, so client changes never rebuild this image. |
+
+The engine checkout must have `engine-patches/` applied (batch mode is what
+workers run). Point `ENGINE_DIR` at such a checkout — e.g. a worktree whose
+branch carries the patch commits.
+
+## Prerequisites
+
+- Docker with the compose plugin.
+- Host data (all read-only mounts):
+  - `vectors/` — the `.mtgvec` corpus for the mutation graph,
+  - `reports/scryfall-cache/oracle-cards.jsonl.gz` — oracle dump,
+  - `card_database/atomic_cards.json` — atomic-card db (mana solver / static gate),
+  - `deck_database/` — `.dck` pool + seed decks,
+  - the patched engine checkout.
+- In this repo, `scripts/link-data.sh [DATA_SRC]` symlinks the large assets
+  (`vectors`, `card_database`, …) from a data workspace (default
+  `$MTG_BOT_DATA` or `../mtg-bot`) so the paths above exist locally.
+
+## Configure
+
+```bash
+cd distributed/docker
+cp .env.example .env        # then edit: token + the five host paths
+```
+
+| Variable | Meaning |
+|---|---|
+| `C2_TOKEN` | shared secret; required on mutating + admin endpoints |
+| `C2_PORT` | host port for the C2 (default 8080) |
+| `C2_LEASE_SEC` | work lease length — **must exceed the worst-case batch wall time** (Gradle startup + longest game). Rule of thumb: `timeout_sec + 300`. The client syncs its keepalive to whatever the server grants. |
+| `C2_MAX_ATTEMPTS` | lease-expiry retries before a unit fails (default 3) |
+| `CLIENT_CONCURRENCY` | game slots per worker (default 8) |
+| `CLIENT_POLL_SEC` | idle poll interval (default 5) |
+| `REPO_DIR` | this repository (the client script is mounted from here) |
+| `ENGINE_DIR` | patched engine checkout (worker image context) |
+| `VECTORS_DIR`, `DECK_DB_DIR`, `ORACLE_FILE`, `CARD_DB_FILE` | the read-only inputs above |
+| `ENGINE_COMMIT` | stamped into worker result metadata (the image has no `.git`, so the client cannot ask) |
+
+## Build & run
+
+```bash
+docker compose build                 # both images (worker build is long once; layers cache)
+docker compose up -d                 # C2 + one worker
+docker compose up -d --scale client=3   # more workers, any time
+docker compose logs -f client        # watch a worker lease + play
+curl -s localhost:8080/api/health    # queue summary
+```
+
+Create epochs from the host (deck paths under `DECK_DB_DIR` are translated to
+their container location automatically):
+
+```bash
+./create-epoch.sh --seeds deck_database/dck/Amulet_Titan.dck \
+                  --pool  deck_database/dck/Boros_Phlage_Boom.dck \
+                  --agent v0 --games 4 --generations 3 --name my-epoch
+```
+
+Or POST `/api/epochs` directly with the `X-C2-Token` header (fields are
+`EpochConfig`; deck paths must be container paths, e.g.
+`/deck_database/dck/Amulet_Titan.dck`).
+
+Watch progress in the admin panel: `http://localhost:8080/admin` — epochs,
+clients, queue, **API keys**, and the **contribution leaderboard**.
+
+## External / donor workers
+
+Any machine with Docker can join without this repo's checkout — the worker
+image is self-contained (engine included). It needs a **reachable C2 URL**
+(the C2 publishes on `C2_PORT`; for a remote C2 behind a firewall use an SSH
+tunnel or a tailnet bind rather than exposing the port publicly) and a token.
+
+Prefer a per-donor **API key** (create one in the panel under *API keys*)
+over the shared server token: keys authenticate worker endpoints only, show
+up per-key on the leaderboard, and can be revoked individually.
+
+```bash
+docker run -d --name donor-worker \
+  -e C2_URL=http://c2.example.com:8080 \
+  -e C2_TOKEN=c2k_xxxxxxxxxxxxxxxxxxxxxxxx \
+  -e CLIENT_CONCURRENCY=8 \
+  -e CLIENT_ID=alice-laptop \
+  -v donor-work:/work \
+  mtg-worker:latest python3 /client/client.py
+```
+
+The image's `CMD` is a placeholder — pass `python3 /client/client.py` (or a
+compose `command:`) explicitly. Client *code* updates for fleet workers come
+from the `REPO_DIR` bind mount in compose; a standalone donor runs whatever
+client code their image/launch provides, so keep the C2 version-skewed
+tolerance in mind (the protocol is additive).
+
+Donor trust model: a token holder can claim work and submit results for the
+games they are assigned — the same risk the shared token always carried. The
+leaderboard records which key/client did what; revoke a key to cut a donor
+off immediately.
+
+## Operations notes
+
+- **State** lives in the `c2-data` volume (SQLite DB, artifacts, the land-table
+  cache at `/data/land_table.json` — built once from the card db, reused
+  across restarts). `docker compose down -v` destroys it.
+- **Restarting the C2** is safe mid-epoch: leases live in the DB. A batch
+  submitting at the exact restart moment loses its results; its units requeue
+  after lease expiry and are recomputed (self-healing, a handful of games).
+- **Engine updates**: apply the new engine state to `ENGINE_DIR` and
+  `docker compose build client` — the Gradle layer only re-runs when engine
+  sources change.
+- **Client updates**: edit `tools/distributed/client.py` in `REPO_DIR` and
+  `docker compose restart client` — no image rebuild.
+- **Worker scratch** (`worker-work` volume) accumulates batch dirs; prune
+  occasionally.
+
+## Verified
+
+Both images build and run the full loop locally: the compose stack played a
+real epoch (8 games, v0 agent) end-to-end — lease → pre-built engine plays
+games in-container → results submitted → epoch complete — with the Gradle
+prebuild confirmed complete via an `--offline` run (no network needed at
+worker runtime).

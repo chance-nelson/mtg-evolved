@@ -143,6 +143,11 @@ class GameClient:
         if not games:
             return 0
         lease = work.get("lease_sec", self.lease_sec)
+        # Sync to the lease the server actually granted: the keepalive interval
+        # derives from this, and a stale longer assumption makes the first
+        # renewal land after a short lease already expired — requeuing the
+        # batch mid-flight (seen with C2_LEASE_SEC=120 in the docker smoke).
+        self.lease_sec = lease
 
         self.batch_count += 1
         # Hostname + session prefixed: scaled containers may share a work volume,

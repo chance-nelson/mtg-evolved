@@ -18,6 +18,7 @@
 
 services:
   c2:
+    image: mtg-c2:latest
     build:
       context: ../..
       dockerfile: distributed/docker/Dockerfile.c2
@@ -26,6 +27,11 @@ services:
       C2_VECTORS: /vectors
       C2_ENGINE: /engine
       C2_ORACLE: /oracle.jsonl.gz
+      # The mana solver / static gate needs the atomic-card database, and the
+      # land-table cache must live on the writable /data volume (it is built
+      # once from the card db and reused across restarts).
+      C2_CARD_DB: /card_database/atomic_cards.json
+      C2_LAND_TABLE: /data/land_table.json
       C2_TICK_SEC: "10"
       C2_LEASE_SEC: ${C2_LEASE_SEC:-900}
       C2_MAX_ATTEMPTS: ${C2_MAX_ATTEMPTS:-3}
@@ -33,6 +39,7 @@ services:
       - c2-data:/data
       - ${VECTORS_DIR:?set VECTORS_DIR in .env}:/vectors:ro
       - ${DECK_DB_DIR:?set DECK_DB_DIR in .env}:/deck_database:ro
+      - ${CARD_DB_FILE:?set CARD_DB_FILE in .env}:/card_database/atomic_cards.json:ro
       - ${ENGINE_DIR:?set ENGINE_DIR in .env}:/engine:ro
       - ${ORACLE_FILE:?set ORACLE_FILE in .env}:/oracle.jsonl.gz:ro
     ports:
@@ -40,6 +47,7 @@ services:
     restart: unless-stopped
 
   client:
+    image: mtg-worker:latest
     build:
       context: ${ENGINE_DIR:?set ENGINE_DIR in .env}
       dockerfile: docker/Dockerfile.worker

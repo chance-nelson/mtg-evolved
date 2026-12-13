@@ -692,6 +692,25 @@ class TestServerHTTP(_ServerFixture, unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertTrue(any(e["epoch_id"] == epoch_id for e in listing["epochs"]))
 
+    def test_lease_synced_from_server_grant(self):
+        # The keepalive interval derives from the lease the server grants, not
+        # the client's constructor default — a stale longer assumption makes
+        # the first renewal land after a short lease expired, requeuing the
+        # batch mid-flight (surfaced by the docker smoke at C2_LEASE_SEC=120).
+        status, created = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "population": 2, "games_per_matchup": 2, "max_generations": 1,
+        })
+        self.assertEqual(status, 200)
+        client = GameClient(
+            f"http://127.0.0.1:{self.port}", "lease-client", token="secret-token",
+            work_dir=self.tmp / "client-lease", capacity=8, dry_run=True,
+            verbose=False, lease_sec=600.0,
+        )
+        self.assertEqual(client.lease_sec, 600.0)
+        self.assertEqual(client.run_cycle(), 8)
+        self.assertEqual(client.lease_sec, 60.0)  # the server's grant wins
+
     def test_run_forever_survives_multiple_cycles(self):
         # Regression: the keeper thread and the main loop shared one stop event,
         # so run_forever exited (exit 0) right after the first cycle. Docker's
