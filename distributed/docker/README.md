@@ -5,11 +5,13 @@ Two standard images run the distributed deck-GA stack:
 | Image | Built from | Context | Contents |
 |---|---|---|---|
 | `mtg-c2:latest` | `distributed/docker/Dockerfile.c2` | this repo's root | python 3.12 + numpy + ripgrep + git, all server code from `tools/`. State lives in the `/data` volume; inputs are mounted. ~430 MB. |
-| `mtg-worker:latest` | `$ENGINE_DIR/docker/Dockerfile.worker` | the **engine checkout** | temurin JDK 25 + python 3, the engine copied to `/engine` with the AI test classes **pre-built** (`:ai:testClasses`) — containers start games immediately, no dependency downloads and no compile at run time. ~4 GB (engine + Gradle cache). The client script is *not* baked in; it is bind-mounted, so client changes never rebuild this image. |
+| `mtg-worker:latest` | `distributed/docker/Dockerfile.worker` | this repo's root; the **engine checkout** arrives as an additional build context | temurin JDK 25 + python 3, the engine copied to `/engine` with the AI test classes **pre-built** (`:ai:testClasses`) — containers start games immediately, no dependency downloads and no compile at run time. ~4 GB (engine + Gradle cache). The client code is baked in at `/client` (donor-ready); compose overrides it with a read-only host mount, so fleet client changes never rebuild this image. |
 
 The engine checkout must have `engine-patches/` applied (batch mode is what
 workers run). Point `ENGINE_DIR` at such a checkout — e.g. a worktree whose
-branch carries the patch commits.
+branch carries the patch commits. It is pulled into the worker build as an
+additional build context (`COPY --from=engine`) and mounted read-only into
+the C2 (funnel engine evaluation).
 
 ## Prerequisites
 
@@ -40,7 +42,7 @@ cp .env.example .env        # then edit: token + the five host paths
 | `CLIENT_CONCURRENCY` | game slots per worker (default 8) |
 | `CLIENT_POLL_SEC` | idle poll interval (default 5) |
 | `REPO_DIR` | this repository (the client script is mounted from here) |
-| `ENGINE_DIR` | patched engine checkout (worker image context) |
+| `ENGINE_DIR` | patched engine checkout (worker image's additional build context + C2 engine mount) |
 | `VECTORS_DIR`, `DECK_DB_DIR`, `ORACLE_FILE`, `CARD_DB_FILE` | the read-only inputs above |
 | `ENGINE_COMMIT` | stamped into worker result metadata (the image has no `.git`, so the client cannot ask) |
 
@@ -91,11 +93,11 @@ docker run -d --name donor-worker \
   mtg-worker:latest python3 /client/client.py
 ```
 
-The image's `CMD` is a placeholder — pass `python3 /client/client.py` (or a
-compose `command:`) explicitly. Client *code* updates for fleet workers come
-from the `REPO_DIR` bind mount in compose; a standalone donor runs whatever
-client code their image/launch provides, so keep the C2 version-skewed
-tolerance in mind (the protocol is additive).
+The image's `CMD` runs `python3 /client/client.py` (client code is baked in,
+config via environment). Fleet workers instead get client *code* from the
+`REPO_DIR` bind mount in compose (no rebuild for Python edits); a standalone
+donor runs whatever client code their image carries, so keep the C2
+version-skewed tolerance in mind (the protocol is additive).
 
 Donor trust model: a token holder can claim work and submit results for the
 games they are assigned — the same risk the shared token always carried. The

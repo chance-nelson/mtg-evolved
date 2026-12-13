@@ -1,0 +1,22 @@
+# Build-context exclusions for BOTH images (C2 and worker).
+# Neither image COPYs these; keeping them out of the context keeps the build
+# fast and keeps secrets/data out of the build cache.
+.git
+.gitignore
+.gitattributes
+runs/
+vectors
+card_database
+card
+env
+forge-runtime
+match_logs
+reports
+deck_ga.db*
+*.db-wal
+*.db-shm
+**/__pycache__/
+*.pyc
+# local deployment config (tokens!) and the private handoff notes
+distributed/docker/.env
+SPEC_BUILD_PROGRESS.md

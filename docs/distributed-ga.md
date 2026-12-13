@@ -33,7 +33,7 @@ also runs bare-metal for development.
 | C2 server | `tools/distributed/c2_server.py` | thin HTTP shell over the core + a tick thread |
 | Client | `tools/distributed/client.py` | poll → batch spec → engine → map rows → submit; heartbeat/lease-renew thread; `--dry-run` fake engine |
 | Docker | `distributed/docker/` | `Dockerfile.c2`, compose stack, `.env.example`, `create-epoch.sh` |
-| Worker image | engine repo `docker/Dockerfile.worker` | pre-built engine (Gradle cache baked in) + python |
+| Worker image | `distributed/docker/Dockerfile.worker` (engine via additional build context) | pre-built engine (Gradle cache baked in) + python |
 
 The server reuses the local driver's GA machinery by import — `deck_ga.py`
 (card graph, mutator, crossover, repair, fitness) and `deck_ga_db.py` (the
@@ -129,8 +129,8 @@ require `X-C2-Token` like the mutating endpoints, the page itself is open).
 On a remote box, reach it through an SSH tunnel:
 
 ```bash
-ssh -L 8090:localhost:8090 -p 2222 agent@ougi.chancen.xyz
-# then open http://localhost:8090/admin
+ssh -L 8080:localhost:8080 -p <ssh-port> <user>@<c2-host>
+# then open http://localhost:8080/admin
 ```
 
 What it shows:

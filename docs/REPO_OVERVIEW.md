@@ -8,7 +8,7 @@
 
 Inventory of `mtg-bot`, taken 2026-11-28. The card data on disk is dated 2026-07-06.
 Every number in this file was measured from the files, not copied from a comment. Paths
-are relative to the repo root (`/home/k4rrot/Workspace/mtg-bot-ougi/mtg-bot`).
+are relative to the repo root.
 
 Not a git repository. No `requirements.txt`, no packaging metadata, no tests, no CI.
 

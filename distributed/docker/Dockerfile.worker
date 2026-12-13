@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1
+# Worker image for the distributed deck-GA fleet.
+#
+# The engine arrives as an ADDITIONAL build context (see docker-compose.yml:
+#   additional_contexts:
+#     engine: ${ENGINE_DIR}
+# ) so this repo stays self-contained: point ENGINE_DIR at any engine
+# checkout with this repo's engine-patches/ applied (see engine-patches/README.md).
+#
+# Build context: this repo's root (docker-compose sets it).
+# Build args: ENGINE_COMMIT (informational; the client logs it).
+FROM eclipse-temurin:25-jdk-noble
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends python3 git curl \
+ && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /engine
+# The engine checkout (additional context). Its own .dockerignore excludes
+# .git/, docs/, and web-client artifacts from the copy.
+COPY --from=engine . /engine/
+
+# Pre-build the test classes the batch runner needs (offline at runtime).
+RUN ./gradlew :ai:testClasses --console=plain --no-daemon
+
+ARG ENGINE_COMMIT=unknown
+ENV ENGINE_COMMIT=${ENGINE_COMMIT}
+
+# Bake the client code in so the image is self-contained for external donors
+# (they join with just the image + a token). Compose overrides /client with a
+# read-only host mount, so fleet workers still pick up Python edits without a
+# rebuild. client.py is env-driven: C2_URL, C2_TOKEN, ENGINE_DIR,
+# CLIENT_WORK_DIR, CLIENT_CONCURRENCY, CLIENT_POLL_SEC, CLIENT_ID.
+COPY tools/distributed/ /client/
+ENV ENGINE_DIR=/engine
+ENV CLIENT_WORK_DIR=/work
+VOLUME /work
+
+WORKDIR /client
+CMD ["python3", "/client/client.py"]

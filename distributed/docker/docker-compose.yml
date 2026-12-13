@@ -49,8 +49,13 @@ services:
   client:
     image: mtg-worker:latest
     build:
-      context: ${ENGINE_DIR:?set ENGINE_DIR in .env}
-      dockerfile: docker/Dockerfile.worker
+      context: ../..
+      dockerfile: distributed/docker/Dockerfile.worker
+      # The engine arrives as an additional build context (Dockerfile.worker
+      # does COPY --from=engine). ENGINE_DIR must point at an engine checkout
+      # with this repo's engine-patches/ applied.
+      additional_contexts:
+        engine: ${ENGINE_DIR:?set ENGINE_DIR in .env to a patched engine checkout}
       args:
         ENGINE_COMMIT: ${ENGINE_COMMIT:-unknown}
     environment:
