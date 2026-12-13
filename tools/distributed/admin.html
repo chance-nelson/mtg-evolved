@@ -85,6 +85,7 @@
   #treesvg.lod-mid .node text, #treesvg.lod-mid .genlabel { display: none; }
   #treesvg.dimmed .node:not(.hl), #treesvg.dimmed .edge:not(.hl) { opacity: 0.12; }
   #treesvg .node.hl rect { stroke: var(--accent); stroke-width: 2; }
+  #treesvg .node.held rect { stroke: var(--accent); stroke-width: 2.5; }
   #zoombar { position: absolute; top: 10px; right: 10px; z-index: 5; display: flex;
              gap: 6px; align-items: center; padding: 4px 8px; font-size: 12px;
              background: var(--bg); border: 1px solid var(--border); border-radius: 8px; }
@@ -786,7 +787,7 @@ async function openLineage(runId, name) {
       const fill = fitColor(c.fitness);
       const dark = c.fitness != null && c.fitness >= 0.55;
       const fg = dark ? "#0d1117" : "#c9d1d9";
-      nodes += `<g class="node" data-name="${esc(c.name)}" transform="translate(${x},${y})" onclick="if(!window.__panned) openCandidate(${c.cand_id})">
+      nodes += `<g class="node" data-name="${esc(c.name)}" data-cand="${c.cand_id}" transform="translate(${x},${y})">
         <rect width="${NW}" height="${NH}" rx="7" fill="${fill}" stroke="#0d1117" stroke-width="1.5"/>
         <text x="9" y="15" font-size="12" font-weight="bold" fill="${fg}">${esc(c.name)}</text>
         <text x="9" y="30" font-size="11" fill="${fg}">${fitText(c.fitness)}
@@ -817,7 +818,7 @@ async function openLineage(runId, name) {
           <span>S seed · E elite · I immigrant · ★ champion · ◆ gen-best</span>
           <span><svg width="26" height="8"><line x1="0" y1="4" x2="26" y2="4" stroke="#57606a" stroke-width="2"/></svg> parent A
           <svg width="26" height="8"><line x1="0" y1="4" x2="26" y2="4" stroke="#3d4450" stroke-width="1.5" stroke-dasharray="5 4"/></svg> parent B (crossover)</span>
-          <span class="muted">scroll = zoom · drag = pan · hover a node to light up its whole family · click for details</span>
+          <span class="muted">scroll = zoom · drag = pan · hover = family preview · click = hold the highlight + details · click empty space to release</span>
         </div>
         <div id="treewrap">
           <div id="zoombar">
@@ -936,6 +937,26 @@ async function openLineage(runId, name) {
         }
       }
     };
+    // Click holds the highlight: it survives the mouse leaving (hover keeps
+    // previewing other families; leaving the mouse falls back to the held
+    // node). Clicking the held node again, or the tree background, releases.
+    let heldNode = null;
+    const setHoldVisual = (nm) => {
+      svg.querySelectorAll(".node.held").forEach((el) => el.classList.remove("held"));
+      if (nm && nodeEls[nm]) nodeEls[nm].classList.add("held");
+    };
+    svg.addEventListener("click", (ev) => {
+      if (window.__panned) return;
+      const g = ev.target.closest ? ev.target.closest(".node") : null;
+      if (g && g.dataset.name) {
+        heldNode = heldNode === g.dataset.name ? null : g.dataset.name;
+        setHoldVisual(heldNode);
+        paint(heldNode);
+        openCandidate(+g.dataset.cand);
+      } else {
+        heldNode = null; setHoldVisual(null); paint(null);
+      }
+    });
     svg.addEventListener("mouseover", (ev) => {
       const g = ev.target.closest ? ev.target.closest(".node") : null;
       if (g && g.dataset.name) paint(g.dataset.name);
@@ -945,7 +966,7 @@ async function openLineage(runId, name) {
       if (!g) return;
       const to = ev.relatedTarget && ev.relatedTarget.closest
         ? ev.relatedTarget.closest(".node") : null;
-      if (to !== g) paint(null);
+      if (to !== g) paint(heldNode);
     });
     closeDrawer();
   } catch (e) { $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`; }
