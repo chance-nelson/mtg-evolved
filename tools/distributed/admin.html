@@ -113,6 +113,8 @@
     <div id="queuestats" class="muted">—</div>
     <h2>API keys</h2>
     <div class="sideitem" id="keysnavitem" onclick="openKeys()">Manage keys</div>
+    <h2>Leaderboard</h2>
+    <div class="sideitem" id="lbnavitem" onclick="openLeaderboard()">Contributions</div>
   </nav>
   <main id="main"><div class="card muted">Log in with the server token to load data.</div></main>
 </div>
@@ -285,6 +287,8 @@ function renderSidebar() {
   });
   const kn = $("keysnavitem");
   if (kn && VIEW && VIEW.kind === "keys") kn.classList.add("active");
+  const ln = $("lbnavitem");
+  if (ln && VIEW && VIEW.kind === "leaderboard") ln.classList.add("active");
 }
 
 async function refreshOverview() {
@@ -295,6 +299,7 @@ async function refreshOverview() {
     if (!VIEW || VIEW.kind === "overview") renderOverviewBody();
     else if (VIEW.kind === "epoch") openEpoch(VIEW.id, true);
     else if (VIEW.kind === "keys" && !RENAMING) loadKeys();
+    else if (VIEW.kind === "leaderboard") loadLeaderboard();
   } catch (e) { $("statusdot").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
 }
 
@@ -445,6 +450,75 @@ async function saveRename(id) {
   await keyAction(id, "rename", { name });
 }
 function copyText(t) { if (navigator.clipboard) navigator.clipboard.writeText(t); }
+
+// ---------- leaderboard ----------
+let LB = null;
+let LB_EXPANDED = new Set();   // key ids whose worker table is open (survives refresh)
+
+async function openLeaderboard() {
+  VIEW = { kind: "leaderboard" };
+  renderSidebar();
+  await loadLeaderboard();
+}
+
+async function loadLeaderboard() {
+  try {
+    LB = (await api("/admin/api/leaderboard")).leaderboard;
+    if (VIEW && VIEW.kind === "leaderboard") renderLeaderboard();
+  } catch (e) { $("statusdot").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+}
+
+function toggleKeyRow(keyId) {
+  if (LB_EXPANDED.has(keyId)) LB_EXPANDED.delete(keyId);
+  else LB_EXPANDED.add(keyId);
+  renderLeaderboard();
+}
+
+function renderLeaderboard() {
+  const rows = LB.map((k, i) => {
+    const open = LB_EXPANDED.has(k.key_id);
+    const main = `
+    <tr class="clickable" onclick="toggleKeyRow(${k.key_id})">
+      <td>${i + 1}</td>
+      <td>${open ? "&#9662;" : "&#9656;"} ${esc(k.name)}
+          ${k.revoked ? '<span class="badge stopped">revoked</span>' : ""}</td>
+      <td class="fit" style="color:var(--green);font-weight:bold">${k.games_done}</td>
+      <td>${k.games_failed ? `<span class="loss">&#10007;${k.games_failed}</span>` : "0"}</td>
+      <td>${k.games_in_progress ? `<span class="badge running">${k.games_in_progress}</span>` : "0"}</td>
+      <td>${k.workers}</td>
+      <td class="muted">${k.requests}</td>
+      <td class="muted">${k.last_seen ? relSec(ageIso(k.last_seen)) : "never"}</td>
+    </tr>`;
+    const sub = open ? `
+    <tr><td colspan="8" style="background:#0d1117;padding:8px 28px">
+      ${k.clients.length ? `<table style="font-size:11px">
+        <tr><th>worker</th><th>games done</th><th>failed</th><th>in progress</th>
+            <th>requests</th><th>first seen</th><th>last seen</th></tr>
+        ${k.clients.map((w) => `
+        <tr><td>${esc(w.client_id)}</td>
+            <td class="fit" style="color:var(--green)">${w.games_done}</td>
+            <td>${w.games_failed ? `<span class="loss">&#10007;${w.games_failed}</span>` : "0"}</td>
+            <td>${w.games_in_progress || 0}</td>
+            <td class="muted">${w.requests}</td>
+            <td class="muted">${w.first_seen ? esc(w.first_seen.replace("T", " ").slice(5, 16)) : "—"}</td>
+            <td class="muted">${w.last_seen ? relSec(ageIso(w.last_seen)) : "—"}</td></tr>`).join("")}
+      </table>` : '<span class="muted">No worker activity recorded under this key yet.</span>'}
+    </td></tr>` : "";
+    return main + sub;
+  }).join("");
+  $("main").innerHTML = `
+    <div class="card">
+      <h3>Contribution leaderboard
+          <span class="muted" style="font-weight:normal">(per api key — click a row to expand its workers)</span></h3>
+      ${LB.length ? `<table>
+        <tr><th>#</th><th>api key</th><th>games done</th><th>failed</th>
+            <th>in progress</th><th>workers</th><th>requests</th><th>last seen</th></tr>
+        ${rows}
+      </table>` : `<div class="muted">No api keys yet — create one under API keys.</div>`}
+      <div class="muted" style="margin-top:8px">Counters start from the key-attribution deploy;
+        games played under the shared server token are not attributed to any key.</div>
+    </div>`;
+}
 
 // ---------- epoch detail ----------
 async function openEpoch(id, keepDrawer) {

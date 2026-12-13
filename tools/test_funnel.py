@@ -84,8 +84,9 @@ class MigrationTest(unittest.TestCase):
             self.assertEqual(
                 s2.conn.execute(
                     "SELECT value FROM meta WHERE key='schema_version'").fetchone()[0],
-                "4")
+                "5")
             self.assertIn("stage", self._cols(s2, "work_units"))
+            self.assertIn("key_id", self._cols(s2, "work_units"))
             self.assertIn("fitness_F", self._cols(s2, "candidates"))
             tables = {r[0] for r in s2.conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table'")}
@@ -115,10 +116,11 @@ class MigrationTest(unittest.TestCase):
             self.assertIn("generation_funnel", tables)
             self.assertIn("gauntlet_state", tables)
             self.assertIn("api_keys", tables)
+            self.assertIn("key_client_stats", tables)
             self.assertEqual(
                 s2.conn.execute(
                     "SELECT value FROM meta WHERE key='schema_version'").fetchone()[0],
-                "4")
+                "5")
             s2.conn.close()
 
 

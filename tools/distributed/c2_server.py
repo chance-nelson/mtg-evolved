@@ -27,6 +27,8 @@ Endpoints (all JSON):
   POST /admin/api/keys/<id>/revoke           -> {key}
   POST /admin/api/keys/<id>/restore          -> {key}
   POST /admin/api/keys/<id>/rename  {name}   -> {key}
+  GET  /admin/api/leaderboard                -> {leaderboard: [...]}  (per-key
+         contribution stats, ranked, each with its workers nested)
 
   Open:
   GET  /api/epochs      -> {epochs: [...]}
@@ -196,6 +198,10 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(lambda: self._send(200, {"keys": self.state.list_api_keys()}),
                           admin=True)
             return
+        if path == "/admin/api/leaderboard":
+            self._guarded(lambda: self._send(200, {"leaderboard": self.state.leaderboard()}),
+                          admin=True)
+            return
         if path == "/admin/api/overview":
             self._guarded(lambda: self._send(200, admin_api.overview(self.state)),
                           admin=True)
@@ -270,7 +276,8 @@ class Handler(BaseHTTPRequestHandler):
             raise C2Error("client_id and a positive integer capacity are required")
         self._note_use(client_id)
         self.state.heartbeat(client_id, capacity, body.get("engine_commit"), body.get("info"))
-        games = self.state.assign_work(client_id, capacity)
+        key_id = self.auth_key["key_id"] if self.auth_key else None
+        games = self.state.assign_work(client_id, capacity, key_id=key_id)
         self._send(200, {"games": games, "lease_sec": self.state.LEASE_SEC})
 
     def _handle_renew(self):

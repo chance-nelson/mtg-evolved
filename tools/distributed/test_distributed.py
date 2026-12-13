@@ -1205,6 +1205,123 @@ class TestAPIKeys(_ServerFixture, unittest.TestCase):
                                token="c2k_not_a_real_key")
         self.assertEqual(status, 401)
 
+    def test_leaderboard_endpoint_admin_only(self):
+        key = self._create("donor-x")
+        status, _ = self._get("/admin/api/leaderboard", token=key["token"])
+        self.assertEqual(status, 403)
+        status, body = self._get("/admin/api/leaderboard")
+        self.assertEqual(status, 200)
+        names = [r["name"] for r in body["leaderboard"]]
+        self.assertIn("donor-x", names)
+
+    def test_work_through_key_stamps_key_id_on_units(self):
+        key = self._create("donor-y")
+        status, _ = self._post("/api/epochs",
+                               {"seed_decks": self.seeds, "pool": self.pool,
+                                "population": 1, "games_per_matchup": 1,
+                                "max_generations": 1})
+        self.assertEqual(status, 200)
+        status, body = self._post("/api/work",
+                                  {"client_id": "donor-box", "capacity": 4},
+                                  token=key["token"])
+        self.assertEqual(status, 200)
+        self.assertTrue(body["games"])
+        kids = {r[0] for r in self.state.conn.execute(
+            "SELECT DISTINCT key_id FROM work_units WHERE state='assigned'")}
+        self.assertEqual(kids, {key["key_id"]})
+
+
+class TestLeaderboard(CoreFixture):
+    """Per-key / per-worker contribution attribution (schema v5)."""
+
+    def test_assign_stamps_key_and_done_attributes(self):
+        self.state.create_epoch(self.small_config())
+        key = self.state.create_api_key("donor-a")
+        units = self.state.assign_work("alice-pc", 4, key_id=key["key_id"])
+        self.assertEqual(len(units), 4)
+        kids = {r[0] for r in self.state.conn.execute(
+            "SELECT DISTINCT key_id FROM work_units WHERE state='assigned'")}
+        self.assertEqual(kids, {key["key_id"]})
+        self.state.record_key_use(key["key_id"], "alice-pc")
+        for u in units[:2]:
+            self.state.submit_result(u["game_id"], "alice-pc", self.fake_row(u))
+        lb = self.state.leaderboard()
+        self.assertEqual(len(lb), 1)
+        row = lb[0]
+        self.assertEqual(row["name"], "donor-a")
+        self.assertFalse(row["revoked"])
+        self.assertEqual(row["games_done"], 2)
+        self.assertEqual(row["games_in_progress"], 2)
+        self.assertEqual(row["workers"], 1)
+        self.assertEqual(row["requests"], 1)
+        w = row["clients"][0]
+        self.assertEqual(w["client_id"], "alice-pc")
+        self.assertEqual(w["games_done"], 2)
+        self.assertEqual(w["games_in_progress"], 2)
+        self.assertIsNotNone(w["first_seen"])
+        self.assertIsNotNone(w["last_seen"])
+
+    def test_lease_expiry_failure_attributed_to_key(self):
+        self.state.create_epoch(self.small_config())
+        key = self.state.create_api_key("flaky")
+        self.state.assign_work("bob-pc", 4, key_id=key["key_id"])
+        for _ in range(self.state.MAX_ATTEMPTS):
+            self.state.conn.execute("UPDATE work_units SET lease_until=1.0")
+            self.state.conn.commit()
+            self.state.release_expired_leases()
+            self.state.assign_work("bob-pc", 4, key_id=key["key_id"])
+        failed = self.state.conn.execute(
+            "SELECT COUNT(*) FROM work_units WHERE state='failed'").fetchone()[0]
+        self.assertEqual(failed, 4)
+        lb = self.state.leaderboard()
+        self.assertEqual(lb[0]["games_failed"], 4)
+        self.assertEqual(lb[0]["games_done"], 0)
+        self.assertEqual(lb[0]["clients"][0]["games_failed"], 4)
+
+    def test_global_token_work_not_attributed(self):
+        self.state.create_epoch(self.small_config())
+        units = self.state.assign_work("legacy", 4)   # no key -> key_id NULL
+        for u in units:
+            self.state.submit_result(u["game_id"], "legacy", self.fake_row(u))
+        self.state.create_api_key("unused")
+        lb = self.state.leaderboard()
+        self.assertEqual(len(lb), 1)
+        self.assertEqual(lb[0]["games_done"], 0)
+        self.assertEqual(lb[0]["workers"], 0)
+        self.assertEqual(lb[0]["games_in_progress"], 0)
+
+    def test_ranks_by_contribution_and_nests_workers(self):
+        self.state.create_epoch(self.small_config())
+        k1 = self.state.create_api_key("alice-team")
+        k2 = self.state.create_api_key("bob")
+        u = self.state.assign_work("alice-pc", 4, key_id=k1["key_id"])
+        for x in u:
+            self.state.submit_result(x["game_id"], "alice-pc", self.fake_row(x))
+        u2 = self.state.assign_work("alice-laptop", 1, key_id=k1["key_id"])
+        self.state.submit_result(u2[0]["game_id"], "alice-laptop", self.fake_row(u2[0]))
+        u3 = self.state.assign_work("bob-pc", 1, key_id=k2["key_id"])
+        self.state.submit_result(u3[0]["game_id"], "bob-pc", self.fake_row(u3[0]))
+        lb = self.state.leaderboard()
+        self.assertEqual([r["name"] for r in lb], ["alice-team", "bob"])
+        self.assertEqual(lb[0]["games_done"], 5)
+        self.assertEqual(lb[0]["workers"], 2)
+        # Workers nested under the key, ranked by their own contribution.
+        self.assertEqual([c["client_id"] for c in lb[0]["clients"]],
+                         ["alice-pc", "alice-laptop"])
+        self.assertEqual(lb[0]["clients"][0]["games_done"], 4)
+        self.assertEqual(lb[1]["games_done"], 1)
+
+    def test_revoked_keys_still_listed_with_flag(self):
+        self.state.create_epoch(self.small_config())
+        key = self.state.create_api_key("gone")
+        u = self.state.assign_work("pc", 1, key_id=key["key_id"])
+        self.state.submit_result(u[0]["game_id"], "pc", self.fake_row(u[0]))
+        self.state.revoke_api_key(key["key_id"])
+        lb = self.state.leaderboard()
+        self.assertEqual(len(lb), 1)
+        self.assertTrue(lb[0]["revoked"])
+        self.assertEqual(lb[0]["games_done"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

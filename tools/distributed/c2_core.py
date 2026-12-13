@@ -51,7 +51,7 @@ import deck_ga                                    # noqa: E402
 import deck_ga_db                                 # noqa: E402
 from deck_ga_db import GARunDB                    # noqa: E402
 
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "5"
 
 #: Operational tables, applied on top of the deck_ga_db schema.
 OPERATIONAL_SCHEMA = """
@@ -117,6 +117,17 @@ CREATE TABLE IF NOT EXISTS api_keys (
   last_used_at   TEXT,
   last_client_id TEXT,
   use_count      INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS key_client_stats (
+  key_id       INTEGER NOT NULL REFERENCES api_keys(key_id),
+  client_id    TEXT NOT NULL,
+  first_seen   TEXT NOT NULL,
+  last_seen    TEXT NOT NULL,
+  requests     INTEGER NOT NULL DEFAULT 0,
+  games_done   INTEGER NOT NULL DEFAULT 0,
+  games_failed INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (key_id, client_id)
 );
 """
 
@@ -329,11 +340,16 @@ class C2State:
         v4 (donor auth): an api_keys table (in OPERATIONAL_SCHEMA) holding
         per-donor worker tokens. The server token keeps working as the admin
         credential; keys authenticate worker endpoints only.
+        v5 (leaderboard): a key_client_stats table (per key+worker
+        contribution counters) and a work_units.key_id stamp recording which
+        key leased each unit, so done/failed games attribute to a key.
         """
         wu_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(work_units)")}
         if "stage" not in wu_cols:
             self.conn.execute(
                 "ALTER TABLE work_units ADD COLUMN stage INTEGER NOT NULL DEFAULT 1")
+        if "key_id" not in wu_cols:
+            self.conn.execute("ALTER TABLE work_units ADD COLUMN key_id INTEGER")
         cand_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(candidates)")}
         for col, decl in (("behavior_x", "REAL"), ("behavior_y", "REAL"),
                           ("cell_x", "INTEGER"), ("cell_y", "INTEGER"),
@@ -453,7 +469,8 @@ class C2State:
         return self._api_key_or_404(key_id)
 
     def record_key_use(self, key_id: int, client_id: str | None = None) -> None:
-        """Panel bookkeeping: when a key was last seen and from which client."""
+        """Panel bookkeeping: when a key was last seen and from which client,
+        plus the per-(key, client) request counter behind the leaderboard."""
         now = deck_ga_db._now()
         with self._lock:
             if client_id:
@@ -461,11 +478,75 @@ class C2State:
                     "UPDATE api_keys SET last_used_at = ?, last_client_id = ?,"
                     " use_count = use_count + 1 WHERE key_id = ?",
                     (now, client_id, key_id))
+                self.conn.execute(
+                    """INSERT INTO key_client_stats(key_id, client_id, first_seen,
+                                                     last_seen, requests)
+                       VALUES (?, ?, ?, ?, 1)
+                       ON CONFLICT(key_id, client_id) DO UPDATE SET
+                         requests = requests + 1, last_seen = excluded.last_seen""",
+                    (key_id, client_id, now, now))
             else:
                 self.conn.execute(
                     "UPDATE api_keys SET last_used_at = ?, use_count = use_count + 1"
                     " WHERE key_id = ?", (now, key_id))
             self.conn.commit()
+
+    def _bump_key_stat(self, key_id: int, client_id: str, column: str) -> None:
+        """Increment one cumulative leaderboard counter on a (key, client) row.
+        Caller holds the lock."""
+        assert column in ("games_done", "games_failed")
+        now = deck_ga_db._now()
+        self.conn.execute(
+            f"""INSERT INTO key_client_stats(key_id, client_id, first_seen,
+                                             last_seen, {column})
+                VALUES (?, ?, ?, ?, 1)
+                ON CONFLICT(key_id, client_id) DO UPDATE SET
+                  {column} = {column} + 1, last_seen = excluded.last_seen""",
+            (key_id, client_id, now, now))
+
+    def leaderboard(self) -> list[dict]:
+        """Per-api-key contribution stats, ranked by games done, each carrying
+        the individual workers (client_ids) that ran under it with their own
+        counters. Units leased without a key (shared server token) are not
+        attributed; counters start from the v5 deploy."""
+        stats: dict[tuple[int, str], dict] = {}
+        for row in self.conn.execute(
+                "SELECT key_id, client_id, first_seen, last_seen, requests,"
+                " games_done, games_failed FROM key_client_stats"):
+            stats[(row[0], row[1])] = {
+                "client_id": row[1], "first_seen": row[2], "last_seen": row[3],
+                "requests": row[4], "games_done": row[5], "games_failed": row[6],
+                "games_in_progress": 0,
+            }
+        # Live queue: units currently assigned, per (key, client).
+        for key_id, client_id, n in self.conn.execute(
+                "SELECT key_id, client_id, COUNT(*) FROM work_units"
+                " WHERE state='assigned' AND key_id IS NOT NULL"
+                " GROUP BY key_id, client_id"):
+            pair = stats.setdefault(
+                (key_id, client_id),
+                {"client_id": client_id, "first_seen": None, "last_seen": None,
+                 "requests": 0, "games_done": 0, "games_failed": 0,
+                 "games_in_progress": 0})
+            pair["games_in_progress"] = n
+        out = []
+        for k in self.list_api_keys():
+            workers = sorted(
+                (s for (kid, _), s in stats.items() if kid == k["key_id"]),
+                key=lambda s: (-s["games_done"], s["client_id"]))
+            agg = {"games_done": 0, "games_failed": 0, "games_in_progress": 0,
+                   "requests": 0, "last_seen": None}
+            for w in workers:
+                for col in ("games_done", "games_failed", "games_in_progress", "requests"):
+                    agg[col] += w[col]
+                if w["last_seen"] and (agg["last_seen"] is None
+                                       or w["last_seen"] > agg["last_seen"]):
+                    agg["last_seen"] = w["last_seen"]
+            out.append({"key_id": k["key_id"], "name": k["name"],
+                        "revoked": bool(k["revoked_at"]), "workers": len(workers),
+                        **agg, "clients": workers})
+        out.sort(key=lambda r: (-r["games_done"], -r["requests"], r["key_id"]))
+        return out
 
     # -- PLAN.md new pipeline: helpers ----------------------------------------
 
@@ -659,17 +740,20 @@ class C2State:
         now = now if now is not None else time.time()
         with self._lock:
             expired = self.conn.execute(
-                """SELECT work_id, attempts FROM work_units
+                """SELECT work_id, attempts, client_id, key_id FROM work_units
                    WHERE state='assigned' AND lease_until IS NOT NULL AND lease_until < ?""",
                 (now,),
             ).fetchall()
-            for work_id, attempts in expired:
+            for work_id, attempts, expired_client, expired_key in expired:
                 if attempts >= self.MAX_ATTEMPTS:
                     self.conn.execute(
                         "UPDATE work_units SET state='failed', error=?, "
                         "client_id=NULL, lease_until=NULL WHERE work_id=?",
                         (f"lease expired after {attempts} attempts", work_id),
                     )
+                    if expired_key is not None and expired_client is not None:
+                        self._bump_key_stat(expired_key, expired_client,
+                                            "games_failed")
                 else:
                     self.conn.execute(
                         """UPDATE work_units SET state='pending', client_id=NULL, lease_until=NULL,
@@ -680,8 +764,13 @@ class C2State:
                 self.conn.commit()
         return len(expired)
 
-    def assign_work(self, client_id: str, capacity: int) -> list[dict]:
-        """Lease up to `capacity` pending units (FIFO) to `client_id`."""
+    def assign_work(self, client_id: str, capacity: int,
+                    key_id: int | None = None) -> list[dict]:
+        """Lease up to `capacity` pending units (FIFO) to `client_id`.
+
+        `key_id` (when the requester authenticated with an api key) is stamped
+        on the unit so its outcome attributes to that key on the leaderboard.
+        """
         with self._lock:
             self.release_expired_leases()
             rows = self.conn.execute(
@@ -696,8 +785,8 @@ class C2State:
             for r in rows:
                 self.conn.execute(
                     """UPDATE work_units SET state='assigned', client_id=?, lease_until=?,
-                       assigned_at=?, attempts=attempts+1 WHERE work_id=?""",
-                    (client_id, lease_until, now_iso, r[0]),
+                       assigned_at=?, attempts=attempts+1, key_id=? WHERE work_id=?""",
+                    (client_id, lease_until, now_iso, key_id, r[0]),
                 )
             self.conn.commit()
         return [
@@ -732,12 +821,12 @@ class C2State:
         """Record one finished game. Returns {"accepted": bool, "reason": ...}."""
         with self._lock:
             unit = self.conn.execute(
-                "SELECT work_id, epoch_id, state, candidate, opp_name, seed FROM work_units "
-                "WHERE game_id=?", (game_id,),
+                "SELECT work_id, epoch_id, state, candidate, opp_name, seed, key_id "
+                "FROM work_units WHERE game_id=?", (game_id,),
             ).fetchone()
             if unit is None:
                 raise C2Error(f"unknown game_id {game_id!r}", 404)
-            work_id, epoch_id, state, candidate, opp_name, seed = unit
+            work_id, epoch_id, state, candidate, opp_name, seed, unit_key_id = unit
             if state == "done":
                 return {"accepted": False, "reason": "already submitted"}
             parsed = deck_ga_db.parse_result_row(row)
@@ -756,6 +845,9 @@ class C2State:
                    metadata_json=?, client_id=?, error=NULL WHERE work_id=?""",
                 (deck_ga_db._now(), row, json.dumps(metadata or {}), client_id, work_id),
             )
+            if unit_key_id is not None:
+                # Attribute the finished game to the key that leased the unit.
+                self._bump_key_stat(unit_key_id, client_id, "games_done")
             self.conn.commit()
             self._ingest_game(epoch_id, row)
             self.check_generations(epoch_id)
