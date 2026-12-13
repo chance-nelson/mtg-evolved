@@ -335,6 +335,33 @@ def _is_basic_land(card: str) -> bool:
     return card in _BASIC_LANDS
 
 
+def favorites(state) -> dict:
+    """Decks the panel user starred, with the summary fields the favorites
+    view shows. Most recently touched first."""
+    with state._lock:
+        notes = _rows(state.conn,
+            "SELECT cand_id, nickname, updated_at FROM candidate_notes"
+            " WHERE favorite=1 ORDER BY updated_at DESC")
+        if not notes:
+            return {"favorites": []}
+        ids = [n["cand_id"] for n in notes]
+        marks = ",".join("?" * len(ids))
+        cands = {r["cand_id"]: r for r in _rows(state.conn,
+            "SELECT c.cand_id, c.name, c.fitness, c.wins, c.losses, c.draws,"
+            " c.games, c.is_seed, c.run_id, g.idx AS gen, r.agent"
+            " FROM candidates c JOIN generations g ON g.gen_id=c.gen_id"
+            f" LEFT JOIN runs r ON r.run_id=c.run_id"
+            f" WHERE c.cand_id IN ({marks})", ids)}
+        out = []
+        for n in notes:
+            c = cands.get(n["cand_id"])
+            if c is None:
+                continue  # favorited candidate no longer present
+            out.append({**c, "nickname": n["nickname"],
+                        "updated_at": n["updated_at"]})
+        return {"favorites": out}
+
+
 def _candidate_row(r: dict) -> dict:
     return {
         "cand_id": r["cand_id"], "name": r["name"], "gen": r["gen"],
@@ -464,10 +491,17 @@ def candidate(state, cand_id: int) -> dict:
     if pool_json:
         for i, p in enumerate(json.loads(pool_json[0]["pool_json"])):
             pool_names[f"ref{i}"] = p.rsplit("/", 1)[-1]
+    note_row = _rows(state.conn,
+        "SELECT nickname, favorite FROM candidate_notes WHERE cand_id=?",
+        (cand_id,))
+    note = ({"nickname": note_row[0]["nickname"],
+             "favorite": bool(note_row[0]["favorite"])}
+            if note_row else {"nickname": None, "favorite": False})
     return {
         "candidate": {**_candidate_row(me), "run_id": run_id,
                       "total_cards": meta["total_cards"], "lands": meta["lands"],
                       "deck_file": meta["deck_file"]},
+        "note": note,
         "decklist": decklist,
         "games": games,
         "per_opp": sorted(per_opp.values(), key=lambda o: o["opp"]),

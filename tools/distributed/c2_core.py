@@ -350,6 +350,10 @@ class C2State:
         v5 (leaderboard): a key_client_stats table (per key+worker
         contribution counters) and a work_units.key_id stamp recording which
         key leased each unit, so done/failed games attribute to a key.
+        v6 (deck annotations): a candidate_notes table holding user-assigned
+        nicknames and favorites, powering the panel's rename/star controls
+        and the favorites view. Additive; un-annotated candidates simply
+        have no row.
         """
         wu_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(work_units)")}
         if "stage" not in wu_cols:
@@ -390,6 +394,14 @@ class C2State:
               epoch_id    INTEGER NOT NULL PRIMARY KEY REFERENCES epochs(epoch_id),
               state_json  TEXT NOT NULL,
               updated_at  TEXT NOT NULL
+            )""")
+        # v6 (deck annotations): panel nicknames + favorites per candidate.
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS candidate_notes (
+              cand_id    INTEGER PRIMARY KEY REFERENCES candidates(cand_id),
+              nickname   TEXT,
+              favorite   INTEGER NOT NULL DEFAULT 0,
+              updated_at TEXT NOT NULL
             )""")
 
     # -- API keys (donor/worker auth) ------------------------------------------
@@ -491,6 +503,57 @@ class C2State:
                               (name, key_id))
             self.conn.commit()
         return self._api_key_or_404(key_id)
+
+    # -- candidate notes (panel nickname / favorite) ----------------------------
+
+    def set_candidate_note(self, cand_id: int, nickname: str | None = None,
+                           favorite: bool | None = None) -> dict:
+        """Upsert a candidate's panel annotation. Either field may be None
+        (leave it unchanged); an empty/whitespace nickname clears it.
+        Returns the stored note."""
+        if nickname is None and favorite is None:
+            raise C2Error("nickname and/or favorite required")
+        # Capture "provided" before normalizing: an empty nickname becomes
+        # None (clear), which must not be confused with the leave-unchanged
+        # sentinel.
+        set_nickname = nickname is not None
+        if set_nickname:
+            nickname = nickname.strip()
+            if len(nickname) > 80:
+                raise C2Error("nickname too long (max 80 characters)")
+            if not nickname:
+                nickname = None
+        now = deck_ga_db._now()
+        with self._lock:
+            if not self.conn.execute(
+                    "SELECT 1 FROM candidates WHERE cand_id=?",
+                    (cand_id,)).fetchone():
+                raise C2Error(f"no such candidate {cand_id}", 404)
+            row = self.conn.execute(
+                "SELECT nickname, favorite FROM candidate_notes WHERE cand_id=?",
+                (cand_id,)).fetchone()
+            new_nick = (row[0] if row else None) if not set_nickname else nickname
+            new_fav = ((row[1] if row else 0) if favorite is None
+                       else (1 if favorite else 0))
+            self.conn.execute("""
+                INSERT INTO candidate_notes(cand_id, nickname, favorite, updated_at)
+                VALUES(?,?,?,?)
+                ON CONFLICT(cand_id) DO UPDATE SET
+                  nickname=excluded.nickname, favorite=excluded.favorite,
+                  updated_at=excluded.updated_at""",
+                (cand_id, new_nick, new_fav, now))
+            self.conn.commit()
+        return {"cand_id": cand_id, "nickname": new_nick,
+                "favorite": bool(new_fav), "updated_at": now}
+
+    def candidate_notes(self) -> dict:
+        """All stored notes keyed by cand_id (panel reads)."""
+        with self._lock:
+            rows = self.conn.execute(
+                "SELECT cand_id, nickname, favorite, updated_at"
+                " FROM candidate_notes").fetchall()
+        return {r[0]: {"nickname": r[1], "favorite": bool(r[2]),
+                       "updated_at": r[3]} for r in rows}
 
     def record_key_use(self, key_id: int, client_id: str | None = None) -> None:
         """Panel bookkeeping: when a key was last seen and from which client,

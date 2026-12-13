@@ -96,6 +96,15 @@
                   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
                   overflow: hidden; }
   #drawer .cfexpand { float: right; margin-right: 8px; }
+  /* deck notes: star / nickname / rename */
+  .notebar { white-space: nowrap; }
+  .favstar { cursor: pointer; color: var(--muted); font-size: 15px; margin: 0 3px; }
+  .favstar:hover, .favstar.on { color: var(--amber); }
+  .favrename { cursor: pointer; color: var(--muted); font-size: 13px; margin: 0 4px; }
+  .favrename:hover { color: var(--accent); }
+  .nickname { color: var(--amber); font-weight: bold; }
+  .renameinput { background: var(--bg); border: 1px solid var(--accent); color: var(--text);
+                 border-radius: 4px; padding: 2px 6px; font-size: 12.5px; width: 160px; }
   .deckcols { columns: 2; column-gap: 18px; font-size: 12.5px; }
   .deckcols div { break-inside: avoid; }
   .cnt { color: var(--accent); font-weight: bold; }
@@ -221,6 +230,8 @@
     <div id="clientlist" class="muted">—</div>
     <h2>Queue</h2>
     <div id="queuestats" class="muted">—</div>
+    <h2>Decks</h2>
+    <div class="sideitem" id="favnavitem" onclick="openFavorites()">★ Favorites</div>
     <div id="keyssection" style="display:none">
       <h2>API keys</h2>
       <div class="sideitem" id="keysnavitem" onclick="openKeys()">Manage keys</div>
@@ -431,6 +442,8 @@ function renderSidebar() {
   if (kn) kn.classList.toggle("active", !!VIEW && VIEW.kind === "keys");
   const ln = $("lbnavitem");
   if (ln) ln.classList.toggle("active", !!VIEW && VIEW.kind === "leaderboard");
+  const fv = $("favnavitem");
+  if (fv) fv.classList.toggle("active", !!VIEW && VIEW.kind === "favorites");
 }
 
 async function refreshOverview() {
@@ -1107,6 +1120,122 @@ async function openLineage(runId, name) {
     if (gen === NAV_GEN) $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`;
   }
 }
+// ---------- deck notes: nickname + favorite ----------
+// Panel annotations stored server-side (candidate_notes): a star feeding the
+// favorites view and a free-text nickname shown next to the candidate name.
+// Writes are admin-only (api keys see the nickname but not the controls).
+let FAVS = null;             // favorites view payload
+let NOTE_CTX = {};           // cand_id -> {nickname, favorite}
+let RENAMING_CAND = 0;       // candidate id whose nickname input is open
+
+function candNoteBar(candId, allowInput) {
+  const note = NOTE_CTX[candId] || { nickname: null, favorite: false };
+  if (!IS_ADMIN) {
+    return note.nickname ? `<span class="nickname">«${esc(note.nickname)}»</span>` : "";
+  }
+  if (RENAMING_CAND === candId && allowInput) {
+    return `<input id="candrename" class="renameinput" value="${esc(note.nickname || "")}"`
+      + ` placeholder="nickname — Enter saves" onkeydown="candRenameKey(event, ${candId})"`
+      + ` onblur="saveCandRename(${candId})">`;
+  }
+  return `<span class="favstar${note.favorite ? " on" : ""}" onclick="toggleFavorite(${candId})"`
+    + ` title="${note.favorite ? "remove from favorites" : "add to favorites"}">${note.favorite ? "★" : "☆"}</span>`
+    + (note.nickname ? `<span class="nickname">«${esc(note.nickname)}»</span>` : "")
+    + `<span class="favrename" onclick="startCandRename(${candId})" title="nickname">✎</span>`;
+}
+
+function updateNoteBars(candId) {
+  // The drawer and the full view can show the same candidate; each bar lives
+  // in its own span so a note save patches them without re-fetching. Only
+  // the topmost surface hosts the rename input (no duplicate element ids).
+  const fullOpen = $("candfull").classList.contains("open");
+  for (const [id, html] of [["notebar-drawer", candNoteBar(candId, !fullOpen)],
+                            ["notebar-full", candNoteBar(candId, true)]]) {
+    const el = $(id);
+    if (el) el.outerHTML = `<span class="notebar" id="${id}">${html}</span>`;
+  }
+  if (VIEW && VIEW.kind === "favorites") loadFavorites();
+}
+
+function startCandRename(candId) {
+  RENAMING_CAND = candId;
+  updateNoteBars(candId);
+  const i = $("candrename");
+  if (i) { i.focus(); i.select(); }
+}
+
+function candRenameKey(ev, candId) {
+  if (ev.key === "Enter") { ev.stopPropagation(); saveCandRename(candId); }
+  else if (ev.key === "Escape") { ev.stopPropagation(); RENAMING_CAND = 0; updateNoteBars(candId); }
+}
+
+async function saveCandRename(candId) {
+  const i = $("candrename");
+  if (!i) return;  // already saved or cancelled (blur after re-render)
+  const nick = i.value.trim();
+  RENAMING_CAND = 0;
+  await saveCandidateNote(candId, { nickname: nick });
+}
+
+async function saveCandidateNote(candId, patch) {
+  try {
+    const d = await keysFetch(`/admin/api/candidate/${candId}/note`, patch);
+    NOTE_CTX[candId] = d.note;
+    updateNoteBars(candId);
+  } catch (e) {
+    $("statusdot").innerHTML = `<span class="err">note: ${esc(e.message)}</span>`;
+  }
+}
+
+async function toggleFavorite(candId, force) {
+  const cur = (NOTE_CTX[candId] || {}).favorite;
+  await saveCandidateNote(candId, { favorite: force === undefined ? !cur : force });
+}
+
+// ---------- favorites view ----------
+
+async function openFavorites() {
+  syncHash("#favorites");
+  VIEW = { kind: "favorites" };
+  renderSidebar();
+  await loadFavorites();
+}
+
+async function loadFavorites() {
+  const gen = ++NAV_GEN;
+  $("main").innerHTML = loadingCard("favorite decks");
+  try {
+    const d = await api("/admin/api/favorites");
+    if (gen !== NAV_GEN) return;
+    FAVS = d.favorites;
+    renderFavorites();
+  } catch (e) {
+    if (gen === NAV_GEN) $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`;
+  }
+}
+
+function renderFavorites() {
+  const f = FAVS || [];
+  $("main").innerHTML = `
+    <div class="card">
+      <h3>Favorited decks (${f.length})</h3>
+      ${f.length ? `<table>
+        <tr><th></th><th>deck</th><th>agent</th><th>fitness</th><th>record</th><th>gen</th><th>run</th><th>updated</th></tr>
+        ${f.map((x) => `
+        <tr class="clickable" onclick="openCandidateFull(${x.cand_id})" title="open the full-screen deck view">
+          <td><span class="favstar on"${IS_ADMIN ? ` onclick="event.stopPropagation(); toggleFavorite(${x.cand_id}, false)" title="remove from favorites"` : ""}>★</span></td>
+          <td><b>${esc(x.nickname || x.name)}</b>${x.nickname ? ` <span class="muted">${esc(x.name)}</span>` : ""}${x.is_seed ? ` <span class="chip static">seed</span>` : ""}</td>
+          <td>${esc(x.agent || "?")}</td>
+          <td style="color:${fitColor(x.fitness)}">${fitText(x.fitness)}</td>
+          <td>${x.wins}-${x.losses}${x.draws ? "-" + x.draws : ""} <span class="muted">(${x.games})</span></td>
+          <td>${x.gen < 0 ? "—" : x.gen}</td>
+          <td>${x.run_id}</td>
+          <td class="muted">${esc((x.updated_at || "").replace("T", " ").slice(0, 16))}</td>
+        </tr>`).join("")}
+      </table>` : `<div class="muted">No favorited decks yet — open a candidate and press ☆ to star it.</div>`}
+    </div>`;
+}
+
 // ---------- candidate drawer ----------
 // ---------- card images (Scryfall, fetched browser-side) ----------
 // Card chips show the real card art: names resolve to images through
@@ -1799,6 +1928,7 @@ function deckCell(x) {
 
 function renderCandidateFull(d) {
   const c = d.candidate;
+  NOTE_CTX[c.cand_id] = d.note || { nickname: null, favorite: false };
   const nonlands = d.decklist.filter((x) => !x.is_land);
   const lands = d.decklist.filter((x) => x.is_land);
   const outcomes = { win: "win", loss: "loss", draw: "draw" };
@@ -1809,6 +1939,7 @@ function renderCandidateFull(d) {
       <h2>${esc(c.name)}</h2>
       <span class="fit" style="color:${fitColor(c.fitness)}">${fitText(c.fitness)}</span>
       <span>${markers(c)}</span>
+      <span class="notebar" id="notebar-full">${candNoteBar(c.cand_id, true)}</span>
       <span class="muted">agent ${esc(c.agent || "?")} · run ${c.run_id} · gen ${c.gen} ·
         ${c.wins}-${c.losses}${c.draws ? "-" + c.draws : ""} in ${c.games} games
         ${d.gen_rank ? `· rank ${d.gen_rank}/${d.gen_size} this generation` : ""}
@@ -1888,6 +2019,7 @@ async function openCandidate(candId) {
     const d = await api(`/admin/api/candidate/${candId}`);
     if (gen !== DRAWER_GEN) return;
     const c = d.candidate;
+    NOTE_CTX[c.cand_id] = d.note || { nickname: null, favorite: false };
     DRAWER_CTX = { candId: c.cand_id, cand: c.name };
     const nonlands = d.decklist.filter((x) => !x.is_land);
     const lands = d.decklist.filter((x) => x.is_land);
@@ -1897,7 +2029,8 @@ async function openCandidate(candId) {
       <button class="close cfexpand" onclick="openCandidateFull(${c.cand_id})" title="full-screen candidate view">⛶</button>
       <h3>${esc(c.name)}
         <span class="fit" style="color:${fitColor(c.fitness)}">${fitText(c.fitness)}</span>
-        <span class="muted" style="font-weight:normal">${markers(c)}</span></h3>
+        <span class="muted" style="font-weight:normal">${markers(c)}</span>
+        <span class="notebar" id="notebar-drawer">${candNoteBar(c.cand_id, !$("candfull").classList.contains("open"))}</span></h3>
       <div class="muted">run ${c.run_id} · gen ${c.gen} ·
         ${c.wins}-${c.losses}${c.draws ? "-" + c.draws : ""} in ${c.games} games
         ${d.gen_rank ? `· rank ${d.gen_rank}/${d.gen_size} this generation` : ""}
@@ -1997,7 +2130,7 @@ function stopAuto() { if (AUTO_TIMER) clearInterval(AUTO_TIMER); }
 // a debounced hashchange handler applies it, so browser back/forward traverse
 // panel views and shared links land on the right view after login.
 const ROUTE_RE =
-  /^#(overview|keys|leaderboard|epoch\/\d+|lineage\/\d+|candidate\/\d+(\/full)?|game\/[A-Za-z0-9._-]+)$/;
+  /^#(overview|keys|leaderboard|favorites|epoch\/\d+|lineage\/\d+|candidate\/\d+(\/full)?|game\/[A-Za-z0-9._-]+)$/;
 
 function routeOfVIEW(v) {
   if (!v) return "#overview";
@@ -2007,6 +2140,7 @@ function routeOfVIEW(v) {
     case "game": return `#game/${encodeURIComponent(v.gameId)}`;
     case "keys": return "#keys";
     case "leaderboard": return "#leaderboard";
+    case "favorites": return "#favorites";
     default: return "#overview";
   }
 }
@@ -2056,6 +2190,7 @@ function applyRoute(hash) {
     else if (name === "game") openGame(arg);
     else if (name === "keys") openKeys();
     else if (name === "leaderboard") openLeaderboard();
+    else if (name === "favorites") openFavorites();
   } finally { ROUTE_SUPPRESS = false; }
 }
 

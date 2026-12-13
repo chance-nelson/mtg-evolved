@@ -39,10 +39,15 @@ Endpoints (all JSON):
          uploaded — the panel's match view replays these)
   GET  /admin/api/leaderboard            -> {leaderboard: [...]}  (per-key
          contribution stats, ranked, each with its workers nested)
+  GET  /admin/api/favorites              -> {favorites: [...]}  (starred decks,
+         most recently touched first)
 
   Admin endpoints (server token only — api keys get 403):
   POST /api/epochs      <EpochConfig fields>       -> {epoch_id, run_id, run_dir}
   POST /api/epochs/<id>/stop -> {ok, status}
+  POST /admin/api/candidate/<id>/note {nickname?, favorite?}
+                                       -> {note}  (panel rename/star; either
+         field optional — empty nickname clears it)
   GET  /admin/api/keys                       -> {keys: [...]}
   POST /admin/api/keys          {name}       -> {key}   (token in the response)
   POST /admin/api/keys/<id>/revoke           -> {key}
@@ -237,6 +242,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/admin/api/leaderboard":
             self._guarded(lambda: self._send(200, {"leaderboard": self.state.leaderboard()}))
             return
+        if path == "/admin/api/favorites":
+            self._guarded(lambda: self._send(200, admin_api.favorites(self.state)))
+            return
         if path == "/admin/api/overview":
             self._guarded(lambda: self._send(200, admin_api.overview(self.state)))
             return
@@ -302,6 +310,8 @@ class Handler(BaseHTTPRequestHandler):
                 "revoke", "restore", "rename", "delete"):
             action = path.rsplit("/", 1)[1]
             self._guarded(lambda: self._handle_key_action(action), admin=True)
+        elif path.startswith("/admin/api/candidate/") and path.endswith("/note"):
+            self._guarded(self._handle_candidate_note, admin=True)
         else:
             self._guarded(lambda: self._send(404, {"error": f"no route {path}"}))
 
@@ -406,6 +416,22 @@ class Handler(BaseHTTPRequestHandler):
         else:  # rename
             body = self._read_json()
             self._send(200, {"key": self.state.rename_api_key(key_id, body.get("name"))})
+
+    def _handle_candidate_note(self):
+        # /admin/api/candidate/<id>/note — panel annotation (nickname /
+        # favorite) on one candidate. Admin-only: api keys stay read-only.
+        ident = self.path.split("?")[0].rstrip("/").split("/")[4]
+        if not ident.isdigit():
+            raise C2Error("bad candidate id", 404)
+        body = self._read_json()
+        nickname = body.get("nickname")
+        favorite = body.get("favorite")
+        if nickname is not None and not isinstance(nickname, str):
+            raise C2Error("nickname must be a string")
+        if favorite is not None and not isinstance(favorite, bool):
+            raise C2Error("favorite must be a boolean")
+        note = self.state.set_candidate_note(int(ident), nickname, favorite)
+        self._send(200, {"note": note})
 
 
 def _load_card_list(path: str | None) -> set[str] | None:
