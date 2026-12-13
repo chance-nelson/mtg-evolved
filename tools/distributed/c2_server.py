@@ -74,6 +74,9 @@ EPOCH_CONFIG_FIELDS = {
 
 _ADMIN_HTML: str | None = None
 
+#: Consecutive lock-failed ticks before the watchdog exits for a restart.
+LOCK_STALL_EXIT_AFTER = 20
+
 
 def _admin_html() -> str:
     """The panel page, read once and cached (it ships next to this file)."""
@@ -390,12 +393,29 @@ def build_server(args) -> ThreadingHTTPServer:
     httpd.c2_state = state  # tests inject stub GA machinery through this
 
     def tick_loop():
+        # Watchdog: a write lock held beyond busy_timeout fails every tick.
+        # That state does not self-heal (seen 2026-12-13: a 4.5h stall with
+        # reads fine and all writes 500ing), so after LOCK_STALL_EXIT_AFTER
+        # consecutive lock failures, exit for the supervisor to restart —
+        # SQLite WAL is crash-safe and expired leases requeue by themselves.
+        lock_failures = 0
         while True:
             time.sleep(args.tick_sec)
             try:
                 state.tick()
+                lock_failures = 0
             except Exception as exc:  # keep the loop alive no matter what
-                print(f"[c2] tick error: {exc}", flush=True)
+                if "database is locked" in str(exc):
+                    lock_failures += 1
+                    print(f"[c2] tick error (lock {lock_failures}/"
+                          f"{LOCK_STALL_EXIT_AFTER}): {exc}", flush=True)
+                    if lock_failures >= LOCK_STALL_EXIT_AFTER:
+                        print("[c2] FATAL: persistent database-lock stall — "
+                              "exiting for supervisor restart", flush=True)
+                        os._exit(1)
+                else:
+                    lock_failures = 0
+                    print(f"[c2] tick error: {exc}", flush=True)
 
     threading.Thread(target=tick_loop, daemon=True, name="c2-tick").start()
     return httpd

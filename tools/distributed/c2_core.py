@@ -37,6 +37,7 @@ import sqlite3
 import sys
 import time
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
@@ -2097,9 +2098,14 @@ class C2State:
     def queue_summary(self) -> dict:
         counts = dict(self.conn.execute(
             "SELECT state, COUNT(*) FROM work_units GROUP BY state").fetchall())
+        # last_heartbeat is an ISO-8601 Z string — compare against one (a
+        # float cutoff compares TEXT > REAL and never ages anyone out).
+        cutoff = (datetime.now(timezone.utc)
+                  - timedelta(seconds=3 * self.LEASE_SEC)
+                  ).strftime("%Y-%m-%dT%H:%M:%SZ")
         clients = self.conn.execute(
             "SELECT COUNT(*) FROM clients WHERE last_heartbeat > ?",
-            (time.time() - 3 * self.LEASE_SEC,),
+            (cutoff,),
         ).fetchone()[0]
         return {
             "pending": counts.get("pending", 0),
