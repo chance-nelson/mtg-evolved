@@ -658,6 +658,47 @@ async function openEpoch(id, keepDrawer) {
 }
 
 // ---------- lineage tree ----------
+// Resolve horizontal collisions for one generation's nodes. `rows` are the
+// parented nodes sorted by target (parent mean) ascending; returns an x per
+// row. Colliding runs are spread evenly around their mean target, with run
+// members ordered by fitness so the fittest node of a run — the one that
+// tends to reproduce — sits at the centre of the spread and anchors the next
+// generation. A final minimal rightward sweep removes residual overlaps
+// between runs. (The old one-sided staircase + recentering made dominant
+// lineages walk sideways: -1509 px/gen on epoch 9; this arrangement is
+// ~+88 px/gen and self-stabilising once elite reproduction anchors.)
+function resolveRuns(rows, gap) {
+  const n = rows.length;
+  const x = new Array(n);
+  let i = 0;
+  while (i < n) {
+    let j = i;
+    while (j + 1 < n && rows[j + 1].target - rows[j].target < gap) j++;
+    if (j > i) {
+      const k = j - i + 1;
+      let sum = 0;
+      for (let m = i; m <= j; m++) sum += rows[m].target;
+      const center = sum / k;
+      const order = [];
+      for (let m = i; m <= j; m++) order.push(m);
+      order.sort((a, b) => (rows[b].c.fitness ?? -1) - (rows[a].c.fitness ?? -1));
+      const offs = [0];
+      for (let s = 1; s < k; s++) offs.push(s % 2 ? -((s + 1) / 2) : s / 2);
+      for (let s = 0; s < k; s++) x[order[s]] = center + offs[s] * gap;
+    } else {
+      x[i] = rows[i].target;
+    }
+    i = j + 1;
+  }
+  const idx = x.map((v, m) => m).sort((a, b) => x[a] - x[b]);
+  let prevX = -Infinity;
+  for (const m of idx) {
+    if (x[m] < prevX + gap) x[m] = prevX + gap;
+    prevX = x[m];
+  }
+  return x;
+}
+
 async function openLineage(runId, name) {
   try {
     const d = await api(`/admin/api/run/${runId}/lineage`);
@@ -681,8 +722,8 @@ async function openLineage(runId, name) {
     // ── tree layout (top-to-bottom) ──────────────────────────────────────
     // Each generation is a row (y = time, growing downward). Within a row a
     // node is placed at the mean x of its parents, so children sit under the
-    // branch they came from; a collision pass keeps a minimum gap, and the
-    // block is then centred over its parents. Solid edge = parent A lineage,
+    // branch they came from; colliding siblings spread symmetrically around
+    // their parents (resolveRuns, above). Solid edge = parent A lineage,
     // dashed = parent B (the crossover partner). The tree renders once into a
     // zoomable/pannable world; CSS level-of-detail classes hide text and
     // edges at small scales, so an overview of a huge run stays legible
@@ -710,23 +751,14 @@ async function openLineage(runId, name) {
         if (b.target == null) return -1;
         return a.target - b.target;
       });
-      const placed = [];
-      let last = null;
+      const parented = rows.filter((r) => r.target != null);
+      const px = resolveRuns(parented, CPX);
+      let lastX = px.length ? Math.max(...px) : null;
+      let pi = 0;
       for (const r of rows) {
-        let x;
-        if (r.target == null) x = last == null ? LM : last + CPX;
-        else x = last == null ? r.target : Math.max(r.target, last + CPX);
-        placed.push(x); last = x;
+        if (r.target != null) { xpos[r.c.name] = px[pi++]; }
+        else { lastX = lastX == null ? LM : lastX + CPX; xpos[r.c.name] = lastX; }
       }
-      const tgt = rows.filter((r) => r.target != null);
-      if (tgt.length) {
-        const idx = rows.map((r, i) => (r.target != null ? i : -1)).filter((i) => i >= 0);
-        const meanT = tgt.reduce((s, r) => s + r.target, 0) / tgt.length;
-        const meanP = idx.reduce((s, i) => s + placed[i], 0) / idx.length;
-        const shift = meanT - meanP;
-        for (let i = 0; i < placed.length; i++) placed[i] += shift;
-      }
-      rows.forEach((r, i) => { xpos[r.c.name] = placed[i]; });
     }
     const minX = Math.min(...Object.values(xpos));
     const shiftX = LM - minX;
