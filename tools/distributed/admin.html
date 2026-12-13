@@ -1170,8 +1170,9 @@ function candRenameKey(ev, candId) {
 }
 
 async function saveCandRename(candId) {
+  if (RENAMING_CAND !== candId) return;  // already saved/cancelled (blur after re-render)
   const i = $("candrename");
-  if (!i) return;  // already saved or cancelled (blur after re-render)
+  if (!i) return;
   const nick = i.value.trim();
   RENAMING_CAND = 0;
   await saveCandidateNote(candId, { nickname: nick });
