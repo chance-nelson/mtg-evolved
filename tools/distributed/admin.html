@@ -120,15 +120,30 @@
   .ppzone { margin: 6px 0; }
   .zlabel { font-size: 11px; color: var(--muted); text-transform: uppercase;
             letter-spacing: .5px; }
-  .cards { display: flex; flex-wrap: wrap; gap: 4px; min-height: 24px; margin-top: 3px; }
-  .gcard { background: #21262d; border: 1px solid var(--border); border-radius: 5px;
-           padding: 2px 7px; font-size: 12px; white-space: nowrap; }
+  .cards { display: flex; flex-wrap: wrap; gap: 5px; min-height: 24px; margin-top: 3px; }
+  .gcard { display: inline-flex; flex-direction: column; align-items: center; gap: 2px;
+           position: relative; }
   .gcard.appear { animation: cardin .35s ease; }
   @keyframes cardin { from { opacity: 0; transform: translateY(6px) scale(.9); }
                       to { opacity: 1; transform: none; } }
-  .gcard.tapped { opacity: .55; filter: grayscale(.5); }
-  .gcard .tapmark { font-style: normal; color: var(--amber); }
-  .gcard .ctr { font-style: normal; color: var(--green); margin-left: 3px; }
+  .cimgbox { position: relative; width: 42px; height: 58px; }
+  .cimg { width: 100%; height: 100%; object-fit: cover; border-radius: 4px;
+          border: 1px solid var(--border); background: #21262d; display: block; }
+  .gcard.tapped .cimg { opacity: .55; filter: grayscale(.5); }
+  .gcard .tapmark { position: absolute; top: -2px; right: 0; font-style: normal;
+                    color: var(--amber); font-size: 12px; text-shadow: 0 0 3px #000; }
+  .gcard .ctr { position: absolute; bottom: 1px; right: 1px; font-style: normal;
+                color: #7ee787; background: rgba(13,17,23,.78); border-radius: 3px;
+                padding: 0 3px; font-size: 9px; }
+  .cname { font-size: 9.5px; color: var(--muted); max-width: 68px; overflow: hidden;
+           text-overflow: ellipsis; white-space: nowrap; text-align: center; }
+  .gcard:hover { z-index: 40; }
+  .gcard:hover .cimgbox { transform: scale(1.6); transform-origin: center;
+                          filter: drop-shadow(0 2px 8px rgba(0,0,0,.6)); }
+  /* decklist thumbnails (drawer) */
+  .deckrow { display: flex; align-items: center; gap: 5px; margin: 2px 0; }
+  .dimg { width: 21px; height: 29px; object-fit: cover; border-radius: 2px;
+          border: 1px solid var(--border); background: #21262d; flex: none; }
   .ppcounts { font-size: 12px; margin-top: 6px; }
   .turnbanner { font-size: 13px; color: var(--muted); margin-bottom: 4px; }
   .actionline { font-size: 17px; font-weight: bold; margin: 4px 0 8px;
@@ -1023,6 +1038,135 @@ async function openLineage(runId, name) {
   } catch (e) { $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`; }
 }
 // ---------- candidate drawer ----------
+// ---------- card images (Scryfall, fetched browser-side) ----------
+// Card chips show the real card art: names resolve to images through
+// Scryfall's collection endpoint (POST, <=75 names per call, CORS-enabled —
+// the panel's browser talks to api.scryfall.com directly, no server proxy).
+// Results are cached in-memory for the session and mirrored to localStorage
+// so repeat views cost nothing; definitive misses (unknown cards) are cached
+// too and render as plain name chips. Lookups go through one sequential
+// ~8-req/s queue so a busy replay never trips Scryfall's rate limit.
+const SCRY_COLLECTION_URL = "https://api.scryfall.com/cards/collection";
+const CARD_IMG_LS_KEY = "c2-card-images-v1";
+const cardImgCache = new Map();   // name -> url | null (null = definitive miss)
+let cardImgLs = null;             // localStorage mirror, lazy-loaded
+let cardImgQueue = [];            // pending names (batched)
+let cardImgBusy = false;
+
+function cardImgLsLoad() {
+  if (cardImgLs) return cardImgLs;
+  cardImgLs = {};
+  try {
+    const raw = localStorage.getItem(CARD_IMG_LS_KEY);
+    if (raw) {
+      for (const [k, v] of Object.entries(JSON.parse(raw))) {
+        cardImgLs[k] = v;
+        cardImgCache.set(k, v || null);
+      }
+    }
+  } catch (e) { /* private mode / quota — session cache still works */ }
+  return cardImgLs;
+}
+
+// undefined = unknown (render placeholder + queue), null = definitive miss
+// (name-only chip), string = cached image url.
+function cardImgCached(name) {
+  if (cardImgCache.has(name)) return cardImgCache.get(name);
+  const ls = cardImgLsLoad();
+  if (Object.prototype.hasOwnProperty.call(ls, name)) {
+    const v = ls[name] || null;
+    cardImgCache.set(name, v);
+    return v;
+  }
+  return undefined;
+}
+
+function cardImgStore(name, url) {
+  cardImgCache.set(name, url || null);
+  try {
+    const ls = cardImgLsLoad();
+    ls[name] = url || "";
+    const keys = Object.keys(ls);
+    if (keys.length > 6000) {  // bound the mirror; oldest entries drop first
+      for (const k of keys.slice(0, keys.length - 6000)) delete ls[k];
+    }
+    localStorage.setItem(CARD_IMG_LS_KEY, JSON.stringify(ls));
+  } catch (e) { /* quota / private mode — session cache still works */ }
+}
+
+function queueCardImages(names) {
+  let added = false;
+  for (const n of names) {
+    if (cardImgCached(n) === undefined && !cardImgQueue.includes(n)) {
+      cardImgQueue.push(n);
+      added = true;
+    }
+  }
+  if (added) pumpCardImages();
+}
+
+function pumpCardImages() {
+  if (cardImgBusy) return;
+  cardImgBusy = true;
+  const batch = cardImgQueue.splice(0, 75);
+  fetch(SCRY_COLLECTION_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ identifiers: batch.map((n) => ({ name: n })) }),
+  })
+    .then((r) => (r.ok ? r.json() : Promise.reject(new Error("HTTP " + r.status))))
+    .then((d) => {
+      const found = new Map();
+      for (const c of d.data || []) {
+        const iu = c.image_uris || {};
+        const faces = c.card_faces || [];
+        const url = iu.small
+          || (faces[0] && faces[0].image_uris ? faces[0].image_uris.small : null)
+          || null;
+        if (!url) continue;
+        // Match the response card back to requested identifiers: exact name,
+        // or the front face of a double-faced card ("Delver of Secrets // …").
+        for (const n of batch) {
+          if (found.has(n)) continue;
+          if (c.name === n || c.name.startsWith(n + " //")) found.set(n, url);
+        }
+      }
+      for (const nf of d.not_found || []) cardImgStore(nf.name, null);
+      for (const n of batch) {
+        if (found.has(n)) cardImgStore(n, found.get(n));
+        else if (cardImgCached(n) === undefined) cardImgStore(n, null);
+      }
+      fillCardImages(found);
+    })
+    .catch(() => {
+      // Network/5xx: don't cache (a reload retries); placeholders stay.
+    })
+    .finally(() => {
+      cardImgBusy = false;
+      if (cardImgQueue.length) setTimeout(pumpCardImages, 120);
+    });
+}
+
+// Point already-rendered placeholders at their resolved images (or drop them
+// for definitive misses — the name caption remains, i.e. the old chip).
+function fillCardImages(found) {
+  for (const [name, url] of found) {
+    const sel = `img[data-card="${String(name).replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"]`;
+    let els;
+    try { els = document.querySelectorAll(sel); } catch (e) { continue; }
+    for (const el of els) { el.src = url; el.removeAttribute("data-card"); }
+  }
+  // Definitive misses lose their placeholder (the name caption remains).
+  document.querySelectorAll("img[data-card]").forEach((el) => {
+    if (cardImgCached(el.getAttribute("data-card")) === null) el.remove();
+  });
+}
+
+function deckRow(x) {
+  return `<div class="deckrow"><img class="dimg" data-card="${esc(x.card)}" alt="" loading="lazy">`
+    + `<span class="cnt">${x.count}</span> ${esc(x.card)}</div>`;
+}
+
 // ---------- individual match view ----------
 // Click a game in the candidate drawer -> a play-by-play replay of the
 // engine's jsonl action stream. The stream is event-sourced (meta / setup /
@@ -1368,15 +1512,29 @@ function highlightTurn(turn) {
 }
 
 function renderCards(el, cards, prevIds, showTap) {
+  const pending = [];
   el.innerHTML = cards.map((c) => {
     const cls = ["gcard"];
     if (!prevIds.has(c.id)) cls.push("appear");
     if (showTap && c.tapped) cls.push("tapped");
     const ctr = Object.entries(c.counters || {})
       .map(([t, n]) => `<i class="ctr" title="${esc(t)}">+${n}</i>`).join("");
-    return `<span class="${cls.join(" ")}" title="${esc(c.name)}">${esc(c.name)}`
-      + (showTap && c.tapped ? ' <i class="tapmark">⟳</i>' : "") + ctr + "</span>";
+    const tap = showTap && c.tapped ? '<i class="tapmark">⟳</i>' : "";
+    const v = cardImgCached(c.name);
+    let img;
+    if (v === undefined) {
+      pending.push(c.name);
+      img = `<img class="cimg" data-card="${esc(c.name)}" alt="${esc(c.name)}" loading="lazy">`;
+    } else if (v) {
+      img = `<img class="cimg" src="${esc(v)}" alt="${esc(c.name)}" loading="lazy">`;
+    } else {
+      img = "";  // definitive miss — name-only chip
+    }
+    return `<span class="${cls.join(" ")}" title="${esc(c.name)}">`
+      + `<span class="cimgbox">${img}${tap}${ctr}</span>`
+      + `<span class="cname">${esc(c.name)}</span></span>`;
   }).join("");
+  if (pending.length) queueCardImages(pending);
 }
 
 function renderStep(i) {
@@ -1532,11 +1690,11 @@ async function openCandidate(candId) {
       <div class="card" style="padding:10px">
         <h3>Deck (${c.total_cards} cards, ${c.lands} lands)</h3>
         <div class="deckcols">
-          ${nonlands.map((x) => `<div><span class="cnt">${x.count}</span> ${esc(x.card)}</div>`).join("")}
+          ${nonlands.map(deckRow).join("")}
         </div>
         <div class="muted" style="margin:6px 0 2px">lands</div>
         <div class="deckcols">
-          ${lands.map((x) => `<div><span class="cnt">${x.count}</span> ${esc(x.card)}</div>`).join("")}
+          ${lands.map(deckRow).join("")}
         </div>
       </div>
       <div class="card" style="padding:10px">
@@ -1573,6 +1731,7 @@ async function openCandidate(candId) {
       </div>
       <div class="muted" style="font-size:11px;word-break:break-all">${esc(c.deck_hash)}<br>${esc(c.deck_file || "")}</div>`;
     $("drawer").classList.add("open");
+    queueCardImages(d.decklist.map((x) => x.card));  // decklist thumbnails
   } catch (e) { /* keep drawer as-is */ }
 }
 

@@ -170,7 +170,8 @@ What it shows:
   still previews; the mouse falls back to the held family), click the node
   again or the tree background to release — and opens the detail drawer.
 - **Individuals** — clicking a node opens a drawer with the decklist
-  (nonbasics + lands), the mutation trail, a per-opponent win/loss breakdown
+  (nonbasics + lands, each entry with a Scryfall thumbnail), the mutation
+  trail, a per-opponent win/loss breakdown
   (with the pool deck each `refN` slot maps to), the generation rank, the
   full per-game record (opponent, seed, seat, outcome, turns, actions,
   duration, illegal actions, draw reasons/exceptions), and clickable
@@ -179,10 +180,15 @@ What it shows:
   are clickable (▶): the game replays as a **semi-animated play-by-play** of
   the engine's jsonl event log — turn/phase banner, the acting bot and its
   action, both players' life (flashing on change), hand and battlefield as
-  named card chips (tapped/counter state, cards animating into zones), GY /
-  library / exile counts, a notable-event feed (damage, draws, decisions with
-  the bot's prompt and choice), a clickable turn timeline, and
-  play/pause/step/speed/seek controls with keyboard shortcuts. Workers
+  **card-image chips** — real card art with the name as caption, tapped/
+  counter state, cards animating into zones — GY / library / exile counts,
+  a notable-event feed (damage, draws, decisions with the bot's prompt and
+  choice), a clickable turn timeline, and play/pause/step/speed/seek
+  controls with keyboard shortcuts. Card images are fetched **browser-side**
+  from Scryfall's collection endpoint (≤75 names per batched call,
+  CORS-enabled, no server proxy), cached in-memory + localStorage and
+  rate-limit-queued; unresolvable names fall back to plain name chips.
+  Workers
   upload each finished game's stream with its result (≤5 MB; bigger or older
   games simply have no ▶); the server stores streams as files under
   `data_dir/streams/` and serves them via the token-guarded stream endpoint.
