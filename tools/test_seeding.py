@@ -7,8 +7,10 @@ Run: python3 -m unittest discover -s tools -p "test_*.py" -t tools
 
 from __future__ import annotations
 
+import json
 import random
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -16,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import seeding
 from deck_ga import norm_name
-from mana_solver import SpellGenome
+from mana_solver import SpellGenome, load_card_meta
 
 
 class _FakeGraph:
@@ -116,6 +118,63 @@ class SeedingTest(unittest.TestCase):
             shared = sum(min(n, seed.counts.get(c, 0)) for c, n in g.counts.items())
             # At most 16 of 32 slots mutated, so most mass is retained.
             self.assertGreaterEqual(shared, 16)
+
+
+class LoadCardMetaSeedingRegression(unittest.TestCase):
+    """Regression for the all-land gen-0 bug (runs 19-21): the fixtures above
+    carry edhrecRank by hand, which masked load_card_meta dropping the field
+    in production — the seed pool came out empty and every tier-2/3 seed
+    degenerated to 60 basic lands. These tests run the REAL production path
+    (card database file -> load_card_meta -> generate_seeds)."""
+
+    def _fixture_db(self) -> str:
+        data = {}
+        for i in range(5):
+            data[f"FixtureG1_{i}"] = [{"manaCost": "{G}", "manaValue": 1,
+                                       "types": ["Creature"], "colorIdentity": ["G"],
+                                       "edhrecRank": 100 + i, "text": ""}]
+        for i in range(5):
+            data[f"FixtureG2_{i}"] = [{"manaCost": "{1}{G}", "manaValue": 2,
+                                       "types": ["Creature"], "colorIdentity": ["G"],
+                                       "edhrecRank": 200 + i, "text": ""}]
+        # Tier-3 walks pick random colours — the fixture needs every colour
+        # represented (the real card database is, a mono-colour pool is not).
+        rank = 700
+        for color, cost in (("R", "{R}"), ("U", "{U}"), ("B", "{B}"), ("W", "{W}")):
+            for i in range(3):
+                data[f"Fixture{color}1_{i}"] = [{"manaCost": cost, "manaValue": 1,
+                                                 "types": ["Creature"],
+                                                 "colorIdentity": [color],
+                                                 "edhrecRank": rank + i, "text": ""}]
+                rank += 10
+        data["FixtureLand"] = [{"manaCost": None, "manaValue": 0, "types": ["Land"],
+                                "colorIdentity": [], "edhrecRank": None, "text": ""}]
+        return json.dumps({"data": data})
+
+    def _load(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        p = Path(td.name) / "atomic_cards.json"
+        p.write_text(self._fixture_db())
+        return load_card_meta(p)
+
+    def test_load_card_meta_extracts_edhrec_rank(self):
+        meta = self._load()
+        self.assertEqual(meta["FixtureG1_0"].get("edhrecRank"), 100)
+        self.assertIsNone(meta["FixtureLand"].get("edhrecRank"))
+
+    def test_seeding_with_loaded_meta_is_not_all_lands(self):
+        meta = self._load()
+        pairs = seeding.generate_seeds(12, meta, None, random.Random(42))
+        self.assertEqual(len(pairs), 12)
+        # No seed may be an empty spell genome — that is the 60-land
+        # degenerate case build_60 would fill with basic lands.
+        empty = [tier for (g, tier) in pairs if g.total() == 0]
+        self.assertEqual(empty, [], f"degenerate empty genomes: {empty}")
+
+    def test_empty_pool_raises_instead_of_seeding_junk(self):
+        with self.assertRaises(ValueError):
+            seeding.generate_seeds(8, {}, None, random.Random(1))
 
 
 if __name__ == "__main__":

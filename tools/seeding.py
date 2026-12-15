@@ -171,6 +171,13 @@ def generate_seeds(n: int, card_meta: dict[str, dict], graph,
     Reproducible under `rng`.
     """
     pool = _build_pool(card_meta)
+    if not any(pool[b] for b in pool):
+        # An empty pool means every tier-2/3 seed degenerates to an empty
+        # spell genome -> build_60 fills it with basic lands. Fail loudly at
+        # epoch creation instead of silently seeding junk decks.
+        raise ValueError(
+            "seeding found no playable cards: card_meta carries no edhrecRank "
+            "(check load_card_meta's field extraction and the card database)")
     seed_genomes = seed_genomes or []
     n1, n2, n3 = tier_counts(n, tier_mix)
     out: list[tuple[SpellGenome, str]] = []

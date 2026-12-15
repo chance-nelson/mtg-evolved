@@ -60,13 +60,15 @@ def _pip_weight(mana_value: float) -> float:
 
 def load_card_meta(card_db_path: Path, names: set[str] | None = None) -> dict[str, dict]:
     """card name -> {manaCost, manaValue, types, subtypes, supertypes,
-    colorIdentity, text}. Reads the Scryfall-shaped atomic_cards.json (the
-    ``data`` map of name -> [printings]); the first printing carries the fields
-    we need. ``names`` restricts the result (None = every card)."""
+    colorIdentity, text, edhrecRank}. Reads the Scryfall-shaped
+    atomic_cards.json (the ``data`` map of name -> [printings]); the first
+    printing carries the fields we need. ``names`` restricts the result
+    (None = every card). edhrecRank is required by seeding.py's playability
+    filter — dropping it starves the seed pool (all-land gen-0 decks)."""
     doc = json.loads(Path(card_db_path).read_text())
     data = doc.get("data", doc)
     want = {"manaCost", "manaValue", "types", "subtypes", "supertypes",
-            "colorIdentity", "text"}
+            "colorIdentity", "text", "edhrecRank"}
     meta: dict[str, dict] = {}
     for name, printings in data.items():
         if names is not None and name not in names:
