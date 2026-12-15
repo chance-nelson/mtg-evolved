@@ -177,5 +177,78 @@ class LoadCardMetaSeedingRegression(unittest.TestCase):
             seeding.generate_seeds(8, {}, None, random.Random(1))
 
 
+class AnchorRunawayRegression(unittest.TestCase):
+    """Regression for the runaway-anchor bug (run 22 gen 0): _tier2_anchor's
+    synergy sweep added EVERY vector neighbour of the anchor card. On a full
+    card graph a budget-1.0 neighbourhood is thousands of cards, so anchor
+    genomes hit 6k-28k spells and build_60 (which never trims) produced
+    equally oversized decks. The anchor genome must stay well-formed — like the
+    walk's 32-44 spells — so build_60 yields a ~60-card deck."""
+
+    class _HugeGraph:
+        """A CardGraph stand-in whose neighbourhood is every card (the real
+        graphs are; that is what made the unbounded sweep run away)."""
+
+        def __init__(self, names):
+            self._names = names
+
+        def neighbors(self, stem, budget):
+            return list(self._names)
+
+        def name_for_stem(self, stem):
+            return stem
+
+    def _meta_and_names(self):
+        meta, names = {}, []
+        for i in range(300):
+            n = f"Anchor_{i}"
+            names.append(n)
+            meta[n] = {"manaCost": "{G}", "manaValue": (i % 4) + 1,
+                       "colorIdentity": ["G"], "types": ["Creature"],
+                       "edhrecRank": 100 + i}
+        meta["Forest"] = {"manaCost": None, "manaValue": 0.0, "colorIdentity": ["G"],
+                          "types": ["Land"], "edhrecRank": None}
+        return meta, names
+
+    def test_anchor_genome_is_well_formed(self):
+        meta, names = self._meta_and_names()
+        pool = seeding._build_pool(meta)
+        graph = self._HugeGraph(names)
+        rng = random.Random(7)
+        for _ in range(25):
+            g, _ = seeding._tier2_anchor(pool, graph, meta, rng)
+            self.assertGreater(g.total(), 0)
+            # Well-formed (walk range ~32-44), NOT the thousands the unbounded
+            # sweep produced. 50 leaves headroom for the curve + anchor card.
+            self.assertLessEqual(g.total(), 50,
+                                 f"anchor genome ran away to {g.total()} spells")
+
+    def test_anchor_scan_is_bounded_on_huge_graph(self):
+        # The sweep must not iterate the whole (huge) neighbourhood even when
+        # nothing fits: the scanned-neighbour cap bounds it.
+        meta, _ = self._meta_and_names()
+        pool = seeding._build_pool(meta)
+
+        class _CountingGraph:
+            def __init__(self):
+                self.yielded = 0
+
+            def neighbors(self, stem, budget):
+                for i in range(100000):  # none playable -> synergy stays 0
+                    self.yielded += 1
+                    yield f"ghost_{i}"
+
+            def name_for_stem(self, stem):
+                return stem
+
+        graph = _CountingGraph()
+        rng = random.Random(11)
+        g, _ = seeding._tier2_anchor(pool, graph, meta, rng)
+        # Scan cap (400) + one lookahead pull; far below the 100000 neighbourhood.
+        self.assertLessEqual(graph.yielded, 450, f"scanned {graph.yielded} neighbours")
+        # No synergy added (none fit), but the curve fill still yields a deck.
+        self.assertLessEqual(g.total(), 50)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -112,17 +112,34 @@ def _tier2_anchor(pool, graph, card_meta, rng, max_copies=4):
     colors = frozenset(colors)
 
     counts: dict[str, int] = {anchor: 1}
-    # Synergy: the anchor's vector neighbours that fit the identity.
+    # Synergy: the anchor's vector neighbours that fit the identity. The sweep
+    # is bounded: a budget-1.0 neighbourhood on a full card graph is thousands
+    # of cards, and adding every one produced 6k-28k-card runaway decks (run
+    # 22 gen 0). Cap both the number of neighbours scanned and the synergy mass.
+    synergy_cap, max_scan = 16, 400
+    synergy = scanned = 0
     if graph is not None:
         for nstem in graph.neighbors(norm_name(anchor), 1.0):
+            if synergy >= synergy_cap or scanned >= max_scan:
+                break
+            scanned += 1
             name = graph.name_for_stem(nstem)
             if (name != anchor and _is_playable(name, card_meta)
                     and _card_colors(name, card_meta) <= colors
                     and counts.get(name, 0) < max_copies):
                 counts[name] = counts.get(name, 0) + 1
-    # Curve fill with staples (edhrecRank-weighted) under the bell curve.
+                synergy += 1
+    # Curve fill with staples (edhrecRank-weighted) under the bell curve, capped
+    # so the genome stays well-formed: build_60 targets 33-42 spells and never
+    # trims, so the total must stay near the walk's 32-44 or the deck overshoots
+    # 60 cards (and starves for lands).
+    spell_budget = 44
     for mv, (lo, hi) in BELL_QUOTAS.items():
-        _sample_bucket(pool, mv, colors, rng, max_copies, counts, rng.randint(lo, hi))
+        remaining = spell_budget - sum(counts.values())
+        if remaining <= 0:
+            break
+        _sample_bucket(pool, mv, colors, rng, max_copies, counts,
+                       min(rng.randint(lo, hi), remaining))
     return SpellGenome(counts), colors
 
 
