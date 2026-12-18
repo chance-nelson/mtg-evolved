@@ -178,7 +178,8 @@ def tier_counts(n: int, tier_mix=(0.30, 0.50, 0.20)) -> tuple[int, int, int]:
 
 def generate_seeds(n: int, card_meta: dict[str, dict], graph,
                    rng: random.Random, seed_genomes: list[SpellGenome] | None = None,
-                   tier_mix=(0.30, 0.50, 0.20), max_copies: int = 4
+                   tier_mix=(0.30, 0.50, 0.20), max_copies: int = 4,
+                   allowed: set[str] | None = None
                    ) -> list[tuple[SpellGenome, str]]:
     """Generate `n` gen-0 ``(SpellGenome, tier)`` pairs across the three tiers.
 
@@ -186,7 +187,15 @@ def generate_seeds(n: int, card_meta: dict[str, dict], graph,
     shell slots fall back to curve-constrained walks). The result is shuffled,
     so tier order carries no meaning; the labels let a caller audit the mix.
     Reproducible under `rng`.
+
+    `allowed`, when given, restricts seeding to those card names. The C2 passes
+    the engine's implemented set: atomic_cards.json holds ~12k cards the engine
+    cannot play (including malformed ``X // X`` duplicate-face DFC names), and a
+    deck containing any of them fails to load in the engine, so every game it
+    appears in fails (run 23 gen 0: 174 of 250 candidates, 6,016 units).
     """
+    if allowed is not None:
+        card_meta = {c: m for c, m in card_meta.items() if c in allowed}
     pool = _build_pool(card_meta)
     if not any(pool[b] for b in pool):
         # An empty pool means every tier-2/3 seed degenerates to an empty

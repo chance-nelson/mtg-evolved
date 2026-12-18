@@ -105,6 +105,23 @@ class SeedingTest(unittest.TestCase):
 
         self.assertEqual(run(), run())
 
+    def test_allowed_restricts_seeding_to_playable_cards(self):
+        # Regression: the C2 passes the engine's implemented set as `allowed`.
+        # atomic_cards.json holds ~12k cards the engine cannot play (including
+        # malformed 'X // X' duplicate-face names); a deck containing one fails
+        # to load, so every game it appears in fails (run 23 gen 0 lost 174 of
+        # 250 candidates this way). Seeding must never emit a card outside
+        # `allowed`, even when the card database offers one.
+        meta = self._card_meta()
+        allowed = {c for c in meta if c.startswith("G")}  # only green is "implemented"
+        self.assertNotIn("R1_0", allowed)  # R1_0 exists in meta but is not allowed
+        out = seeding.generate_seeds(24, meta, self._graph(meta), random.Random(5),
+                                     allowed=allowed)
+        emitted = {c for g, _ in out for c in g.counts}
+        self.assertTrue(emitted, "seeding emitted no cards at all")
+        self.assertTrue(emitted <= allowed,
+                        f"emitted unallowed cards: {sorted(emitted - allowed)}")
+
     def test_shell_stays_near_its_seed(self):
         # A perturbed shell keeps most of the seed genome's card mass.
         meta = self._card_meta()

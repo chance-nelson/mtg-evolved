@@ -1258,7 +1258,8 @@ class C2State:
                     _, counts = deck_ga.read_dck(Path(p), self.implemented)
                     seed_genomes.append(SpellGenome.from_deck(counts, self.lands))
                 pairs = generate_seeds(config.population, self.card_meta, self.graph, rng,
-                                       seed_genomes=seed_genomes or None)
+                                       seed_genomes=seed_genomes or None,
+                                       allowed=self.implemented)
                 population = []
                 for genome, tier in pairs:
                     counts = self.solver.build_60(genome, self.card_meta)
@@ -1647,7 +1648,8 @@ class C2State:
             _, counts = deck_ga.read_dck(Path(p), self.implemented)
             seed_genomes.append(SpellGenome.from_deck(counts, self.lands))
         pairs = generate_seeds(int(profile["num_seeds"]), self.card_meta, self.graph, rng,
-                               seed_genomes=seed_genomes or None)
+                               seed_genomes=seed_genomes or None,
+                               allowed=self.implemented)
         rank = {"shell": 0, "anchor": 1, "walk": 2}
         pairs.sort(key=lambda t: rank.get(t[1], 3))  # stable: walks end up last
         population: list = []
