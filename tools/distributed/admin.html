@@ -333,19 +333,40 @@ function funnelCell(x) {
 }
 function archiveGrid(a) {
   const gx = a.grid_shape[0], gy = a.grid_shape[1];
+  const xb = a.x_bounds, yb = a.y_bounds;
+  const hasB = Array.isArray(xb) && xb.length >= gx + 1 &&
+               Array.isArray(yb) && yb.length >= gy + 1;
+  const stepX = 100 / gx, stepY = 100 / gy;
+  const pband = (i, step) => "P" + Math.round(i * step) + "\u2013" + Math.round((i + 1) * step);
   const byCell = {};
   (a.cells || []).forEach((c) => { byCell[c.cell_x + "," + c.cell_y] = c; });
-  let html = '<table style="border-collapse:collapse;font-size:11px"><tr><th></th>';
-  for (let cx = 0; cx < gx; cx++) html += `<th class="muted" style="padding:2px 6px">${cx}</th>`;
+  let html = '<div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:11px"><tr><th></th>';
+  for (let cx = 0; cx < gx; cx++) {
+    if (hasB) {
+      html += `<th class="muted" style="padding:2px 4px;font-weight:normal;line-height:1.15;white-space:nowrap" title="mean turns ${xb[cx].toFixed(1)}\u2013${xb[cx + 1].toFixed(1)} \u00b7 ${pband(cx, stepX)} percentile band">` +
+        `<div>${xb[cx].toFixed(1)}\u2013${xb[cx + 1].toFixed(1)}</div>` +
+        `<div style="font-size:9px;opacity:.7">${pband(cx, stepX)}</div></th>`;
+    } else {
+      html += `<th class="muted" style="padding:2px 6px">${cx}</th>`;
+    }
+  }
   html += "</tr>";
   for (let cy = gy - 1; cy >= 0; cy--) {
-    html += `<tr><th class="muted" style="padding:2px 6px">${cy}</th>`;
+    html += "<tr>";
+    if (hasB) {
+      html += `<th class="muted" style="padding:2px 4px;font-weight:normal;line-height:1.15;white-space:nowrap;text-align:right" title="non-creature ratio ${yb[cy].toFixed(2)}\u2013${yb[cy + 1].toFixed(2)} \u00b7 ${pband(cy, stepY)} percentile band">` +
+        `<div>${yb[cy].toFixed(2)}\u2013${yb[cy + 1].toFixed(2)}</div>` +
+        `<div style="font-size:9px;opacity:.7">${pband(cy, stepY)}</div></th>`;
+    } else {
+      html += `<th class="muted" style="padding:2px 6px">${cy}</th>`;
+    }
     for (let cx = 0; cx < gx; cx++) {
       const c = byCell[cx + "," + cy];
       if (c) {
-        const tip = `${c.name} · F=${fitText(c.fitness_F)}` +
-          ` · pacing=${c.behavior_x != null ? c.behavior_x.toFixed(1) : "?"}` +
-          ` · comp=${c.behavior_y != null ? c.behavior_y.toFixed(2) : "?"}`;
+        let tip = `${c.name} \u00b7 F=${fitText(c.fitness_F)}` +
+          ` \u00b7 turns=${c.behavior_x != null ? c.behavior_x.toFixed(1) : "?"}` +
+          ` \u00b7 ratio=${c.behavior_y != null ? c.behavior_y.toFixed(2) : "?"}`;
+        if (hasB) tip += ` \u00b7 cell ${pband(cx, stepX)} \u00d7 ${pband(cy, stepY)}`;
         html += `<td style="border:1px solid #333;padding:2px 4px;text-align:center" title="${esc(tip)}"><span style="color:${fitColor(c.fitness_F)}">${esc(c.name)}</span></td>`;
       } else {
         html += `<td style="border:1px solid #222;padding:2px 4px"></td>`;
@@ -353,7 +374,9 @@ function archiveGrid(a) {
     }
     html += "</tr>";
   }
-  return html + "</table>";
+  html += "</table>";
+  html += '<div class="muted" style="font-size:10px;margin-top:4px">columns = mean game length (turns) \u00b7 rows = non-creature spell ratio \u00b7 cell edges are percentiles of the evaluated decks, recalibrated as the population drifts</div>';
+  return html + "</div>";
 }
 function esc(s) { return String(s ?? "").replace(/[&<>"']/g,
   (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
@@ -764,7 +787,7 @@ async function openEpoch(id, keepDrawer) {
           : `<div class="muted">No champion yet.</div>`}
       </div>
       ${(d.archive && d.archive.size) ? `<div class="card">
-        <h3>MESB archive <span class="muted" style="font-weight:normal">(${d.archive.size} incumbents · ${d.archive.grid_shape[0]}×${d.archive.grid_shape[1]} · X pacing → / Y composition ↑)</span></h3>
+        <h3>MESB archive <span class="muted" style="font-weight:normal">(${d.archive.size} incumbents · ${d.archive.grid_shape[0]}×${d.archive.grid_shape[1]} · X = mean turns → · Y = non-creature ratio ↑)</span></h3>
         ${archiveGrid(d.archive)}
       </div>` : ""}
       ${(d.client_stats || []).length ? `<div class="card">
