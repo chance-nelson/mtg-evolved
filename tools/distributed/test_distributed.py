@@ -1143,6 +1143,13 @@ class TestNewPipeline(CoreFixture):
         self.assertEqual(gen0["stages"]["2"]["done"], 12)
         # The MESB archive + the pipeline config ride along.
         self.assertGreaterEqual(detail["archive"]["size"], 1)
+        # The candidate record rides along so the grid shows fitness + win rate.
+        cells = detail["archive"]["cells"]
+        for cell in cells:
+            for field in ("wins", "losses", "draws", "games"):
+                self.assertIn(field, cell)
+        self.assertTrue(any(c["wins"] is not None for c in cells),
+                        "expected an archive incumbent with a recorded game")
         self.assertEqual(detail["config"]["breed_strategy"], "mesb-lexicase")
         self.assertEqual(detail["config"]["funnel"], {"stage1_games_per_opp": 1})
 

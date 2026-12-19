@@ -267,10 +267,13 @@ def epoch_detail(state, epoch_id: int) -> dict:
             "SELECT generation, phase FROM generation_funnel WHERE epoch_id=?",
             (epoch_id,))}
         archive_rows = _rows(state.conn,
-                             """SELECT cell_x, cell_y, name, cand_id, behavior_x, behavior_y,
-                                       fitness_F
-                                FROM archive_members WHERE epoch_id=?
-                                ORDER BY fitness_F DESC""", (epoch_id,))
+                             """SELECT a.cell_x, a.cell_y, a.name, a.cand_id,
+                                       a.behavior_x, a.behavior_y, a.fitness_F,
+                                       c.wins, c.losses, c.draws, c.games
+                                FROM archive_members a
+                                LEFT JOIN candidates c ON c.cand_id = a.cand_id
+                                WHERE a.epoch_id=?
+                                ORDER BY a.fitness_F DESC""", (epoch_id,))
         bounds_rows = _rows(state.conn, "SELECT value FROM meta WHERE key=?",
                             (f"archive_bounds_{epoch_id}",))
         bounds = json.loads(bounds_rows[0]["value"]) if bounds_rows else None

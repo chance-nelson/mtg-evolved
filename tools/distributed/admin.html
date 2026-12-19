@@ -367,7 +367,16 @@ function archiveGrid(a) {
           ` \u00b7 turns=${c.behavior_x != null ? c.behavior_x.toFixed(1) : "?"}` +
           ` \u00b7 ratio=${c.behavior_y != null ? c.behavior_y.toFixed(2) : "?"}`;
         if (hasB) tip += ` \u00b7 cell ${pband(cx, stepX)} \u00d7 ${pband(cy, stepY)}`;
-        html += `<td style="border:1px solid #333;padding:2px 4px;text-align:center" title="${esc(tip)}"><span style="color:${fitColor(c.fitness_F)}">${esc(c.name)}</span></td>`;
+        const _wl = (c.wins ?? 0) + (c.losses ?? 0);
+        const _wr = _wl > 0 ? Math.round((100 * c.wins) / _wl) : null;
+        if (c.wins != null) {
+          tip += ` · ${c.wins}-${c.losses}${c.draws ? "-" + c.draws : ""}` +
+            (_wr != null ? ` (${_wr}%)` : "");
+        }
+        const _stat = fitText(c.fitness_F) + (_wr != null ? " · " + _wr + "%" : "");
+        html += `<td style="border:1px solid #333;padding:2px 4px;text-align:center" title="${esc(tip)}">` +
+          `<div style="color:${fitColor(c.fitness_F)};white-space:nowrap">${esc(c.name)}</div>` +
+          `<div style="font-size:9px;opacity:.75;white-space:nowrap">${_stat}</div></td>`;
       } else {
         html += `<td style="border:1px solid #222;padding:2px 4px"></td>`;
       }
