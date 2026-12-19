@@ -1431,5 +1431,62 @@ class TestLeaderboard(CoreFixture):
         self.assertEqual(lb[0]["games_done"], 1)
 
 
+class TestAdminCache(CoreFixture):
+    """The admin read caches must be transparent: a cached value has to equal
+    a fresh computation, and a candidate-count change (a generation still
+    being inserted) has to force the pairsim to recompute instead of serving
+    the stale entry. These drive the real create_epoch/drain_epoch path so the
+    underlying data is genuine, and each test gets a fresh state (and therefore
+    a fresh cache) from CoreFixture.setUp."""
+
+    def _drained_gen_ids(self):
+        epoch_id = self.state.create_epoch(self.small_config())["epoch_id"]
+        drain_epoch(self.state)
+        run_id = self.state.conn.execute(
+            "SELECT run_id FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()[0]
+        return [r[0] for r in self.state.conn.execute(
+            "SELECT gen_id FROM generations WHERE run_id=? ORDER BY idx", (run_id,))]
+
+    def test_pairsim_cache_hit_matches_fresh_computation(self):
+        import admin_api
+        gen_ids = self._drained_gen_ids()
+        self.assertTrue(gen_ids)
+        first = admin_api._gen_pairsim(self.state, gen_ids)
+        self.assertTrue(all(v is not None for v in first.values()))
+        # A second call is served from the cache and must match exactly.
+        self.assertEqual(admin_api._gen_pairsim(self.state, gen_ids), first)
+        for gid in gen_ids:
+            self.assertIn(gid, self.state._admin_cache["pairsim"])
+
+    def test_pairsim_count_guard_recomputes_when_generation_grows(self):
+        import admin_api
+        gen_ids = self._drained_gen_ids()
+        fresh = admin_api._gen_pairsim(self.state, gen_ids)
+        cache = self.state._admin_cache["pairsim"]
+        # Simulate a generation that gained candidates after the value was
+        # cached: poison the recorded count so the guard rejects the entry.
+        cache[gen_ids[0]] = (fresh[0], -1)
+        self.assertEqual(admin_api._gen_pairsim(self.state, gen_ids), fresh)
+        real = self.state.conn.execute(
+            "SELECT COUNT(*) FROM candidates WHERE gen_id=?",
+            (gen_ids[0],)).fetchone()[0]
+        self.assertEqual(cache[gen_ids[0]][1], real)
+
+    def test_workstats_cache_hit_then_expiry(self):
+        import admin_api
+        self._drained_gen_ids()
+        ws1 = admin_api._client_work_stats(self.state)
+        self.assertTrue(ws1, "expected at least one client with done games")
+        # A second call is served from the cache (the identical object).
+        self.assertIs(admin_api._client_work_stats(self.state), ws1)
+        # Expire the entry; the next call recomputes to the same values.
+        store = self.state._admin_cache["workstats"]
+        for key, (_exp, val) in list(store.items()):
+            store[key] = (0.0, val)
+        ws2 = admin_api._client_work_stats(self.state)
+        self.assertEqual(ws2, ws1)
+        self.assertIsNot(ws2, ws1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

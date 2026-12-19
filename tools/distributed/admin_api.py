@@ -23,6 +23,23 @@ def _rows(conn: sqlite3.Connection, sql: str, args=()) -> list[dict]:
         conn.row_factory = None
 
 
+# --- caches for the expensive read-only computations ------------------------
+# Both caches live on the C2State object (so each test's fresh state gets a
+# fresh cache, keeping tests hermetic) and are serialised by state._lock,
+# which every admin reader already holds for the duration of its query. See
+# _gen_pairsim and _client_work_stats.
+_WORKSTATS_TTL = 30.0  # seconds; per-client work totals tolerate brief staleness
+
+
+def _cache(state) -> dict:
+    """Lazily attach this state's admin cache: {'pairsim': {}, 'workstats': {}}."""
+    c = getattr(state, "_admin_cache", None)
+    if c is None:
+        c = {"pairsim": {}, "workstats": {}}
+        state._admin_cache = c
+    return c
+
+
 def _units_by_epoch(state) -> dict[int, dict[str, int]]:
     out: dict[int, dict[str, int]] = {}
     for r in _rows(state.conn, "SELECT epoch_id, state, COUNT(*) AS n "
@@ -55,7 +72,18 @@ def deck_similarity(a: dict, b: dict) -> float:
 def _client_work_stats(state, where: str = "", args=()) -> dict[str, dict]:
     """Per-client work totals from done units: game count, mean per-game
     duration (results CSV column 9), and the engines/hostnames clients
-    reported in their result metadata."""
+    reported in their result metadata.
+
+    Scanning every done work unit is the most expensive admin read — it grows
+    with the whole run history — so the result is cached on the state for
+    _WORKSTATS_TTL seconds. The cached dict is shared between callers, which
+    must not mutate it. Runs under state._lock, which serialises access."""
+    cache = _cache(state)["workstats"]
+    key = (where, tuple(args))
+    now = time.time()
+    entry = cache.get(key)
+    if entry is not None and entry[0] > now:
+        return entry[1]
     rows = _rows(state.conn,
                  "SELECT client_id, row_text, metadata_json FROM work_units "
                  "WHERE state='done' AND client_id IS NOT NULL " + where, args)
@@ -76,10 +104,12 @@ def _client_work_stats(state, where: str = "", args=()) -> dict[str, dict]:
                 s["hosts"].add(str(md["hostname"]))
         except (ValueError, TypeError):
             pass
-    return {cid: {"games": v["games"],
-                  "avg_game_ms": round(v["ms_sum"] / v["games"]) if v["games"] else None,
-                  "engines": sorted(v["engines"]), "hosts": sorted(v["hosts"])}
-            for cid, v in out.items()}
+    result = {cid: {"games": v["games"],
+                    "avg_game_ms": round(v["ms_sum"] / v["games"]) if v["games"] else None,
+                    "engines": sorted(v["engines"]), "hosts": sorted(v["hosts"])}
+              for cid, v in out.items()}
+    cache[key] = (now + _WORKSTATS_TTL, result)
+    return result
 
 
 def overview(state) -> dict:
@@ -126,24 +156,52 @@ def overview(state) -> dict:
 
 
 def _gen_pairsim(state, gen_ids: list[int]) -> dict[int, float | None]:
-    """Mean pairwise deck similarity per generation (gen_id -> value)."""
-    out: dict[int, float | None] = {}
+    """Mean pairwise deck similarity per generation, keyed by position in
+    `gen_ids` (callers look it up by generation index; gen_ids arrives
+    ORDER BY idx).
+
+    Pairwise similarity is O(decks^2) per generation and a generation's
+    decklists are immutable once built, so each generation's value is cached
+    on the state. A cache entry records the candidate count it was computed
+    from; a mismatch — a generation still being inserted — forces a recompute.
+    Runs under state._lock, which serialises access."""
     if not gen_ids:
-        return out
+        return {}
+    cache = _cache(state)["pairsim"]
     placeholders = ",".join("?" * len(gen_ids))
-    rows = _rows(state.conn,
-                 f"""SELECT c.gen_id AS gen_id, c.name AS name,
-                            k.card_name AS card, k.count AS count
-                     FROM cards k JOIN candidates c ON c.cand_id = k.cand_id
-                     WHERE c.gen_id IN ({placeholders})""", gen_ids)
-    idx_by_gen = {gid: i for i, gid in enumerate(gen_ids)}
-    per_gen: dict[int, list[dict]] = {gid: [] for gid in gen_ids}
-    names: dict[int, dict[str, dict]] = {gid: {} for gid in gen_ids}
-    for r in rows:
-        names[r["gen_id"]].setdefault(r["name"], {})[r["card"]] = r["count"]
-    for gid, decks in names.items():
-        vals = [deck_similarity(a, b) for a, b in combinations(decks.values(), 2)]
-        out[idx_by_gen[gid]] = round(sum(vals) / len(vals), 4) if vals else None
+    counts = {r["gen_id"]: r["n"] for r in _rows(
+        state.conn,
+        f"SELECT gen_id, COUNT(*) AS n FROM candidates "
+        f"WHERE gen_id IN ({placeholders}) GROUP BY gen_id", gen_ids)}
+    out: dict[int, float | None] = {}
+    missing: list[int] = []
+    pos_of: dict[int, int] = {}
+    for i, gid in enumerate(gen_ids):
+        pos_of[gid] = i
+        entry = cache.get(gid)
+        if entry is not None and entry[1] == counts.get(gid, 0):
+            out[i] = entry[0]
+        else:
+            missing.append(gid)
+    if missing:
+        placeholders = ",".join("?" * len(missing))
+        rows = _rows(state.conn,
+                     f"""SELECT c.gen_id AS gen_id, c.name AS name,
+                                k.card_name AS card, k.count AS count
+                         FROM cards k JOIN candidates c ON c.cand_id = k.cand_id
+                         WHERE c.gen_id IN ({placeholders})""", missing)
+        names: dict[int, dict[str, dict]] = {gid: {} for gid in missing}
+        for r in rows:
+            names[r["gen_id"]].setdefault(r["name"], {})[r["card"]] = r["count"]
+        computed: dict[int, tuple] = {}
+        for gid in missing:
+            decks = names[gid]
+            vals = [deck_similarity(a, b) for a, b in combinations(decks.values(), 2)]
+            computed[gid] = (round(sum(vals) / len(vals), 4) if vals else None,
+                             counts.get(gid, 0))
+        cache.update(computed)
+        for gid, (val, _n) in computed.items():
+            out[pos_of[gid]] = val
     return out
 
 
