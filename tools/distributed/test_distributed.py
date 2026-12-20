@@ -926,6 +926,21 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         # The ancestor walk reaches the seed candidates by name.
         self.assertEqual(sorted(a["name"] for a in det2["ancestors"]),
                          ["g0_c00", "g0_c01"])
+        # unit_game_id links each game to the work unit that played it
+        # (matched by opponent + seed within the run). The endpoint used to
+        # compute this with a per-game correlated subquery; it now joins a
+        # single bulk fetch in Python — the values must not change.
+        for g in det2["games"]:
+            row = self.state.conn.execute(
+                "SELECT wu.game_id FROM work_units wu "
+                "JOIN epochs e ON e.epoch_id = wu.epoch_id "
+                "WHERE e.run_id=? AND wu.candidate=? AND wu.opp_name=? "
+                "AND wu.seed=? LIMIT 1",
+                (run_id, child["name"], g["opp_name"], g["seed"])).fetchone()
+            self.assertEqual(g["unit_game_id"], row[0] if row else None,
+                             f"unit_game_id mismatch vs {g['opp_name']} seed {g['seed']}")
+        self.assertTrue(any(g["unit_game_id"] for g in det2["games"]),
+                        "no game linked to a work unit")
 
 
 class TestNewPipeline(CoreFixture):

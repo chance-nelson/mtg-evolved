@@ -486,19 +486,21 @@ def candidate(state, cand_id: int) -> dict:
                       """SELECT g.opp_name, g.seed, g.game_index, g.seat, g.outcome,
                                 g.winner_bot, g.turns, g.actions, g.duration_ms,
                                 g.completed, g.illegal_count, g.draw_reason,
-                                g.exception, g.salvaged,
-                                (SELECT wu.game_id
-                                   FROM work_units wu
-                                   JOIN epochs e ON e.epoch_id = wu.epoch_id
-                                  WHERE e.run_id = g.run_id
-                                    AND wu.candidate = (SELECT c2.name FROM candidates c2
-                                                         WHERE c2.cand_id = g.cand_id)
-                                    AND wu.opp_name = g.opp_name
-                                    AND wu.seed = g.seed
-                                  LIMIT 1) AS unit_game_id
+                                g.exception, g.salvaged
                            FROM games g
                           WHERE g.cand_id=? ORDER BY g.game_index, g.opp_name""",
                       (cand_id,))
+        # unit_game_id used to be a correlated subquery that full-scanned
+        # work_units (~212k rows) once per game row. Fetch this candidate's
+        # work units once and join in Python instead.
+        wu_rows = _rows(state.conn,
+                        """SELECT wu.opp_name, wu.seed, wu.game_id
+                             FROM work_units wu
+                             JOIN epochs e ON e.epoch_id = wu.epoch_id
+                            WHERE e.run_id = ? AND wu.candidate = ?
+                              AND wu.game_id IS NOT NULL""",
+                        (run_id, me["name"]))
+        wu_map = {(r["opp_name"], r["seed"]): r["game_id"] for r in wu_rows}
         meta = _rows(state.conn,
                      "SELECT total_cards, lands, deck_file FROM candidates WHERE cand_id=?",
                      (cand_id,))[0]
@@ -510,7 +512,8 @@ def candidate(state, cand_id: int) -> dict:
     # DB lock; a missing stream file simply means the row isn't watchable yet.
     streams_dir = state.data_dir / "streams"
     for g in games:
-        g["has_stream"] = bool(g.get("unit_game_id")) and \
+        g["unit_game_id"] = wu_map.get((g["opp_name"], g["seed"]))
+        g["has_stream"] = bool(g["unit_game_id"]) and \
             (streams_dir / f"{g['unit_game_id']}.jsonl").is_file()
     # Ancestors: BFS up the parent links (visited guards against data errors).
     ancestors, queue_, seen = [], [me["name"]], {me["name"]}
