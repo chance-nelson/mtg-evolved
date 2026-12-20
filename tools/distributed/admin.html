@@ -50,6 +50,8 @@
   td { padding: 5px 10px 5px 0; border-bottom: 1px solid #21262d; vertical-align: top; }
   tr.clickable { cursor: pointer; }
   tr.clickable:hover td { background: #1c2128; }
+  td.archcell { cursor: pointer; }
+  td.archcell:hover { background: #2d333b; }
   .badge { display: inline-block; padding: 1px 7px; border-radius: 10px; font-size: 11px;
            border: 1px solid var(--border); white-space: nowrap; }
   .badge.running { color: var(--accent); border-color: var(--accent); }
@@ -374,7 +376,8 @@ function archiveGrid(a) {
             (_wr != null ? ` (${_wr}%)` : "");
         }
         const _stat = fitText(c.fitness_F) + (_wr != null ? " · " + _wr + "%" : "");
-        html += `<td style="border:1px solid #333;padding:2px 4px;text-align:center" title="${esc(tip)}">` +
+        const _click = c.cand_id != null ? ` class="archcell" onclick="openCandidate(${c.cand_id})"` : "";
+        html += `<td${_click} style="border:1px solid #333;padding:2px 4px;text-align:center" title="${esc(tip)}">` +
           `<div style="color:${fitColor(c.fitness_F)};white-space:nowrap">${esc(c.name)}</div>` +
           `<div style="font-size:9px;opacity:.75;white-space:nowrap">${_stat}</div></td>`;
       } else {
