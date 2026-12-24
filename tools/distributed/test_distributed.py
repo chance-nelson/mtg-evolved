@@ -288,6 +288,37 @@ class TestQueue(CoreFixture):
         outcome = self.state.submit_result(unit["game_id"], "client-a", self.fake_row(unit))
         self.assertFalse(outcome["accepted"])
 
+    def test_watchdog_draw_row_settles_unit_as_draw(self):
+        """A game the engine watchdog kills mid-action leaves a draw row behind; the
+        server accepts it and records a draw, so the unit settles instead of being
+        requeued to retry the same hang. Mirrors MatchSeries.watchdogDrawRow."""
+        self.state.create_epoch(self.small_config())
+        unit = self.state.assign_work("client-a", 1)[0]
+        deck_a, deck_b = unit["deck_a"], unit["deck_b"]
+        # No winner, unknown turn/action counts (the hung action never returned),
+        # and the watchdog drawReason — exactly the row MatchSeries.watchdogDrawRow emits.
+        row = ",".join([
+            f"{deck_a['name']}-vs-{deck_b['name']}", "0",
+            deck_a["name"], deck_b["name"], str(unit["seed"]),
+            "", "", "0", "0", "960000",
+            "", "", "false", "0", "timeout(900s;watchdog)", "", "",
+        ])
+        outcome = self.state.submit_result(unit["game_id"], "client-a", row)
+        self.assertTrue(outcome["accepted"], outcome)
+        # The unit is done — it will not be requeued to retry the hang.
+        state = self.state.conn.execute(
+            "SELECT state FROM work_units WHERE game_id=?",
+            (unit["game_id"],)).fetchone()[0]
+        self.assertEqual(state, "done")
+        # The game landed in the tracking table as a draw with the watchdog reason.
+        game = self.state.conn.execute(
+            "SELECT outcome, winner_bot, draw_reason FROM games "
+            "WHERE draw_reason='timeout(900s;watchdog)'").fetchone()
+        self.assertIsNotNone(game, "watchdog draw row was not ingested")
+        self.assertEqual(game[0], "draw")
+        self.assertIsNone(game[1])
+        self.assertEqual(game[2], "timeout(900s;watchdog)")
+
 
 class TestEpochFlow(CoreFixture):
     def test_full_epoch_completes_with_fitness_and_champion(self):
