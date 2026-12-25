@@ -1368,8 +1368,20 @@ class VectorMutator:
         inc = [c for c, n in counts.items() if n < self.max_copies]
         if not dec or not inc:
             return genome, ["rebalance(no-op)"]
-        a = self.rng.choice(dec)
-        b = self.rng.choice(inc)
+        a = b = None
+        # At least half the time, bias toward consolidation: move a copy out of
+        # a 1-of/2-of and into an existing 2-of/3-of. Uniform rebalancing lets
+        # the deck drift into an inconsistent singleton pile (epoch-15 decks
+        # average 74% singletons); this nudges copies back toward the middle.
+        if self.rng.random() < 0.5:
+            low = [c for c in dec if counts[c] <= 2]
+            mid = [c for c in inc if counts[c] >= 2]
+            if low and mid:
+                a = self.rng.choice(low)
+                b = self.rng.choice(mid)
+        if a is None:
+            a = self.rng.choice(dec)
+            b = self.rng.choice(inc)
         counts[a] -= 1
         if counts[a] == 0:
             del counts[a]
