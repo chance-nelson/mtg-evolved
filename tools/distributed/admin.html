@@ -125,6 +125,12 @@
              gap: 6px; align-items: center; padding: 4px 8px; font-size: 12px;
              background: var(--bg); border: 1px solid var(--border); border-radius: 8px; }
   #zoombar button { min-width: 26px; }
+  /* lineage filter bar: hides branches that never reach the newest generation */
+  #linfilter { display: flex; gap: 12px; align-items: center; flex-wrap: wrap;
+               color: var(--muted); font-size: 12px; margin: 0 2px 8px; }
+  #linfilter label { display: flex; gap: 6px; align-items: center; cursor: pointer;
+                     color: var(--text); }
+  #linfilter input { cursor: pointer; }
   svg text { font-family: inherit; }
   .node { cursor: pointer; }
   .node:hover rect { stroke: var(--accent); stroke-width: 2; }
@@ -333,7 +339,35 @@ function funnelCell(x) {
   const cls = x.funnel_phase === "done" ? "complete" : "running";
   return `<span class="badge ${cls}" title="${esc(tip)}">${esc(x.funnel_phase)}</span>`;
 }
+let _archData = null;
 function archiveGrid(a) {
+  const zb = a.z_bounds;
+  const is3d = Array.isArray(zb) && zb.length >= 2;
+  if (!is3d) return archiveGridBody(a, 0);
+  _archData = a;
+  const nZ = zb.length - 1;
+  const label0 = "z=0 · H " + zb[0].toFixed(2) + "–" + zb[1].toFixed(2);
+  return '<div style="margin:2px 0 8px">' +
+    '<span class="muted" style="font-size:11px">color-entropy band</span> ' +
+    '<input type="range" min="0" max="' + (nZ - 1) + '" value="0" step="1" ' +
+    'style="vertical-align:middle;width:240px" oninput="setArchZ(this.value)"> ' +
+    '<span id="archzlabel" class="muted" style="font-size:11px">' + label0 + '</span>' +
+    '</div>' +
+    '<div id="archgrid">' + archiveGridBody(a, 0) + '</div>';
+}
+function setArchZ(z) {
+  const zi = parseInt(z, 10) || 0;
+  const el = document.getElementById("archgrid");
+  if (el && _archData) el.innerHTML = archiveGridBody(_archData, zi);
+  const lb = document.getElementById("archzlabel");
+  const zb = _archData && _archData.z_bounds;
+  if (lb && Array.isArray(zb) && zb.length >= zi + 2) {
+    lb.textContent = "z=" + zi + " · H " + zb[zi].toFixed(2) + "–" + zb[zi + 1].toFixed(2);
+  } else if (lb) {
+    lb.textContent = "z=" + zi;
+  }
+}
+function archiveGridBody(a, z) {
   const gx = a.grid_shape[0], gy = a.grid_shape[1];
   const xb = a.x_bounds, yb = a.y_bounds;
   const hasB = Array.isArray(xb) && xb.length >= gx + 1 &&
@@ -341,7 +375,11 @@ function archiveGrid(a) {
   const stepX = 100 / gx, stepY = 100 / gy;
   const pband = (i, step) => "P" + Math.round(i * step) + "\u2013" + Math.round((i + 1) * step);
   const byCell = {};
-  (a.cells || []).forEach((c) => { byCell[c.cell_x + "," + c.cell_y] = c; });
+  const is3d = Array.isArray(a.z_bounds) && a.z_bounds.length >= 2;
+  (a.cells || []).forEach((c) => {
+    if (is3d && (c.cell_z ?? 0) !== z) return;  // only this entropy band
+    byCell[c.cell_x + "," + c.cell_y] = c;
+  });
   let html = '<div style="overflow-x:auto"><table style="border-collapse:collapse;font-size:11px"><tr><th></th>';
   for (let cx = 0; cx < gx; cx++) {
     if (hasB) {
@@ -369,6 +407,7 @@ function archiveGrid(a) {
           ` \u00b7 turns=${c.behavior_x != null ? c.behavior_x.toFixed(1) : "?"}` +
           ` \u00b7 ratio=${c.behavior_y != null ? c.behavior_y.toFixed(2) : "?"}`;
         if (hasB) tip += ` \u00b7 cell ${pband(cx, stepX)} \u00d7 ${pband(cy, stepY)}`;
+        if (is3d && c.behavior_z != null) tip += " · H=" + c.behavior_z.toFixed(2);
         const _wl = (c.wins ?? 0) + (c.losses ?? 0);
         const _wr = _wl > 0 ? Math.round((100 * c.wins) / _wl) : null;
         if (c.wins != null) {
@@ -799,7 +838,7 @@ async function openEpoch(id, keepDrawer) {
           : `<div class="muted">No champion yet.</div>`}
       </div>
       ${(d.archive && d.archive.size) ? `<div class="card">
-        <h3>MESB archive <span class="muted" style="font-weight:normal">(${d.archive.size} incumbents · ${d.archive.grid_shape[0]}×${d.archive.grid_shape[1]} · X = mean turns → · Y = non-creature ratio ↑)</span></h3>
+        <h3>MESB archive <span class="muted" style="font-weight:normal">(${d.archive.size} incumbents · ${d.archive.grid_shape.join("×")} · X = mean turns → · Y = non-creature ratio ↑${(d.archive.z_bounds || []).length >= 2 ? " · Z = color entropy" : ""})</span></h3>
         ${archiveGrid(d.archive)}
       </div>` : ""}
       ${(d.client_stats || []).length ? `<div class="card">
@@ -877,27 +916,88 @@ function resolveRuns(rows, gap) {
   return x;
 }
 
+// ---------- live-lineage filter ----------
+// The tree is drawn from one fetched payload, so the filter re-renders (and
+// re-packs the layout) without a second round trip. On by default: a run's
+// history is only interesting along the lines that survived, and dead-end
+// seeds otherwise fill the top rows with nodes that lead nowhere. The
+// preference persists, so a user who wants the full picture keeps it off.
+let LIN = null;                       // last /run/<id>/lineage payload
+const LIN_LIVE_KEY = "c2-lineage-live-v1";
+let LIN_LIVE = (() => {
+  try { return localStorage.getItem(LIN_LIVE_KEY) !== "0"; } catch (e) { return true; }
+})();
+
+// Names to keep when the filter is on: every candidate in the newest
+// generation, then every ancestor reachable from those through either parent
+// link. Keeping the newest row itself is what makes the filter safe on a
+// generation-0-only run (nothing is hidden) and on an in-progress newest
+// generation. A candidate whose line died out before that row is unreachable,
+// so it drops out along with its own dead-end ancestors.
+function liveNames(all, byName, maxGen) {
+  const keep = new Set();
+  const up = [];
+  for (const c of all) {
+    if (c.gen === maxGen && !keep.has(c.name)) { keep.add(c.name); up.push(c.name); }
+  }
+  while (up.length) {
+    const node = byName[up.pop()];
+    if (!node) continue;
+    for (const p of [node.parent_a, node.parent_b]) {
+      if (p && byName[p] && !keep.has(p)) { keep.add(p); up.push(p); }
+    }
+  }
+  return keep;
+}
+
 async function openLineage(runId, name) {
   const gen = ++NAV_GEN;
   syncHash(`#lineage/${runId}`);
   VIEW = { kind: "lineage", runId, name };
   renderSidebar();
   closeDrawer();
+  LIN = null;
   $("main").innerHTML = loadingCard(`lineage for run ${runId}`);
   try {
     const d = await api(`/admin/api/run/${runId}/lineage`);
     if (gen !== NAV_GEN) return;  // a newer navigation won — don't stomp it
-    const cands = d.candidates;
-    if (!cands.length) {
+    LIN = d;
+    await renderLineage();
+  } catch (e) {
+    if (gen === NAV_GEN) $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`;
+  }
+}
+
+function setLineageLive(on) {
+  LIN_LIVE = !!on;
+  try { localStorage.setItem(LIN_LIVE_KEY, LIN_LIVE ? "1" : "0"); }
+  catch (e) { /* private mode / quota — the setting just does not persist */ }
+  renderLineage();
+}
+
+async function renderLineage() {
+  const gen = NAV_GEN;
+  const d = LIN;
+  if (!d) return;
+  try {
+    const all = d.candidates;
+    if (!all.length) {
       $("main").innerHTML = `<div class="card muted">No candidates in run ${d.run_id}.</div>`;
       return;
     }
+    const byNameAll = {};
+    for (const c of all) byNameAll[c.name] = c;
+    const maxGen = Math.max(...all.map((c) => c.gen), 0);
+    const keep = LIN_LIVE ? liveNames(all, byNameAll, maxGen) : null;
+    const cands = keep ? all.filter((c) => keep.has(c.name)) : all;
+    const hidden = all.length - cands.length;
+    // Everything below — layout, edges, nodes, hover families — works on the
+    // kept set only, so hidden nodes leave no gaps and no dangling edges.
     const byName = {};
     for (const c of cands) byName[c.name] = c;
     const byGen = {};
     for (const c of cands) (byGen[c.gen] ||= []).push(c);
     for (const k in byGen) byGen[k].sort((a, b) => a.cand_id - b.cand_id);
-    const maxGen = Math.max(...cands.map((c) => c.gen), 0);
     $("main").innerHTML =
       `<div class="card muted">Building tree for ${cands.length} candidates…</div>`;
     await new Promise((r) => setTimeout(r, 30)); // let the message paint first
@@ -986,13 +1086,25 @@ async function openLineage(runId, name) {
       genlabels += `<text class="genlabel" x="12" y="${rowY(g) + NH / 2 + 4}" font-size="11"
                     fill="#8b949e">gen ${g}${sim != null ? ` · sim ${sim.toFixed(2)}` : ""}</text>`;
     }
+    // The filter can only drop something once a second generation exists; on
+    // a seed-only run the control would be inert, so it is not rendered.
+    const filterBar = maxGen === 0 ? "" : `
+        <div id="linfilter">
+          <label><input type="checkbox" ${LIN_LIVE ? "checked" : ""} onchange="setLineageLive(this.checked)">
+            only lineages reaching the newest generation (gen ${maxGen})</label>
+          <span>${hidden
+            ? `${cands.length} shown · ${hidden} of ${all.length} have no descendant in gen ${maxGen}`
+            : (keep ? `all ${all.length} lineages reach gen ${maxGen}`
+                    : `filter off · showing all ${all.length} candidates`)}</span>
+        </div>`;
     $("main").innerHTML = `
       <div class="card">
         <h3>Lineage — ${esc(d.name)} (run ${d.run_id})
-          <span class="muted" style="font-weight:normal">${cands.length} candidates</span>
+          <span class="muted" style="font-weight:normal">${all.length} candidates</span>
           <button style="float:right" onclick="openEpoch(${d.epoch_id})">▸ epoch</button>
           <button style="float:right" onclick="openLineage(${d.run_id}, '${esc(d.name)}')">refresh</button>
         </h3>
+        ${filterBar}
         <div class="legend">
           <span><span class="swatch" style="background:var(--green)"></span>≥0.85</span>
           <span><span class="swatch" style="background:var(--amber)"></span>≥0.70</span>

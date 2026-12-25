@@ -169,6 +169,16 @@ What it shows:
   holds the highlight** — it survives the mouse leaving (hovering other nodes
   still previews; the mouse falls back to the held family), click the node
   again or the tree background to release — and opens the detail drawer.
+  The tree **shows only lineages that reach the newest generation** by
+  default: a checkbox above it keeps every candidate in the newest row plus the
+  ancestors reachable from them through either parent link, so a gen-0 seed
+  whose line died out — and the dead branches hanging off it — stay out of the
+  picture, and the kept nodes re-pack into the space they leave. Un-tick it to
+  draw every candidate as before. The newest row is always kept whole, so a run
+  still on generation 0 renders unchanged. The setting persists in localStorage,
+  and the text beside the checkbox says how many candidates are hidden and
+  which generation is the target. The filter is browser-side (`liveNames` in
+  `admin.html`); the endpoint always returns the whole run.
 - **Individuals** — clicking a node opens a drawer with the decklist
   (nonbasics + lands, each entry with a Scryfall thumbnail), the mutation
   trail, a per-opponent win/loss breakdown
@@ -202,7 +212,7 @@ The panel is read-only. Its data comes from five token-guarded endpoints
 |---|---|
 | `GET /admin/api/overview` | epochs + progress + clients + queue summary |
 | `GET /admin/api/epoch/<id>` | config, per-generation progress + fitness, champions |
-| `GET /admin/api/run/<run_id>/lineage` | every candidate with parent links |
+| `GET /admin/api/run/<run_id>/lineage` | every candidate with parent links (the panel hides dead-end lineages by default) |
 | `GET /admin/api/candidate/<cand_id>` | decklist, per-game record, ancestors, children |
 | `GET /admin/api/game/<game_id>/stream` | the game's raw jsonl action stream (ndjson) |
 
