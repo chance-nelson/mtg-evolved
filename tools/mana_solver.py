@@ -268,11 +268,18 @@ class ManaBaseSolver:
         mv = meta.get("manaValue")
         return float(mv) if mv is not None else 0.0
 
-    def avg_spell_mv(self, genome: SpellGenome, card_meta: dict[str, dict]) -> float:
+    def avg_spell_mv(self, genome: SpellGenome, card_meta: dict[str, dict],
+                     mv_cap: float = 6.0) -> float:
+        """Copy-count-weighted mean spell mana value. Each card's contribution
+        is capped at ``mv_cap`` (6) so a few high-MV bombs — or cost-reduced
+        cards whose printed MV overstates their real cost (delve, affinity,
+        convoke) — cannot single-handedly inflate the land target. In practice
+        almost no-op: only 2 of 96 epoch-15 incumbents carry an MV>6 card."""
         total = genome.total()
         if not total:
             return 0.0
-        weighted = sum(self._spell_mv(c, card_meta) * n for c, n in genome.counts.items())
+        weighted = sum(min(self._spell_mv(c, card_meta), mv_cap) * n
+                       for c, n in genome.counts.items())
         return weighted / total
 
     def cheap_count(self, genome: SpellGenome, card_meta: dict[str, dict]) -> int:
