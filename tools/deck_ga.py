@@ -1410,30 +1410,54 @@ class VectorMutator:
         if not counts:
             return genome, ["splash(no-op)"]
         if len(identity) <= 2:
-            # Splash: add a neighbour that introduces a colour outside identity.
+            # Splash: introduce an off-identity colour at TWO copies so it is
+            # actually evaluated — a lone splash card is almost never drawn
+            # across a racing budget, so the old +1 was indistinguishable from
+            # noise. Pay for it by shedding two copies of a replaceable card
+            # (one that can spare them), keeping deck size roughly constant.
             card = self.rng.choice(list(counts))
+            splash = None
             for nstem in self.graph.neighbors(norm_name(card), self.budget):
                 name = self.graph.name_for_stem(nstem)
                 if self._is_land(name):
                     continue
-                if self._card_id(name) - identity and counts.get(name, 0) < self.max_copies:
-                    counts[name] = counts.get(name, 0) + 1
-                    return SpellGenome(counts), [f"splash(+{name})"]
-            return genome, ["splash(no-op)"]
-        # Pivot (>2 colours): shed one copy of the rarest colour's cards.
+                if (self._card_id(name) - identity
+                        and counts.get(name, 0) + 2 <= self.max_copies):
+                    splash = name
+                    break
+            if splash is None:
+                return genome, ["splash(no-op)"]
+            # A donor must be able to spare two copies; the source card is the
+            # natural one (the splash grew from it), else any card that can.
+            donors = [c for c in counts if counts[c] >= 2 and c != splash]
+            if not donors:
+                return genome, ["splash(no-op)"]
+            donor = card if card in donors else self.rng.choice(donors)
+            counts[donor] -= 2
+            if counts[donor] == 0:
+                del counts[donor]
+            counts[splash] = counts.get(splash, 0) + 2
+            return SpellGenome(counts), [f"splash(-2 {donor} +2 {splash})"]
+        # Pivot (>2 colours): shed the rarest colour ENTIRELY. Removing one
+        # copy left the deck's colour profile — and its mana base — effectively
+        # unchanged, and for a fixed deck it was the same edit every generation
+        # (a deterministic no-diversity edit for the ~40% of incumbents running
+        # 3+ colours). Stripping every copy of the rarest colour is a decisive
+        # convergence step that actually narrows the deck.
         mass = {c: 0 for c in COLORS}
         for card, n in counts.items():
             for c in self._card_id(card):
                 mass[c] += n
         present = [c for c, m in mass.items() if m > 0]
         rarest = min(present, key=lambda c: (mass[c], c))
-        for card in list(counts):
-            if rarest in self._card_id(card):
-                counts[card] -= 1
-                if counts[card] == 0:
-                    del counts[card]
-                return SpellGenome(counts), [f"pivot(-{card})"]
-        return genome, ["splash(no-op)"]
+        shed = [card for card in counts if rarest in self._card_id(card)]
+        if not shed or len(shed) == len(counts):
+            # Nothing carries the rarest colour, or it is the whole deck —
+            # never empty the deck.
+            return genome, ["pivot(no-op)"]
+        for card in shed:
+            del counts[card]
+        return SpellGenome(counts), [f"pivot(-{rarest}: {len(shed)})"]
 
 
 # ── the loop ────────────────────────────────────────────────────────────────

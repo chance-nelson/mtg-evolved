@@ -83,6 +83,36 @@ class VectorMutatorTest(unittest.TestCase):
         self.assertNotIn("Gamma", new.counts)
         self.assertTrue(any(o.startswith("pivot") for o in ops))
 
+    def test_splash_adds_two_copies_and_is_size_neutral(self):
+        m = self._mutator()
+        # Mono-green; Beta (U) is an off-identity neighbour. The splash must add
+        # TWO copies (a lone splash card is never drawn across a racing budget)
+        # and shed two from a donor, keeping deck size constant.
+        before = SpellGenome({"Alpha": 4, "Alpha2": 2})
+        new, ops = m._color_splash(before.clone())
+        self.assertEqual(new.counts.get("Beta"), 2)
+        self.assertEqual(sum(new.counts.values()), sum(before.counts.values()))
+        self.assertTrue(any(o.startswith("splash") for o in ops))
+
+    def test_splash_donor_must_be_able_to_spare_two(self):
+        m = self._mutator()
+        # Alpha is a singleton (cannot spare 2); Alpha2 (4 copies) is the donor.
+        new, ops = m._color_splash(SpellGenome({"Alpha": 1, "Alpha2": 4}))
+        self.assertEqual(new.counts.get("Beta"), 2)
+        self.assertEqual(new.counts.get("Alpha"), 1)    # singleton left intact
+        self.assertEqual(new.counts.get("Alpha2"), 2)   # donor shed exactly 2
+
+    def test_pivot_sheds_all_copies_of_rarest_colour(self):
+        m = self._mutator()
+        # G/U/R; red is rarest but carries two copies. The old pivot shed one
+        # (leaving red in the deck); the new one strips both so the colour
+        # leaves the identity entirely.
+        new, ops = m._color_splash(
+            SpellGenome({"Alpha": 4, "Beta": 4, "Alpha2": 2, "Gamma": 2}))
+        self.assertNotIn("Gamma", new.counts)
+        self.assertEqual(deck_ga.genome_identity(new, self.CARD_META), {"G", "U"})
+        self.assertTrue(any(o.startswith("pivot") for o in ops))
+
     def test_telemetry_biases_slot_choice(self):
         # A huge removal weight on Alpha2 makes it the near-certain swap source.
         m = self._mutator(seed=3, telemetry={"Alpha2": 1000.0})
