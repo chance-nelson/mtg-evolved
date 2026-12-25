@@ -153,5 +153,49 @@ class ColorEntropyTest(unittest.TestCase):
         self.assertAlmostEqual(self._h({}), 0.0)
 
 
+class SizePenaltyTest(unittest.TestCase):
+    """Deck-size pressure: ``F -= k * max(0, deck_size - target)``. Decks at or
+    below the target are untouched; oversized decks are damped so size stops
+    being a free win. Default ``k=0`` leaves F unchanged (legacy behaviour)."""
+
+    # Two candidates that play identically (draw both opponents, life tied), so
+    # their raw F is the same and only deck size differs.
+    R_BIG_0 = "big-vs-ref0,0,big,ref0,222,,,12,300,20000,15,15,true,0,,,h2"
+    R_BIG_1 = "big-vs-ref1,1,big,ref1,333,,,14,300,20000,15,15,true,0,,,h3"
+    R_SMALL_0 = "small-vs-ref0,0,small,ref0,222,,,12,300,20000,15,15,true,0,,,h2"
+    R_SMALL_1 = "small-vs-ref1,1,small,ref1,333,,,14,300,20000,15,15,true,0,,,h3"
+    ROWS = [R_BIG_0, R_BIG_1, R_SMALL_0, R_SMALL_1]
+    DECKS = {"big": {"Mountain": 80}, "small": {"Mountain": 65}}
+
+    def test_no_penalty_by_default(self):
+        # Default k=0: an 80-card and a 65-card deck both keep the raw F of 0.5.
+        st = deck_ga.fitness_from_rows_detailed(
+            self.ROWS, ["big", "small"], 2, decks=self.DECKS)
+        self.assertAlmostEqual(st["big"]["F"], 0.5, places=6)
+        self.assertAlmostEqual(st["small"]["F"], 0.5, places=6)
+
+    def test_oversized_deck_damped(self):
+        st = deck_ga.fitness_from_rows_detailed(
+            self.ROWS, ["big", "small"], 2, decks=self.DECKS,
+            size_penalty_k=0.015, size_penalty_target=70)
+        # big: 80 cards -> 0.5 - 0.015*10 = 0.35; small: 65 -> untouched 0.5.
+        self.assertAlmostEqual(st["big"]["F"], 0.5 - 0.015 * 10, places=6)
+        self.assertAlmostEqual(st["small"]["F"], 0.5, places=6)
+        self.assertLess(st["big"]["F"], st["small"]["F"])
+
+    def test_deck_at_target_not_penalized(self):
+        rows = ["c-vs-ref0,0,c,ref0,222,,,12,300,20000,15,15,true,0,,,h2"]
+        st = deck_ga.fitness_from_rows_detailed(
+            rows, ["c"], 1, decks={"c": {"Mountain": 70}},
+            size_penalty_k=0.015, size_penalty_target=70)
+        self.assertAlmostEqual(st["c"]["F"], 0.5, places=6)
+
+    def test_penalty_skipped_without_decks(self):
+        # No deck list -> size unknown -> no penalty even with k>0.
+        st = deck_ga.fitness_from_rows_detailed(
+            [self.R_BIG_0, self.R_BIG_1], ["big"], 2, size_penalty_k=0.015)
+        self.assertAlmostEqual(st["big"]["F"], 0.5, places=6)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

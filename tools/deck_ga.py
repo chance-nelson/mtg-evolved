@@ -1040,7 +1040,9 @@ def fitness_from_rows_detailed(rows: list[str], candidates: list[str],
                                expected_per_candidate: int,
                                decks: dict[str, dict[str, int]] | None = None,
                                card_meta: dict[str, dict] | None = None,
-                               lambda_consistency: float = 0.35) -> dict[str, dict]:
+                               lambda_consistency: float = 0.35,
+                               size_penalty_k: float = 0.0,
+                               size_penalty_target: int = 70) -> dict[str, dict]:
     """Per-candidate detailed fitness — a superset of ``fitness_from_rows``.
 
     Keeps the legacy fields (wins/losses/draws/games/fitness = aggregate win
@@ -1056,6 +1058,12 @@ def fitness_from_rows_detailed(rows: list[str], candidates: list[str],
       - ``F = mean(s_per_opp) - lambda_consistency * std(s_per_opp)`` — the
         consistency-penalized aggregate (§3.2); std is the population std, so a
         single-opponent gauntlet yields F = mean (no penalty).
+      - Optional deck-size pressure: when ``size_penalty_k > 0`` and ``decks``
+        is supplied, ``F -= size_penalty_k * max(0, deck_size -
+        size_penalty_target)`` where ``deck_size`` is the candidate's total card
+        count (lands included). Decks at or below the target are untouched; only
+        oversized decks are damped, so quality still decides inside the band.
+        Default ``size_penalty_k=0`` leaves F unchanged (legacy behaviour).
       - ``behavior_x``: mean game length in turns (the pacing axis, §1.1).
       - ``behavior_y``: non-creature spell ratio (the composition axis, §1.1);
         computed only when ``decks`` and ``card_meta`` are supplied.
@@ -1106,6 +1114,12 @@ def fitness_from_rows_detailed(rows: list[str], candidates: list[str],
             F = float(arr.mean() - lambda_consistency * arr.std())
         else:
             F = 0.0
+        if size_penalty_k > 0.0 and decks is not None:
+            deck = decks.get(c)
+            if deck:
+                size = sum(deck.values())
+                if size > size_penalty_target:
+                    F -= size_penalty_k * (size - size_penalty_target)
         turn_vals = [t for (_o, _u, _s, t) in rs if t is not None]
         behavior_x = (sum(turn_vals) / len(turn_vals)) if turn_vals else None
         behavior_y = (composition_ratio(decks.get(c, {}), card_meta)

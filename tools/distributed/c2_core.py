@@ -176,6 +176,8 @@ class EpochConfig:
     seed_strategy: str = "files"       # "files" (read .dck) | "tiers" (seeding.py)
     funnel: dict | None = None         # staged-evaluation knobs, or None (off)
     fitness_lambda: float = 0.35       # consistency penalty (PLAN.md §3.2)
+    size_penalty_k: float = 0.0        # deck-size pressure: F -= k*max(0, size-target); 0 = off
+    size_penalty_target: int = 70      # deck size (cards, lands incl.) above which the penalty starts
     lexicase_epsilon: float = 0.04     # ε-lexicase band (PLAN.md §1.2)
     archive_grid: list = field(default_factory=lambda: [10, 10])
     boundary_recalibrate_every: int = 1  # recalibrate MESB boundaries every K gens (PLAN.md §3.3)
@@ -1537,7 +1539,8 @@ class C2State:
         decks = self._candidate_decks(run_id, gen, names)
         stats = deck_ga.fitness_from_rows_detailed(
             rows, names, expected_per_candidate=self._stage1_games(config) * len(config.pool),
-            decks=decks, card_meta=self.card_meta, lambda_consistency=config.fitness_lambda)
+            decks=decks, card_meta=self.card_meta, lambda_consistency=config.fitness_lambda,
+            size_penalty_k=config.size_penalty_k, size_penalty_target=config.size_penalty_target)
         archive = self._load_archive(epoch_id, config)
         confidence = self._ucb_confidence(config)
         survivors = []
@@ -1828,7 +1831,8 @@ class C2State:
         decks = self._candidate_decks(run_id, gen, names)
         stats = deck_ga.fitness_from_rows_detailed(
             rows, names, expected_per_candidate=0, decks=decks,
-            card_meta=self.card_meta, lambda_consistency=config.fitness_lambda)
+            card_meta=self.card_meta, lambda_consistency=config.fitness_lambda,
+            size_penalty_k=config.size_penalty_k, size_penalty_target=config.size_penalty_target)
         archive = self._load_archive(epoch_id, config)
         a = max(1, len(mgr.active()))
         step_per_opp = max(1, int(profile["race_step"]) // a)
@@ -1884,7 +1888,8 @@ class C2State:
         decks = self._candidate_decks(run_id, gen, active)
         stats = deck_ga.fitness_from_rows_detailed(
             rows, active, expected_per_candidate=0, decks=decks,
-            card_meta=self.card_meta, lambda_consistency=config.fitness_lambda)
+            card_meta=self.card_meta, lambda_consistency=config.fitness_lambda,
+            size_penalty_k=config.size_penalty_k, size_penalty_target=config.size_penalty_target)
         archive = self._load_archive(epoch_id, config)
         racing: list[str] = []
         for name in active:
@@ -2059,7 +2064,8 @@ class C2State:
             stats = deck_ga.fitness_from_rows_detailed(
                 [r for rows in recal.values() for r in rows], names,
                 expected_per_candidate=0, decks=decks, card_meta=self.card_meta,
-                lambda_consistency=config.fitness_lambda)
+                lambda_consistency=config.fitness_lambda,
+                size_penalty_k=config.size_penalty_k, size_penalty_target=config.size_penalty_target)
             for name, s in stats.items():
                 for _cell, inc in archive.cells.items():
                     if inc["name"] != name:
@@ -2128,7 +2134,8 @@ class C2State:
             decks = self._candidate_decks(run_id, gen, names)
             stats = deck_ga.fitness_from_rows_detailed(
                 rows, names, expected_per_candidate=expected, decks=decks,
-                card_meta=self.card_meta, lambda_consistency=config.fitness_lambda)
+                card_meta=self.card_meta, lambda_consistency=config.fitness_lambda,
+                size_penalty_k=config.size_penalty_k, size_penalty_target=config.size_penalty_target)
             if race_targets is not None:
                 for n in names:
                     stats[n]["incomplete"] = stats[n]["games"] < race_targets.get(n, 0)

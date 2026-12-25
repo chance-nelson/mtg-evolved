@@ -363,8 +363,18 @@ New `EpochConfig` fields (all optional, all validated by `validate()`):
 | `seed_strategy` | `"files"` | `"files"` reads `.dck` seeds; `"tiers"` generates them. |
 | `funnel` | `null` | Staged-evaluation knobs (`stage1_games_per_opp`); requires `mesb-lexicase`. |
 | `fitness_lambda` | `0.35` | Consistency penalty in `F`. |
+| `size_penalty_k` | `0.0` | Deck-size pressure: `F -= k·max(0, size − target)`. `0` disables it. |
+| `size_penalty_target` | `70` | Deck size (cards, lands included) the penalty starts above. |
 | `lexicase_epsilon` | `0.04` | ε-lexicase tolerance band. |
 | `archive_grid` | `[10, 10]` | MESB grid shape. |
+
+The size penalty damps oversized decks — which otherwise win on consistency
+alone (measured coupling ≈ +0.014 F per extra card in epoch 15) — without
+touching decks at or below the target, so quality still decides inside the
+band. It is applied in `fitness_from_rows_detailed`, so it gates the archive,
+the Hall-of-Fame, and every F comparison alike. To apply it to an epoch that
+already has evaluated candidates, run `tools/distributed/apply_size_penalty.py`
+(recomputes stored F from `opp_scores_json`, idempotent and retunable).
 
 `breed_params` additionally accepts `epsilon` (overrides
 `lexicase_epsilon`), `land_pool` (dual/fetch lands offered to the solver)
