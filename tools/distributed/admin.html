@@ -447,7 +447,10 @@ function arch3dProject(p, w, h) {
   const y2 = y1 * cpi - p[2] * spi;
   const z2 = y1 * spi + p[2] * cpi;
   const S = (Math.min(w, h) / 2 - 46) * _arch3dCam.zoom;
-  return { x: w / 2 + x1 * S, y: h / 2 - z2 * S, depth: y2 };
+  // depth is distance TOWARD the viewer: the screen maps x1->right and z2->up,
+  // so a right-handed frame (x1 x y2 = z2) puts +y2 into the screen. Negate it
+  // so nearer dots render bigger / on top / more opaque (radius, sort, alpha).
+  return { x: w / 2 + x1 * S, y: h / 2 - z2 * S, depth: -y2 };
 }
 function mountArch3d() {
   const cv = $("arch3d");
