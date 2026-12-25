@@ -150,7 +150,12 @@ What it shows:
   pairwise deck similarity, games recorded), the champion track, per-worker
   stats (games, mean game duration, engine commit, host), any failed or
   in-flight units with their errors, and collapsible decklists for every
-  seed and pool deck.
+  seed and pool deck. The MESB archive draws as a heatmap; on 3D epochs a
+  slider picks the colour-entropy band, and a **3D view** button toggles a
+  rotatable scatter of all incumbents in (turns, ratio, entropy) space
+  (drag to orbit, scroll to zoom, click a sphere to open the candidate).
+  Auto-refresh preserves the selected band, the 3D camera, scroll position,
+  open decklist blocks, and any open candidate drawer or full-screen view.
 - **Lineage** — an SVG family tree per run, laid out so each child sits under
   the branch it came from: one row per generation growing top-to-bottom
   (generation labels on the left carry that generation's deck diversity),
@@ -318,7 +323,8 @@ percentile boundaries, recalibrated each generation from the evaluated
 decks; one incumbent per cell, replaced only on strictly higher `F`.
 Persisted in `archive_members` (boundaries in `meta`), so it survives
 server restarts and feeds the next generation's selection pool. The admin
-panel draws it as a heatmap on the epoch page.
+panel draws it as a heatmap on the epoch page, with a band slider for the
+colour-entropy axis and an optional 3D scatter of the incumbents.
 
 **ε-lexicase selection.** Each gauntlet opponent is a test case: shuffle
 opponents, keep only candidates within `lexicase_epsilon` (default 0.04)

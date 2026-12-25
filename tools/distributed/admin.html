@@ -340,23 +340,43 @@ function funnelCell(x) {
   return `<span class="badge ${cls}" title="${esc(tip)}">${esc(x.funnel_phase)}</span>`;
 }
 let _archData = null;
+let _archZ = 0;        // selected entropy band — module state so an auto-refresh
+                       // re-render doesn't snap the slider back to band 0
+let _arch3dOn = false; // 3D scatter toggle (also survives refreshes)
+const _arch3dCam = { rx: -0.42, ry: 0.62, zoom: 1 };  // orbit camera, persists
+function archIs3d(a) {
+  return Array.isArray(a.z_bounds) && a.z_bounds.length >= 2;
+}
+// The archive card body: band-filtered 2D grid or the 3D canvas. Renders on
+// every pass (including auto-refresh); all view state lives in module vars.
+function archViewHtml(a) {
+  _archData = a;
+  if (_arch3dOn && archIs3d(a)) {
+    return '<canvas id="arch3d" style="width:100%;height:440px;display:block;' +
+      'cursor:grab;touch-action:none;border:1px solid var(--border);border-radius:6px"></canvas>' +
+      '<div id="arch3dinfo" class="muted" style="font-size:11px;margin-top:4px">' +
+      arch3dInfoText(null) + "</div>";
+  }
+  return archiveGrid(a);
+}
 function archiveGrid(a) {
   const zb = a.z_bounds;
-  const is3d = Array.isArray(zb) && zb.length >= 2;
-  if (!is3d) return archiveGridBody(a, 0);
-  _archData = a;
+  if (!archIs3d(a)) return archiveGridBody(a, 0);
   const nZ = zb.length - 1;
-  const label0 = "z=0 · H " + zb[0].toFixed(2) + "–" + zb[1].toFixed(2);
+  if (_archZ > nZ - 1) _archZ = nZ - 1;
+  if (_archZ < 0) _archZ = 0;
+  const label = "z=" + _archZ + " · H " + zb[_archZ].toFixed(2) + "–" + zb[_archZ + 1].toFixed(2);
   return '<div style="margin:2px 0 8px">' +
     '<span class="muted" style="font-size:11px">color-entropy band</span> ' +
-    '<input type="range" min="0" max="' + (nZ - 1) + '" value="0" step="1" ' +
+    '<input type="range" min="0" max="' + (nZ - 1) + '" value="' + _archZ + '" step="1" ' +
     'style="vertical-align:middle;width:240px" oninput="setArchZ(this.value)"> ' +
-    '<span id="archzlabel" class="muted" style="font-size:11px">' + label0 + '</span>' +
-    '</div>' +
-    '<div id="archgrid">' + archiveGridBody(a, 0) + '</div>';
+    '<span id="archzlabel" class="muted" style="font-size:11px">' + label + "</span>" +
+    "</div>" +
+    '<div id="archgrid">' + archiveGridBody(a, _archZ) + "</div>";
 }
 function setArchZ(z) {
   const zi = parseInt(z, 10) || 0;
+  _archZ = zi;
   const el = document.getElementById("archgrid");
   if (el && _archData) el.innerHTML = archiveGridBody(_archData, zi);
   const lb = document.getElementById("archzlabel");
@@ -366,6 +386,165 @@ function setArchZ(z) {
   } else if (lb) {
     lb.textContent = "z=" + zi;
   }
+}
+
+// ---------- 3D archive visualizer ----------
+// Orthographic canvas scatter of the incumbents in (turns, ratio, entropy)
+// space — no libraries (the panel is one self-contained file). Drag to orbit,
+// wheel to zoom, click a sphere to open the candidate. Camera + toggle live
+// in module state so auto-refresh re-renders keep the current view.
+function fitColorHex(f) {
+  if (f == null) return "#30363d";
+  if (f >= 0.85) return "#2ea043";
+  if (f >= 0.70) return "#d29922";
+  if (f >= 0.55) return "#db6d28";
+  return "#f85149";
+}
+function toggleArch3d() {
+  _arch3dOn = !_arch3dOn;
+  const view = $("archview"), btn = $("arch3dbtn");
+  if (view && _archData) view.innerHTML = archViewHtml(_archData);
+  if (btn) btn.textContent = _arch3dOn ? "2D grid" : "3D view";
+  if (_arch3dOn) mountArch3d();
+}
+function arch3dInfoText(c) {
+  if (!c) {
+    const n = (_archData && _archData.cells ? _archData.cells.length : 0);
+    return n + " incumbents · all entropy bands · drag to rotate · scroll to zoom · click a sphere to open the candidate";
+  }
+  const wl = (c.wins ?? 0) + (c.losses ?? 0) + (c.draws ?? 0);
+  return c.name + " · F=" + fitText(c.fitness_F) +
+    (wl ? " · " + (c.wins ?? 0) + "-" + (c.losses ?? 0) + (c.draws ? "-" + c.draws : "") : "") +
+    " · turns=" + (c.behavior_x != null ? c.behavior_x.toFixed(1) : "?") +
+    " · ratio=" + (c.behavior_y != null ? c.behavior_y.toFixed(2) : "?") +
+    " · H=" + (c.behavior_z != null ? c.behavior_z.toFixed(2) : "?");
+}
+function arch3dModel() {
+  const cells = ((_archData && _archData.cells) || []).filter((c) => c.cand_id != null);
+  const keys = ["behavior_x", "behavior_y", "behavior_z"];
+  const axes = keys.map((key) => {
+    const vals = cells.map((c) => c[key]).filter((v) => v != null);
+    if (!vals.length) return { min: null, max: null, mid: 0, half: 1 };
+    const min = Math.min.apply(null, vals), max = Math.max.apply(null, vals);
+    return { min: min, max: max, mid: (min + max) / 2, half: (max - min) / 2 || 1 };
+  });
+  const fs = cells.map((c) => c.fitness_F).filter((f) => f != null);
+  const fmin = fs.length ? Math.min.apply(null, fs) : 0;
+  const fspan = (fs.length ? Math.max.apply(null, fs) : 1) - fmin || 1;
+  const pts = cells.map((c) => ({
+    cell: c,
+    p: keys.map((key, k) => c[key] == null ? -1 : (c[key] - axes[k].mid) / axes[k].half),
+    fn: c.fitness_F == null ? 0.5 : (c.fitness_F - fmin) / fspan,
+  }));
+  return { pts: pts, axes: axes };
+}
+function arch3dProject(p, w, h) {
+  // yaw around the vertical (entropy) axis, then pitch; orthographic, z up
+  const cyw = Math.cos(_arch3dCam.ry), syw = Math.sin(_arch3dCam.ry);
+  const cpi = Math.cos(_arch3dCam.rx), spi = Math.sin(_arch3dCam.rx);
+  const x1 = p[0] * cyw - p[1] * syw;
+  const y1 = p[0] * syw + p[1] * cyw;
+  const y2 = y1 * cpi - p[2] * spi;
+  const z2 = y1 * spi + p[2] * cpi;
+  const S = (Math.min(w, h) / 2 - 46) * _arch3dCam.zoom;
+  return { x: w / 2 + x1 * S, y: h / 2 - z2 * S, depth: y2 };
+}
+function mountArch3d() {
+  const cv = $("arch3d");
+  if (!cv) return;
+  const model = arch3dModel();
+  let proj = [];
+  function draw() {
+    const dpr = window.devicePixelRatio || 1;
+    const w = cv.clientWidth || 800, h = cv.clientHeight || 440;
+    if (cv.width !== Math.round(w * dpr) || cv.height !== Math.round(h * dpr)) {
+      cv.width = Math.round(w * dpr);
+      cv.height = Math.round(h * dpr);
+    }
+    const ctx = cv.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+    const o = arch3dProject([-1, -1, -1], w, h);
+    ctx.strokeStyle = "#30363d";
+    ctx.fillStyle = "#8b949e";
+    ctx.font = "11px sans-serif";
+    ctx.lineWidth = 1;
+    [[1, -1, -1, "turns"], [-1, 1, -1, "ratio"], [-1, -1, 1, "H"]].forEach((ad, k) => {
+      const e = arch3dProject([ad[0], ad[1], ad[2]], w, h);
+      ctx.beginPath();
+      ctx.moveTo(o.x, o.y);
+      ctx.lineTo(e.x, e.y);
+      ctx.stroke();
+      const a = model.axes[k];
+      const tick = a.min != null ? "  " + a.min.toFixed(2) + "–" + a.max.toFixed(2) : "";
+      ctx.fillText(ad[3] + tick, e.x + 4, e.y - 4);
+    });
+    proj = model.pts.map((m) => {
+      const q = arch3dProject(m.p, w, h);
+      q.r = Math.max(2, (4.5 + 5.5 * m.fn) * (1 + 0.28 * q.depth));
+      q.cell = m.cell;
+      return q;
+    }).sort((a, b) => a.depth - b.depth);
+    proj.forEach((q) => {
+      ctx.beginPath();
+      ctx.arc(q.x, q.y, q.r, 0, Math.PI * 2);
+      ctx.fillStyle = fitColorHex(q.cell.fitness_F);
+      ctx.globalAlpha = Math.max(0.35, Math.min(1, 0.55 + 0.3 * q.depth));
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = "#0d1117";
+      ctx.stroke();
+    });
+  }
+  function pick(mx, my) {
+    let best = null;
+    proj.forEach((q) => {
+      if (Math.hypot(mx - q.x, my - q.y) <= q.r + 3 && (!best || q.depth > best.depth)) best = q;
+    });
+    return best;
+  }
+  let drag = null;
+  cv.addEventListener("pointerdown", (ev) => {
+    drag = { x: ev.clientX, y: ev.clientY, moved: 0 };
+    cv.setPointerCapture(ev.pointerId);
+    cv.style.cursor = "grabbing";
+  });
+  cv.addEventListener("pointermove", (ev) => {
+    const rect = cv.getBoundingClientRect();
+    if (drag) {
+      const dx = ev.clientX - drag.x, dy = ev.clientY - drag.y;
+      drag.x = ev.clientX;
+      drag.y = ev.clientY;
+      drag.moved += Math.abs(dx) + Math.abs(dy);
+      _arch3dCam.ry += dx * 0.008;
+      _arch3dCam.rx = Math.max(-1.5, Math.min(1.5, _arch3dCam.rx + dy * 0.008));
+      draw();
+      return;
+    }
+    const hit = pick(ev.clientX - rect.left, ev.clientY - rect.top);
+    cv.style.cursor = hit ? "pointer" : "grab";
+    const info = $("arch3dinfo");
+    if (info) info.textContent = arch3dInfoText(hit ? hit.cell : null);
+  });
+  cv.addEventListener("pointerup", (ev) => {
+    const wasClick = drag && drag.moved < 5;
+    drag = null;
+    cv.style.cursor = "grab";
+    if (!wasClick) return;
+    const rect = cv.getBoundingClientRect();
+    const hit = pick(ev.clientX - rect.left, ev.clientY - rect.top);
+    if (hit && hit.cell.cand_id != null) openCandidate(hit.cell.cand_id);
+  });
+  cv.addEventListener("pointerleave", () => {
+    const info = $("arch3dinfo");
+    if (info && !drag) info.textContent = arch3dInfoText(null);
+  });
+  cv.addEventListener("wheel", (ev) => {
+    ev.preventDefault();
+    _arch3dCam.zoom = Math.max(0.35, Math.min(3.5, _arch3dCam.zoom * (ev.deltaY > 0 ? 0.9 : 1.1)));
+    draw();
+  }, { passive: false });
+  draw();
 }
 function archiveGridBody(a, z) {
   const gx = a.grid_shape[0], gy = a.grid_shape[1];
@@ -776,13 +955,23 @@ function renderLeaderboard() {
 // ---------- epoch detail ----------
 async function openEpoch(id, keepDrawer) {
   const gen = ++NAV_GEN;
-  syncHash(`#epoch/${id}`);
+  // A refresh re-render must not touch the URL: with the candidate drawer or
+  // the full-screen view open the hash points at #candidate/..., and
+  // syncHash("#epoch/...") would bounce the router into closing the overlay.
+  if (!keepDrawer) syncHash(`#epoch/${id}`);
   // A refresh re-render of the epoch already on screen stays spinner-free;
   // a fresh navigation shows a loading card immediately.
   const wasCurrent = VIEW && VIEW.kind === "epoch" && VIEW.id === id;
   VIEW = { kind: "epoch", id };
   renderSidebar();
-  if (!keepDrawer) closeDrawer();
+  if (!keepDrawer) { closeDrawer(); _archZ = 0; }
+  // Preserve interactive state across a refresh re-render: scroll position
+  // and which <details> blocks are open.
+  let savedScroll = -1, savedDetails = null;
+  if (keepDrawer && wasCurrent) {
+    savedScroll = window.scrollY;
+    savedDetails = new Set(Array.from(document.querySelectorAll("#main details[open]"), detailsKey));
+  }
   if (!wasCurrent) $("main").innerHTML = loadingCard(`epoch #${id}`);
   try {
     const d = await api(`/admin/api/epoch/${id}`);
@@ -838,8 +1027,8 @@ async function openEpoch(id, keepDrawer) {
           : `<div class="muted">No champion yet.</div>`}
       </div>
       ${(d.archive && d.archive.size) ? `<div class="card">
-        <h3>MESB archive <span class="muted" style="font-weight:normal">(${d.archive.size} incumbents · ${d.archive.grid_shape.join("×")} · X = mean turns → · Y = non-creature ratio ↑${(d.archive.z_bounds || []).length >= 2 ? " · Z = color entropy" : ""})</span></h3>
-        ${archiveGrid(d.archive)}
+        <h3>MESB archive <span class="muted" style="font-weight:normal">(${d.archive.size} incumbents · ${d.archive.grid_shape.join("×")} · X = mean turns → · Y = non-creature ratio ↑${archIs3d(d.archive) ? " · Z = color entropy" : ""})</span>${archIs3d(d.archive) ? ` <button id="arch3dbtn" style="float:right" onclick="toggleArch3d()" title="toggle a rotatable 3D scatter of all incumbents">${_arch3dOn ? "2D grid" : "3D view"}</button>` : ""}</h3>
+        <div id="archview">${archViewHtml(d.archive)}</div>
       </div>` : ""}
       ${(d.client_stats || []).length ? `<div class="card">
         <h3>Worker stats (this epoch)</h3>
@@ -869,9 +1058,20 @@ async function openEpoch(id, keepDrawer) {
             ${s.cards.length ? "" : '<span class="muted">(not queued yet)</span>'}</summary>
           ${s.cards.length ? deckListCards(s.cards) : ""}</details>`).join("")}
       </div>`;
+    if (_arch3dOn && archIs3d(d.archive)) mountArch3d();
+    if (savedDetails) document.querySelectorAll("#main details").forEach((el) => {
+      if (savedDetails.has(detailsKey(el))) el.open = true;
+    });
+    if (savedScroll >= 0) window.scrollTo(0, savedScroll);
   } catch (e) {
     if (gen === NAV_GEN) $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`;
   }
+}
+
+// Stable identity for a <details> block across re-renders (its summary text).
+function detailsKey(el) {
+  const s = el.querySelector("summary");
+  return s ? (s.textContent || "").trim() : "";
 }
 
 // ---------- lineage tree ----------
