@@ -203,8 +203,9 @@ class EpochConfig:
             raise C2Error("breed_params must be a JSON object")
         if self.seed_strategy not in ("files", "tiers"):
             raise C2Error("seed_strategy must be 'files' or 'tiers'")
-        if not isinstance(self.archive_grid, list) or len(self.archive_grid) != 2:
-            raise C2Error("archive_grid must be a [x, y] pair")
+        if (not isinstance(self.archive_grid, list)
+                or len(self.archive_grid) not in (2, 3)):
+            raise C2Error("archive_grid must be a [x, y] or [x, y, z] pair")
         if self.boundary_recalibrate_every < 1:
             raise C2Error("boundary_recalibrate_every must be >= 1")
         if self.funnel is not None:
@@ -363,7 +364,9 @@ class C2State:
             self.conn.execute("ALTER TABLE work_units ADD COLUMN key_id INTEGER")
         cand_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(candidates)")}
         for col, decl in (("behavior_x", "REAL"), ("behavior_y", "REAL"),
+                          ("behavior_z", "REAL"),
                           ("cell_x", "INTEGER"), ("cell_y", "INTEGER"),
+                          ("cell_z", "INTEGER"),
                           ("fitness_F", "REAL"), ("opp_scores_json", "TEXT")):
             if col not in cand_cols:
                 self.conn.execute(f"ALTER TABLE candidates ADD COLUMN {col} {decl}")
@@ -372,14 +375,45 @@ class C2State:
               epoch_id    INTEGER NOT NULL REFERENCES epochs(epoch_id),
               cell_x      INTEGER NOT NULL,
               cell_y      INTEGER NOT NULL,
+              cell_z      INTEGER NOT NULL DEFAULT 0,
               cand_id     INTEGER,
               name        TEXT NOT NULL,
               behavior_x  REAL,
               behavior_y  REAL,
+              behavior_z  REAL,
               fitness_F   REAL,
               updated_at  TEXT NOT NULL,
-              PRIMARY KEY (epoch_id, cell_x, cell_y)
+              PRIMARY KEY (epoch_id, cell_x, cell_y, cell_z)
             )""")
+        # Additive migration: a pre-entropy (2D) archive_members lacks the z
+        # axis. SQLite cannot ALTER a primary key, so rebuild the table to add
+        # cell_z (old rows default to z-cell 0) + behavior_z. Idempotent: once
+        # cell_z exists this is a no-op.
+        am_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(archive_members)")}
+        if "cell_z" not in am_cols:
+            self.conn.execute("""
+                CREATE TABLE archive_members_3d (
+                  epoch_id    INTEGER NOT NULL REFERENCES epochs(epoch_id),
+                  cell_x      INTEGER NOT NULL,
+                  cell_y      INTEGER NOT NULL,
+                  cell_z      INTEGER NOT NULL DEFAULT 0,
+                  cand_id     INTEGER,
+                  name        TEXT NOT NULL,
+                  behavior_x  REAL,
+                  behavior_y  REAL,
+                  behavior_z  REAL,
+                  fitness_F   REAL,
+                  updated_at  TEXT NOT NULL,
+                  PRIMARY KEY (epoch_id, cell_x, cell_y, cell_z)
+                )""")
+            self.conn.execute("""
+                INSERT INTO archive_members_3d(epoch_id, cell_x, cell_y, cell_z, cand_id,
+                      name, behavior_x, behavior_y, behavior_z, fitness_F, updated_at)
+                SELECT epoch_id, cell_x, cell_y, 0, cand_id, name, behavior_x, behavior_y,
+                       NULL, fitness_F, updated_at
+                FROM archive_members""")
+            self.conn.execute("DROP TABLE archive_members")
+            self.conn.execute("ALTER TABLE archive_members_3d RENAME TO archive_members")
         self.conn.execute("""
             CREATE TABLE IF NOT EXISTS generation_funnel (
               epoch_id    INTEGER NOT NULL,
@@ -771,33 +805,47 @@ class C2State:
         bounds = self.conn.execute(
             "SELECT value FROM meta WHERE key=?", (f"archive_bounds_{epoch_id}",)).fetchone()
         rows = self.conn.execute(
-            "SELECT cell_x, cell_y, cand_id, name, behavior_x, behavior_y, fitness_F "
-            "FROM archive_members WHERE epoch_id=?", (epoch_id,)).fetchall()
+            "SELECT cell_x, cell_y, cell_z, cand_id, name, behavior_x, behavior_y, "
+            "behavior_z, fitness_F FROM archive_members WHERE epoch_id=?",
+            (epoch_id,)).fetchall()
         if bounds is None or not rows:
             return archive
         b = json.loads(bounds[0])
-        archive.x_bounds = b["x"]
-        archive.y_bounds = b["y"]
-        for cx, cy, cand_id, name, bx, by, f in rows:
-            archive.cells[(cx, cy)] = {"name": name, "F": f, "behavior_x": bx,
-                                       "behavior_y": by, "meta": {"cand_id": cand_id}}
+        # New epochs store {"bounds": [[..], ..]}; pre-entropy epochs stored
+        # {"x": [..], "y": [..]}. Normalize to the N-dim bounds list.
+        archive.bounds = ([list(x) for x in b["bounds"]] if "bounds" in b
+                          else [b["x"], b["y"]])
+        n_dim = archive.n_dim
+        for cx, cy, cz, cand_id, name, bx, by, bz, f in rows:
+            if n_dim == 2:
+                archive.cells[(cx, cy)] = {"name": name, "F": f, "coords": (bx, by),
+                                           "meta": {"cand_id": cand_id}}
+            else:
+                archive.cells[(cx, cy, cz)] = {"name": name, "F": f,
+                                               "coords": (bx, by, bz),
+                                               "meta": {"cand_id": cand_id}}
         return archive
 
     def _save_archive(self, epoch_id: int, archive) -> None:
         now = deck_ga_db._now()
         self.conn.execute("DELETE FROM archive_members WHERE epoch_id=?", (epoch_id,))
-        for (cx, cy), inc in archive.cells.items():
+        for cell, inc in archive.cells.items():
+            coords = inc.get("coords") or ()
+            cz = cell[2] if len(cell) > 2 else 0
             self.conn.execute(
-                """INSERT INTO archive_members(epoch_id, cell_x, cell_y, cand_id, name,
-                      behavior_x, behavior_y, fitness_F, updated_at)
-                   VALUES(?,?,?,?,?,?,?,?,?)""",
-                (epoch_id, cx, cy, (inc.get("meta") or {}).get("cand_id"), inc["name"],
-                 inc["behavior_x"], inc["behavior_y"], inc["F"], now))
-        if archive.x_bounds is not None:
+                """INSERT INTO archive_members(epoch_id, cell_x, cell_y, cell_z, cand_id,
+                      name, behavior_x, behavior_y, behavior_z, fitness_F, updated_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                (epoch_id, cell[0], cell[1], cz, (inc.get("meta") or {}).get("cand_id"),
+                 inc["name"],
+                 coords[0] if len(coords) > 0 else None,
+                 coords[1] if len(coords) > 1 else None,
+                 coords[2] if len(coords) > 2 else None,
+                 inc["F"], now))
+        if archive.bounds is not None:
             self.conn.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)",
-                (f"archive_bounds_{epoch_id}",
-                 json.dumps({"x": archive.x_bounds, "y": archive.y_bounds})))
+                (f"archive_bounds_{epoch_id}", json.dumps({"bounds": archive.bounds})))
         self.conn.commit()
 
     # -- clients ---------------------------------------------------------------
@@ -1495,7 +1543,8 @@ class C2State:
         survivors = []
         for name in names:
             s = stats[name]
-            cell = archive.locate_cell(s["behavior_x"], s["behavior_y"])
+            coords = archive.coords_from(s)
+            cell = archive.locate_cell(*coords) if coords is not None else None
             incumbent = archive.cells.get(cell) if cell is not None else None
             incumbent_f = incumbent["F"] if incumbent is not None else None
             if deck_ga.race_checkpoint(s["s_games"], incumbent_f, confidence):
@@ -1701,7 +1750,10 @@ class C2State:
                    for c, n in counts.items() if n > 0 and c not in self.lands]
             x = (sum(mvs) / len(mvs)) if mvs else 0.0
             pts.append((x, y))
-        gx, gy = self._spec_profile(config).grid
+        # _spec_topk bins on its own two descriptors (mean spell MV x
+        # composition), independent of the archive's axis count; use the first
+        # two grid dimensions so a 3D archive_grid does not break the unpack.
+        gx, gy = self._spec_profile(config).grid[:2]
         xs = np.percentile([p[0] for p in pts], np.linspace(0, 100, gx + 1))
         ys = np.percentile([p[1] for p in pts], np.linspace(0, 100, gy + 1))
 
@@ -1788,8 +1840,8 @@ class C2State:
         survivors: list[str] = []
         for name in names:
             s = stats[name]
-            cell = (archive.locate_cell(s["behavior_x"], s["behavior_y"])
-                    if s["behavior_x"] is not None else None)
+            coords = archive.coords_from(s)
+            cell = archive.locate_cell(*coords) if coords is not None else None
             inc = archive.cells.get(cell) if cell is not None else None
             inc_f = inc["F"] if inc is not None else None
             if not deck_ga.race_checkpoint(s["s_games"], inc_f, ucb):
@@ -1839,8 +1891,8 @@ class C2State:
             s = stats[name]
             if s["games"] >= targets.get(name, 0):
                 continue  # budget reached (empty-cell racers finish early)
-            cell = (archive.locate_cell(s["behavior_x"], s["behavior_y"])
-                    if s["behavior_x"] is not None else None)
+            coords = archive.coords_from(s)
+            cell = archive.locate_cell(*coords) if coords is not None else None
             inc = archive.cells.get(cell) if cell is not None else None
             inc_f = inc["F"] if inc is not None else None
             if not deck_ga.race_checkpoint(s["s_games"], inc_f, ucb):
@@ -2150,29 +2202,32 @@ class C2State:
                 continue
             db.conn.execute(
                 """UPDATE candidates SET fitness_F=?, behavior_x=?, behavior_y=?,
-                      opp_scores_json=? WHERE cand_id=?""",
-                (s["F"], s["behavior_x"], s["behavior_y"], json.dumps(s["s_per_opp"]), cand_id))
+                      behavior_z=?, opp_scores_json=? WHERE cand_id=?""",
+                (s["F"], s["behavior_x"], s["behavior_y"], s.get("behavior_z"),
+                 json.dumps(s["s_per_opp"]), cand_id))
         db.conn.commit()
         archive = self._load_archive(epoch_id, config)
+        # A candidate is archivable only if every axis this archive bins on is
+        # measured (coords_from returns None when an axis is missing).
         complete = [n for n in stats if not stats[n]["incomplete"]
-                    and name_to_cand.get(n) is not None]
+                    and name_to_cand.get(n) is not None
+                    and archive.coords_from(stats[n]) is not None]
         if complete:
             # Recalibrate the sliding cell boundaries on a schedule (PLAN.md
             # §3.3): every boundary_recalibrate_every generations. Gen 0 always
             # recalibrates (0 % K == 0) to set the initial boundaries; in between,
             # candidates are binned with the standing boundaries for stability.
             if gen % config.boundary_recalibrate_every == 0:
-                archive.recalibrate(
-                    [(stats[n]["behavior_x"], stats[n]["behavior_y"]) for n in complete])
+                archive.recalibrate([archive.coords_from(stats[n]) for n in complete])
             for n in complete:
-                cell = archive.locate_cell(stats[n]["behavior_x"], stats[n]["behavior_y"])
+                coords = archive.coords_from(stats[n])
+                cell = archive.locate_cell(*coords)
                 if cell is None:
                     continue
-                archive.try_insert(n, stats[n]["F"], stats[n]["behavior_x"],
-                                   stats[n]["behavior_y"], meta={"cand_id": name_to_cand[n]})
+                archive.try_insert(n, stats[n]["F"], *coords, meta={"cand_id": name_to_cand[n]})
                 db.conn.execute(
-                    "UPDATE candidates SET cell_x=?, cell_y=? WHERE cand_id=?",
-                    (cell[0], cell[1], name_to_cand[n]))
+                    "UPDATE candidates SET cell_x=?, cell_y=?, cell_z=? WHERE cand_id=?",
+                    (cell[0], cell[1], cell[2] if len(cell) > 2 else None, name_to_cand[n]))
         # Commit before touching archive_members through self.conn: the two
         # connections are separate SQLite sessions, and an open write
         # transaction here would block (and deadlock, single-threaded) the

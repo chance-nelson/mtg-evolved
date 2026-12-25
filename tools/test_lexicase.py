@@ -117,6 +117,27 @@ class MesbLexicaseTest(unittest.TestCase):
             self.assertGreater(
                 sum(n for c, n in ch.deck.counts.items() if c in deck_ga.BASIC_LANDS), 0)
 
+    def test_one_child_per_cell_gives_every_incumbent_a_child(self):
+        # With the flag on, every occupied cell (incumbent) breeds at least
+        # once, then the remainder goes to ε-lexicase — unlike the default,
+        # where ε-lexicase alone can concentrate on a few parents.
+        ctx = self._context(seed=3, strategy_params={"epsilon": 0.04,
+                                                      "one_child_per_cell": True})
+        children = deck_ga.breed_mesb_lexicase(ctx)
+        self.assertEqual(len(children), 8)
+        self.assertEqual({ch.parent_a for ch in children}, {"A", "B", "C"})
+        for ch in children:
+            self.assertGreaterEqual(ch.deck.total(), 60)
+
+    def test_one_child_per_cell_false_matches_legacy(self):
+        # An explicit False must be bit-identical to the default (no flag):
+        # the legacy ε-lexicase path is unchanged.
+        a = [c.parent_a for c in deck_ga.breed_mesb_lexicase(self._context(seed=7))]
+        b = [c.parent_a for c in deck_ga.breed_mesb_lexicase(
+            self._context(seed=7, strategy_params={"epsilon": 0.04,
+                                                    "one_child_per_cell": False}))]
+        self.assertEqual(a, b)
+
     def test_breed_requires_new_pipeline_fields(self):
         with self.assertRaises(SystemExit):
             deck_ga.breed_mesb_lexicase(self._context(seed=1, archive=None))

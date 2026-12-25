@@ -267,8 +267,8 @@ def epoch_detail(state, epoch_id: int) -> dict:
             "SELECT generation, phase FROM generation_funnel WHERE epoch_id=?",
             (epoch_id,))}
         archive_rows = _rows(state.conn,
-                             """SELECT a.cell_x, a.cell_y, a.name, a.cand_id,
-                                       a.behavior_x, a.behavior_y, a.fitness_F,
+                             """SELECT a.cell_x, a.cell_y, a.cell_z, a.name, a.cand_id,
+                                       a.behavior_x, a.behavior_y, a.behavior_z, a.fitness_F,
                                        c.wins, c.losses, c.draws, c.games
                                 FROM archive_members a
                                 LEFT JOIN candidates c ON c.cand_id = a.cand_id
@@ -277,6 +277,14 @@ def epoch_detail(state, epoch_id: int) -> dict:
         bounds_rows = _rows(state.conn, "SELECT value FROM meta WHERE key=?",
                             (f"archive_bounds_{epoch_id}",))
         bounds = json.loads(bounds_rows[0]["value"]) if bounds_rows else None
+        # Bounds may be the N-dim {"bounds": [[..], ..]} or the pre-entropy
+        # {"x": [..], "y": [..]}; normalise to a list of per-axis edge lists.
+        if bounds is None:
+            bounds_list = None
+        elif "bounds" in bounds:
+            bounds_list = [list(b) for b in bounds["bounds"]]
+        else:
+            bounds_list = [bounds.get("x"), bounds.get("y")]
         gauntlet_row = _rows(state.conn, "SELECT state_json FROM gauntlet_state "
                                          "WHERE epoch_id=?", (epoch_id,))
         gauntlet = (json.loads(gauntlet_row[0]["state_json"]) if gauntlet_row
@@ -371,8 +379,9 @@ def epoch_detail(state, epoch_id: int) -> dict:
         "gauntlet": gauntlet,
         "archive": {
             "grid_shape": cfg.get("archive_grid") or [10, 10],
-            "x_bounds": bounds["x"] if bounds else None,
-            "y_bounds": bounds["y"] if bounds else None,
+            "x_bounds": bounds_list[0] if bounds_list else None,
+            "y_bounds": bounds_list[1] if bounds_list and len(bounds_list) > 1 else None,
+            "z_bounds": bounds_list[2] if bounds_list and len(bounds_list) > 2 else None,
             "cells": archive_rows,
             "size": len(archive_rows),
         },

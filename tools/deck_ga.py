@@ -62,7 +62,7 @@ import argentum_coverage  # noqa: E402
 import argentum_target  # noqa: E402
 import deck_ga_db  # noqa: E402
 from mana_solver import (COLORS, SpellGenome, genome_identity,  # noqa: E402
-                         spell_mana_value)
+                         parse_mana_cost, spell_mana_value)
 
 BASIC_LANDS = ["Plains", "Island", "Swamp", "Mountain", "Forest", "Wastes"]
 
@@ -834,6 +834,12 @@ def breed_mesb_lexicase(ctx: BreedContext) -> list[Individual]:
       epsilon     float, default 0.04 — the lexicase tolerance band (§1.2).
       land_pool   list[dict], optional — dual/fetch lands offered to the solver.
       telemetry   dict, optional — card -> removal weight for slot choice.
+      one_child_per_cell
+              bool, default False — when true, seed the batch with at least one
+              child per occupied cell (incumbents() is one deck per cell, dealt
+              in shuffled order), then spend the remainder on ε-lexicase. This
+              widens the breeding base beyond the few parents ε-lexicase alone
+              would select; off by default, so existing epochs are unaffected.
 
     Requires the new-pipeline context fields (archive, genomes, opp_scores,
     solver, card_meta); raises SystemExit if any is missing.
@@ -853,17 +859,31 @@ def breed_mesb_lexicase(ctx: BreedContext) -> list[Individual]:
                         for opp in (ctx.opp_scores.get(n) or {})})
     mutator = VectorMutator(ctx.graph, ctx.card_meta, ctx.rng, budget=ctx.budget,
                             telemetry=params.get("telemetry"))
-    children: list[Individual] = []
-    for _ in range(ctx.population_size):
-        parent = epsilon_lexicase_select(pool_names, ctx.opp_scores, opponents,
-                                         epsilon, ctx.rng)
-        if parent is None:
-            break
+
+    def _child(parent: str) -> Individual:
         genome, ops = mutator.mutate(ctx.genomes[parent].clone())
         counts = ctx.solver.build_60(genome, ctx.card_meta,
                                      land_pool=params.get("land_pool"))
         deck = DeckState(counts, ctx.deck_size, ctx.land_ratio)
-        children.append(Individual(deck, parent_a=parent, ops=ops))
+        return Individual(deck, parent_a=parent, ops=ops)
+
+    children: list[Individual] = []
+    if bool(params.get("one_child_per_cell", False)):
+        # Deal one child to every occupied cell first (shuffled so no cell is
+        # favoured), widening the breeding base beyond the handful of parents
+        # ε-lexicase alone would pick; the remainder below goes to ε-lexicase.
+        order = list(pool_names)
+        ctx.rng.shuffle(order)
+        for parent in order:
+            if len(children) >= ctx.population_size:
+                break
+            children.append(_child(parent))
+    while len(children) < ctx.population_size:
+        parent = epsilon_lexicase_select(pool_names, ctx.opp_scores, opponents,
+                                         epsilon, ctx.rng)
+        if parent is None:
+            break
+        children.append(_child(parent))
     return children
 
 
@@ -986,6 +1006,36 @@ def composition_ratio(deck_counts: dict[str, int], card_meta: dict[str, dict]) -
     return noncreature_mass / spell_mass if spell_mass else 0.0
 
 
+def color_entropy(deck_counts: dict[str, int], card_meta: dict[str, dict]) -> float:
+    """Shannon entropy (in bits) of a deck's colored mana-pip distribution —
+    the MESB color axis (§1.1 extension).
+
+    Each card contributes its mana-cost pips (hybrid/phyrexian tokens give
+    their colored symbol, via ``parse_mana_cost``), weighted by copy count.
+    ``p_c`` is color c's share of the deck's total colored pips; generic and
+    colorless pips are excluded. The score runs from 0.0 (mono-color, or a
+    fully colorless deck) to log2(5) ≈ 2.32 (a perfectly balanced 5-color
+    deck). Unlike a discrete color-count axis it is smooth under single-card
+    mutation: a one-pip splash nudges the value instead of jumping a whole
+    step, which is what keeps a splash deck out of the true 2-color niche.
+    """
+    pips = {c: 0 for c in COLORS}
+    for card, n in deck_counts.items():
+        meta = card_meta.get(card) or {}
+        cost = parse_mana_cost(meta.get("manaCost"))
+        for c in COLORS:
+            pips[c] += cost.get(c, 0) * n
+    total = sum(pips.values())
+    if total <= 0:
+        return 0.0
+    h = 0.0
+    for count in pips.values():
+        if count > 0:
+            p = count / total
+            h -= p * math.log2(p)
+    return h
+
+
 def fitness_from_rows_detailed(rows: list[str], candidates: list[str],
                                expected_per_candidate: int,
                                decks: dict[str, dict[str, int]] | None = None,
@@ -1009,6 +1059,9 @@ def fitness_from_rows_detailed(rows: list[str], candidates: list[str],
       - ``behavior_x``: mean game length in turns (the pacing axis, §1.1).
       - ``behavior_y``: non-creature spell ratio (the composition axis, §1.1);
         computed only when ``decks`` and ``card_meta`` are supplied.
+      - ``behavior_z``: color entropy — the Shannon entropy (bits) of the deck's
+        colored mana-pip distribution, the color-spread axis; computed only when
+        ``decks`` and ``card_meta`` are supplied.
     """
     cand_set = set(candidates)
     recs: dict[str, list[tuple[str, str, float, int | None]]] = {c: [] for c in candidates}
@@ -1057,6 +1110,8 @@ def fitness_from_rows_detailed(rows: list[str], candidates: list[str],
         behavior_x = (sum(turn_vals) / len(turn_vals)) if turn_vals else None
         behavior_y = (composition_ratio(decks.get(c, {}), card_meta)
                       if decks is not None and card_meta is not None else None)
+        behavior_z = (color_entropy(decks.get(c, {}), card_meta)
+                      if decks is not None and card_meta is not None else None)
         stats[c] = {
             "wins": wins, "losses": losses, "draws": draws, "games": n,
             "incomplete": n < expected_per_candidate,
@@ -1064,6 +1119,7 @@ def fitness_from_rows_detailed(rows: list[str], candidates: list[str],
             "F": F, "s_per_opp": s_per_opp,
             "s_games": [r[2] for r in rs],  # per-game continuous scores, for the UCB gate
             "behavior_x": behavior_x, "behavior_y": behavior_y,
+            "behavior_z": behavior_z,
         }
     return stats
 
@@ -1104,64 +1160,82 @@ def race_checkpoint(scores: list[float], incumbent_F: float | None,
 # ── MAP-Elites archive (PLAN.md §1.1) ───────────────────────────────────────
 
 class MESBArchive:
-    """MAP-Elites with sliding boundaries (MESB): a 2D grid of behavioural
-    cells, each holding the single highest-fitness deck that lands in it.
+    """MAP-Elites with sliding boundaries (MESB): a grid of behavioural cells
+    (one dimension per axis), each holding the single highest-fitness deck
+    that lands in it.
 
-    Axis X is pacing (mean game length), axis Y composition (non-creature spell
-    ratio) — both supplied by ``fitness_from_rows_detailed``. Cell boundaries
-    are percentiles of the evaluated decks' descriptors, recomputed on
-    ``recalibrate`` so cells stay evenly populated as the population drifts;
-    recalibration re-bins the existing incumbents, so no elite is lost.
+    Axis order follows ``grid_shape``. For the color-entropy epoch the axes are
+    pacing (mean game length), composition (non-creature spell ratio), and
+    color spread (Shannon entropy of the colored mana-pip distribution) — all
+    supplied by ``fitness_from_rows_detailed``. Cell boundaries are percentiles
+    of the evaluated decks' descriptors, recomputed on ``recalibrate`` so cells
+    stay evenly populated as the population drifts; recalibration re-bins the
+    existing incumbents, so no elite is lost.
 
-    The archive is the selection pool ε-lexicase breeds from (PLAN.md §1.2):
-    ``incumbents()`` returns one deck per occupied cell. Persistence (the C2
-    DB columns + archive_state) lives in the server; this class is the pure
-    binning/replacement logic and is hermetically testable on its own.
+    Coordinates are a flat tuple whose length equals ``grid_shape``; the 2-D
+    form (pacing, composition) keeps working, so pre-entropy epochs are
+    unaffected. The archive is the selection pool ε-lexicase breeds from
+    (PLAN.md §1.2): ``incumbents()`` returns one deck per occupied cell.
+    Persistence (the C2 DB columns + archive_state) lives in the server; this
+    class is the pure binning/replacement logic and is hermetically testable
+    on its own.
     """
 
-    def __init__(self, grid_shape: tuple[int, int] = (10, 10)):
-        self.grid_shape = grid_shape
-        self.x_bounds: list[float] | None = None
-        self.y_bounds: list[float] | None = None
-        self.cells: dict[tuple[int, int], dict] = {}
+    def __init__(self, grid_shape: tuple[int, ...] = (10, 10)):
+        self.grid_shape = tuple(grid_shape)
+        self.n_dim = len(self.grid_shape)
+        self.bounds: list[list[float]] | None = None
+        self.cells: dict[tuple[int, ...], dict] = {}
 
-    def recalibrate(self, points: list[tuple[float, float]]) -> None:
-        """Recompute cell boundaries from the percentile spread of `points`
-        ((behavior_x, behavior_y) pairs), then re-bin the incumbents so none
-        are lost under the new edges."""
+    def recalibrate(self, points: list[tuple[float, ...]]) -> None:
+        """Recompute per-axis cell boundaries from the percentile spread of
+        `points` (tuples of per-axis descriptors), then re-bin the incumbents
+        so none are lost under the new edges."""
         if not points:
             return
-        xs = np.array([p[0] for p in points], dtype=float)
-        ys = np.array([p[1] for p in points], dtype=float)
-        gx, gy = self.grid_shape
-        self.x_bounds = np.percentile(xs, np.linspace(0, 100, gx + 1)).tolist()
-        self.y_bounds = np.percentile(ys, np.linspace(0, 100, gy + 1)).tolist()
+        self.bounds = [
+            np.percentile(np.array([p[d] for p in points], dtype=float),
+                          np.linspace(0, 100, self.grid_shape[d] + 1)).tolist()
+            for d in range(self.n_dim)
+        ]
         incumbents = list(self.cells.values())
         self.cells = {}
         for inc in incumbents:
             self._place(inc)
 
-    def locate_cell(self, bx: float, by: float) -> tuple[int, int] | None:
+    def locate_cell(self, *coords: float) -> tuple[int, ...] | None:
         """Grid coordinates of a descriptor under the current bounds; None
-        before the first calibration."""
-        if self.x_bounds is None or self.y_bounds is None:
+        before the first calibration or on a dimensionality mismatch."""
+        if self.bounds is None or len(coords) != self.n_dim:
             return None
-        cx = int(np.searchsorted(self.x_bounds, bx, side="right")) - 1
-        cy = int(np.searchsorted(self.y_bounds, by, side="right")) - 1
-        cx = max(0, min(self.grid_shape[0] - 1, cx))
-        cy = max(0, min(self.grid_shape[1] - 1, cy))
-        return (cx, cy)
+        cell = []
+        for d in range(self.n_dim):
+            c = int(np.searchsorted(self.bounds[d], coords[d], side="right")) - 1
+            cell.append(max(0, min(self.grid_shape[d] - 1, c)))
+        return tuple(cell)
 
-    def try_insert(self, name: str, F: float, bx: float, by: float,
+    def coords_from(self, stats: dict) -> tuple[float, ...] | None:
+        """This archive's descriptor tuple from a ``fitness_from_rows_detailed``
+        entry; None if any required axis is missing (e.g. unmeasured)."""
+        vals = (stats.get("behavior_x"), stats.get("behavior_y"),
+                stats.get("behavior_z"))[: self.n_dim]
+        if len(vals) < self.n_dim or any(v is None for v in vals):
+            return None
+        return tuple(vals)
+
+    def try_insert(self, name: str, F: float, *coords: float,
                    meta: dict | None = None) -> bool:
         """Place a candidate in its cell, replacing the incumbent only on a
         strictly higher F. Returns True if the cell changed; False before
-        calibration or when an equal/lower-F incumbent holds the cell."""
-        return self._place({"name": name, "F": F, "behavior_x": bx,
-                            "behavior_y": by, "meta": meta or {}})
+        calibration, on a dimensionality mismatch, or when an equal/lower-F
+        incumbent holds the cell."""
+        if len(coords) != self.n_dim:
+            return False
+        return self._place({"name": name, "F": F, "coords": tuple(coords),
+                            "meta": meta or {}})
 
     def _place(self, inc: dict) -> bool:
-        cell = self.locate_cell(inc["behavior_x"], inc["behavior_y"])
+        cell = self.locate_cell(*inc["coords"])
         if cell is None:
             return False
         cur = self.cells.get(cell)
@@ -1171,7 +1245,7 @@ class MESBArchive:
         return True
 
     def incumbents(self) -> list[dict]:
-        """One dict per occupied cell: {name, F, behavior_x, behavior_y, meta}."""
+        """One dict per occupied cell: {name, F, coords, meta}."""
         return list(self.cells.values())
 
     def __len__(self) -> int:

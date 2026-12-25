@@ -103,5 +103,55 @@ class FitnessFromRowsDetailedTest(unittest.TestCase):
         self.assertEqual(st["ghost"]["F"], 0.0)
 
 
+class ColorEntropyTest(unittest.TestCase):
+    """Shannon entropy (bits) of the colored mana-pip distribution — the
+    third MESB behaviour axis (colour spread: mono- -> multi-colour)."""
+
+    # Minimal card_meta: color_entropy reads only manaCost.
+    META = {
+        "Red": {"manaCost": "{R}"},
+        "Blue": {"manaCost": "{U}"},
+        "White": {"manaCost": "{W}"},
+        "Black": {"manaCost": "{B}"},
+        "Green": {"manaCost": "{G}"},
+        "Colorless": {"manaCost": "{4}"},
+        "Land": {"manaCost": ""},
+    }
+
+    def _h(self, counts):
+        return deck_ga.color_entropy(counts, self.META)
+
+    def test_mono_color_is_zero(self):
+        self.assertAlmostEqual(self._h({"Red": 20}), 0.0)
+
+    def test_balanced_two_color_is_one(self):
+        self.assertAlmostEqual(self._h({"Red": 10, "Blue": 10}), 1.0)
+
+    def test_balanced_three_color(self):
+        self.assertAlmostEqual(
+            self._h({"Red": 10, "Blue": 10, "White": 10}), float(np.log2(3)), places=6)
+
+    def test_balanced_five_color(self):
+        self.assertAlmostEqual(
+            self._h({"Red": 4, "Blue": 4, "White": 4, "Black": 4, "Green": 4}),
+            float(np.log2(5)), places=6)
+
+    def test_tiny_splash_is_small_not_a_full_step(self):
+        # 19 mono + 1 off-color: p=(0.95, 0.05) -> H ~= 0.29, well under 1.0.
+        h = self._h({"Red": 19, "Blue": 1})
+        self.assertGreater(h, 0.0)
+        self.assertLess(h, 0.5)
+
+    def test_weighted_by_copy_count(self):
+        # 2x red (1 pip each) + 1x blue -> p=(2/3, 1/3).
+        expected = -(2 / 3 * np.log2(2 / 3) + 1 / 3 * np.log2(1 / 3))
+        self.assertAlmostEqual(self._h({"Red": 2, "Blue": 1}), float(expected), places=6)
+
+    def test_colorless_land_and_empty_are_zero(self):
+        self.assertAlmostEqual(self._h({"Colorless": 20}), 0.0)
+        self.assertAlmostEqual(self._h({"Land": 20}), 0.0)
+        self.assertAlmostEqual(self._h({}), 0.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

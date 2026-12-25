@@ -64,17 +64,46 @@ class MESBArchiveTest(unittest.TestCase):
         a.try_insert("b", 0.6, 10.0, 10.0)
         a.recalibrate([(4, 4), (6, 6), (5, 5)])  # tight new range
         for inc in a.incumbents():
-            cell = a.locate_cell(inc["behavior_x"], inc["behavior_y"])
+            cell = a.locate_cell(*inc["coords"])
             self.assertEqual(a.cells[cell]["name"], inc["name"])
         self.assertLessEqual(len(a), 4)
 
     def test_sliding_boundaries_track_distribution(self):
         a = deck_ga.MESBArchive(grid_shape=(2, 2))
         a.recalibrate([(0, 0), (1, 1), (0.5, 0.5)])
-        low = sum(a.x_bounds) / len(a.x_bounds)
+        low = sum(a.bounds[0]) / len(a.bounds[0])
         a.recalibrate([(100, 100), (101, 101), (100.5, 100.5)])
-        high = sum(a.x_bounds) / len(a.x_bounds)
+        high = sum(a.bounds[0]) / len(a.bounds[0])
         self.assertGreater(high, low)
+
+    def test_3d_archive_bins_and_locates(self):
+        # Color-entropy epoch: a third axis (color spread) on top of pacing +
+        # composition. Coordinates are 3-tuples; cells key by (x, y, z).
+        a = deck_ga.MESBArchive(grid_shape=(2, 2, 2))
+        pts = [(0, 0, 0), (10, 10, 2.3), (5, 5, 1.0), (2, 8, 0.4), (8, 2, 1.8)]
+        a.recalibrate(pts)
+        self.assertEqual(a.n_dim, 3)
+        self.assertEqual(len(a.bounds), 3)
+        self.assertEqual(a.locate_cell(0.0, 0.0, 0.0), (0, 0, 0))
+        self.assertEqual(a.locate_cell(10.0, 10.0, 2.3), (1, 1, 1))
+        # A 2-D coordinate list is a dimensionality mismatch -> no cell.
+        self.assertIsNone(a.locate_cell(5.0, 5.0))
+        self.assertFalse(a.try_insert("x", 0.5, 5.0, 5.0))
+        # 3-D inserts land in the right cells; coords round-trip.
+        self.assertTrue(a.try_insert("mono", 0.4, 2.0, 8.0, 0.4))
+        self.assertTrue(a.try_insert("gold", 0.6, 8.0, 2.0, 1.8))
+        self.assertEqual({i["name"] for i in a.incumbents()}, {"mono", "gold"})
+        for inc in a.incumbents():
+            self.assertEqual(len(inc["coords"]), 3)
+        # coords_from reads behavior_x/y/z off a fitness stats entry.
+        self.assertEqual(
+            a.coords_from({"behavior_x": 2.0, "behavior_y": 8.0,
+                           "behavior_z": 0.4}),
+            (2.0, 8.0, 0.4))
+        # A missing z axis yields None for a 3-D archive.
+        self.assertIsNone(
+            a.coords_from({"behavior_x": 2.0, "behavior_y": 8.0,
+                           "behavior_z": None}))
 
     def test_simulated_generation_sequence_bounded(self):
         a = self._archive()
