@@ -12,7 +12,11 @@
     --orange: #db6d28; --red: #f85149; --gray: #30363d;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text);
+  /* The panel re-renders views in place on its 5s refresh; browser scroll
+     anchoring fights the manual scroll restore and makes the page jump to a
+     new y after every refresh. Anchoring off = scroll behaves. */
+  body { overflow-anchor: none;
+         margin: 0; background: var(--bg); color: var(--text);
          font: 14px/1.45 ui-monospace, "Cascadia Mono", "JetBrains Mono", Menlo, monospace; }
   header { display: flex; align-items: center; gap: 12px; padding: 10px 16px;
            background: var(--panel); border-bottom: 1px solid var(--border);
@@ -970,6 +974,12 @@ function renderLeaderboard() {
 }
 
 // ---------- epoch detail ----------
+// Last epoch payload + its id: a refresh whose data is byte-identical skips
+// the re-render entirely, so a paused/complete epoch's screen sits perfectly
+// still instead of flickering and re-jumping the scroll every 5 seconds.
+let EPOCH_CACHE_ID = null;
+let EPOCH_CACHE_JSON = null;
+
 async function openEpoch(id, keepDrawer) {
   const gen = ++NAV_GEN;
   // A refresh re-render must not touch the URL: with the candidate drawer or
@@ -982,17 +992,21 @@ async function openEpoch(id, keepDrawer) {
   VIEW = { kind: "epoch", id };
   renderSidebar();
   if (!keepDrawer) { closeDrawer(); _archZ = 0; }
-  // Preserve interactive state across a refresh re-render: scroll position
-  // and which <details> blocks are open.
+  // Interactive state (scroll + open <details>) is captured at the moment of
+  // the DOM swap — after the fetch — so a scroll the user makes mid-fetch is
+  // not stomped by a stale restore point.
   let savedScroll = -1, savedDetails = null;
-  if (keepDrawer && wasCurrent) {
-    savedScroll = window.scrollY;
-    savedDetails = new Set(Array.from(document.querySelectorAll("#main details[open]"), detailsKey));
-  }
   if (!wasCurrent) $("main").innerHTML = loadingCard(`epoch #${id}`);
   try {
     const d = await api(`/admin/api/epoch/${id}`);
     if (gen !== NAV_GEN) return;  // a newer navigation won — don't stomp it
+    const payload = JSON.stringify(d);
+    if (keepDrawer && wasCurrent && EPOCH_CACHE_ID === id && EPOCH_CACHE_JSON === payload) return;
+    EPOCH_CACHE_ID = id; EPOCH_CACHE_JSON = payload;
+    if (keepDrawer && wasCurrent) {
+      savedScroll = window.scrollY;
+      savedDetails = new Set(Array.from(document.querySelectorAll("#main details[open]"), detailsKey));
+    }
     const g = d.generations;
     const ri = d.run_info || {};
     $("main").innerHTML = `
@@ -1603,6 +1617,8 @@ function renderFavorites() {
 
 // ---------- user matches (on-demand deck vs deck) ----------
 let MATCHES = null;     // last /api/matches payload
+let MATCHES_JSON = null; // its JSON — the change-detection key for refreshes
+let MATCH_JSON = null;   // same, for the single-match detail view
 let MATCH_TIMER = null; // pending auto-refresh handle
 let NM_DECKS = [];      // uploaded decks (picker source)
 let NM_EPOCHS = [];     // epochs (picker source)
@@ -1640,6 +1656,7 @@ async function openMatches() {
   await loadMatches();
 }
 
+// Full render (open / after a submit): form + list shell, then fill the list.
 async function loadMatches() {
   const gen = ++NAV_GEN;
   $("main").innerHTML = loadingCard("matches");
@@ -1648,12 +1665,32 @@ async function loadMatches() {
       api("/api/matches"), api("/api/decks"), api("/api/epochs"),
     ]);
     if (gen !== NAV_GEN) return;
-    MATCHES = d.matches; NM_DECKS = decks.decks; NM_EPOCHS = epochs.epochs;
+    MATCHES = d.matches; MATCHES_JSON = JSON.stringify(d.matches);
+    NM_DECKS = decks.decks; NM_EPOCHS = epochs.epochs;
     renderMatches();
-    scheduleMatchRefresh(gen, loadMatches);
+    scheduleMatchRefresh(gen, refreshMatches);
   } catch (e) {
     if (gen === NAV_GEN) $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`;
   }
+}
+
+// In-place refresh: never touches the form (no lost focus / file inputs), and
+// when the payload is byte-identical it does not touch the DOM at all — the
+// list only re-renders when a game actually finished.
+async function refreshMatches() {
+  const gen = NAV_GEN;  // deliberate: an in-place update must not bump the gen
+  try {
+    const d = await api("/api/matches");
+    if (gen !== NAV_GEN) return;
+    const json = JSON.stringify(d.matches);
+    if (json !== MATCHES_JSON) {
+      MATCHES = d.matches; MATCHES_JSON = json;
+      const y = window.scrollY;
+      updateMatchList();
+      window.scrollTo(0, y);
+    }
+  } catch (e) { /* keep the last good render; try again next tick */ }
+  scheduleMatchRefresh(gen, refreshMatches);
 }
 
 function deckTotal(deck) {
@@ -1696,6 +1733,36 @@ function renderSidePicker(label, s) {
   </div>`;
 }
 
+function matchListHtml() {
+  const ms = MATCHES || [];
+  return ms.length ? `<table>
+        <tr><th></th><th>decks</th><th>progress</th><th>status</th><th>key</th><th>created</th></tr>
+        ${ms.map((m) => {
+          const fin = (m.done || 0) + (m.failed || 0);
+          return `<tr class="clickable" onclick="openMatch(${m.match_id})">
+            <td>#${m.match_id}</td>
+            <td><b>${esc(m.deck_a_name)}</b> <span class="muted">(${deckTotal(m.deck_a)})</span>
+                vs <b>${esc(m.deck_b_name)}</b> <span class="muted">(${deckTotal(m.deck_b)})</span></td>
+            <td><span class="bar"><div style="width:${m.total ? (fin / m.total * 100).toFixed(1) : 0}%"></div></span>
+                <span class="muted">${fin}/${m.total}</span>${m.failed ? ` <span class="err">${m.failed} failed</span>` : ""}</td>
+            <td><span class="badge ${esc(m.status)}">${esc(m.status)}</span></td>
+            <td>${esc(m.key_name || "server")}</td>
+            <td class="muted">${esc((m.created_at || "").replace("T", " ").slice(0, 16))}</td>
+          </tr>`; }).join("")}
+      </table>` : `<div class="muted">No matches yet — submit one above.</div>`;
+}
+
+// Fill (or refill) just the list container — the refresh path never rebuilds
+// the form card, so an in-progress upload / typing / selection survives.
+function updateMatchList() {
+  const box = $("matchlist");
+  if (!box) return;
+  const ms = MATCHES || [];
+  box.innerHTML = matchListHtml();
+  const h = $("matchcount");
+  if (h) h.textContent = `Matches (${ms.length})`;
+}
+
 function renderMatches() {
   const ms = MATCHES || [];
   $("main").innerHTML = `
@@ -1713,22 +1780,8 @@ function renderMatches() {
       </div>
     </div>
     <div class="card">
-      <h3>Matches (${ms.length})</h3>
-      ${ms.length ? `<table>
-        <tr><th></th><th>decks</th><th>progress</th><th>status</th><th>key</th><th>created</th></tr>
-        ${ms.map((m) => {
-          const fin = (m.done || 0) + (m.failed || 0);
-          return `<tr class="clickable" onclick="openMatch(${m.match_id})">
-            <td>#${m.match_id}</td>
-            <td><b>${esc(m.deck_a_name)}</b> <span class="muted">(${deckTotal(m.deck_a)})</span>
-                vs <b>${esc(m.deck_b_name)}</b> <span class="muted">(${deckTotal(m.deck_b)})</span></td>
-            <td><span class="bar"><div style="width:${m.total ? (fin / m.total * 100).toFixed(1) : 0}%"></div></span>
-                <span class="muted">${fin}/${m.total}</span>${m.failed ? ` <span class="err">${m.failed} failed</span>` : ""}</td>
-            <td><span class="badge ${esc(m.status)}">${esc(m.status)}</span></td>
-            <td>${esc(m.key_name || "server")}</td>
-            <td class="muted">${esc((m.created_at || "").replace("T", " ").slice(0, 16))}</td>
-          </tr>`; }).join("")}
-      </table>` : `<div class="muted">No matches yet — submit one above.</div>`}
+      <h3 id="matchcount">Matches (${ms.length})</h3>
+      <div id="matchlist">${matchListHtml()}</div>
     </div>`;
   wireMatchForm();
 }
@@ -1813,11 +1866,33 @@ async function loadMatch(id) {
   try {
     const d = await api(`/api/matches/${id}`);
     if (gen !== NAV_GEN) return;
+    MATCH_JSON = JSON.stringify(d.match);
     renderMatch(d.match);
-    scheduleMatchRefresh(gen, () => loadMatch(id));
+    scheduleMatchRefresh(gen, () => refreshMatch(id));
   } catch (e) {
     if (gen === NAV_GEN) $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`;
   }
+}
+
+// In-place refresh with change-detection: the DOM is only touched when a game
+// actually changed state, and only the two content containers are replaced —
+// scroll position survives, and an idle match causes zero DOM churn.
+async function refreshMatch(id) {
+  const gen = NAV_GEN;  // deliberate: an in-place update must not bump the gen
+  try {
+    const d = await api(`/api/matches/${id}`);
+    if (gen !== NAV_GEN) return;
+    const json = JSON.stringify(d.match);
+    if (json !== MATCH_JSON) {
+      MATCH_JSON = json;
+      const y = window.scrollY;
+      const head = $("matchhead"), games = $("matchgames");
+      if (head) head.innerHTML = matchHeadHtml(d.match);
+      if (games) games.innerHTML = matchGamesHtml(d.match);
+      window.scrollTo(0, y);
+    }
+  } catch (e) { /* keep the last good render; try again next tick */ }
+  scheduleMatchRefresh(gen, () => refreshMatch(id));
 }
 
 function deckListText(deck) {
@@ -1826,9 +1901,14 @@ function deckListText(deck) {
 }
 
 function renderMatch(m) {
-  const fin = (m.done || 0) + (m.failed || 0);
   $("main").innerHTML = `
-    <div class="card">
+    <div class="card" id="matchhead">${matchHeadHtml(m)}</div>
+    <div class="card" id="matchgames">${matchGamesHtml(m)}</div>`;
+}
+
+function matchHeadHtml(m) {
+  const fin = (m.done || 0) + (m.failed || 0);
+  return `
       <h3>Match #${m.match_id}
         <span class="badge ${esc(m.status)}">${esc(m.status)}</span>
         <span class="muted">· ${fin}/${m.total} games · agent ${esc(m.agent)} ·
@@ -1843,9 +1923,11 @@ function renderMatch(m) {
       <details style="margin-top:8px"><summary class="muted">decklists</summary>
         <div class="muted" style="margin-top:6px"><b>${esc(m.deck_a_name)}:</b> ${deckListText(m.deck_a)}</div>
         <div class="muted"><b>${esc(m.deck_b_name)}:</b> ${deckListText(m.deck_b)}</div>
-      </details>
-    </div>
-    <div class="card">
+      </details>`;
+}
+
+function matchGamesHtml(m) {
+  return `
       <h3>Games</h3>
       <table>
         <tr><th></th><th>state</th><th>winner</th><th>turns</th><th>seed</th><th>duration</th><th>worker</th></tr>
@@ -1862,8 +1944,7 @@ function renderMatch(m) {
             <td class="muted">${esc(g.client_id || "")}</td>
           </tr>`; }).join("")}
       </table>
-      <div style="margin-top:10px"><button onclick="openMatches()">▴ all matches</button></div>
-    </div>`;
+      <div style="margin-top:10px"><button onclick="openMatches()">▴ all matches</button></div>`;
 }
 
 async function cancelMatchUI(id) {
