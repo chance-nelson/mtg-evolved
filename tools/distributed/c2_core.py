@@ -178,6 +178,8 @@ class EpochConfig:
     fitness_lambda: float = 0.35       # consistency penalty (PLAN.md §3.2)
     size_penalty_k: float = 0.0        # deck-size pressure: F -= k*max(0, size-target); 0 = off
     size_penalty_target: int = 70      # deck size (cards, lands incl.) above which the penalty starts
+    min_games_per_gen: int = 0         # adaptive game floor (spec mode): breed extra candidates while
+                                       # a generation's projected games are below this; 0 = off
     lexicase_epsilon: float = 0.04     # ε-lexicase band (PLAN.md §1.2)
     archive_grid: list = field(default_factory=lambda: [10, 10])
     boundary_recalibrate_every: int = 1  # recalibrate MESB boundaries every K gens (PLAN.md §3.3)
@@ -210,6 +212,8 @@ class EpochConfig:
             raise C2Error("archive_grid must be a [x, y] or [x, y, z] pair")
         if self.boundary_recalibrate_every < 1:
             raise C2Error("boundary_recalibrate_every must be >= 1")
+        if self.min_games_per_gen < 0:
+            raise C2Error("min_games_per_gen must be >= 0")
         if self.funnel is not None:
             if not isinstance(self.funnel, dict):
                 raise C2Error("funnel must be a JSON object or null")
@@ -1812,6 +1816,45 @@ class C2State:
         self._finish_generation(epoch_id, gen, race_targets=enq, advance=False)
         self._spec_post_advance(epoch_id, gen, config)
 
+    def _spec_breed_topup(self, epoch_id: int, gen: int, config: EpochConfig,
+                          n: int, run_id: int) -> list[str]:
+        """Breed and persist up to `n` extra candidates for the current
+        generation — the adaptive game-floor top-up (see `_spec_stage1_gate`).
+
+        The batch is bred from the same archive the base generation used, with a
+        salted rng so its stream differs from the base batch's; names continue on
+        from the generation's existing candidate count and are returned so the
+        caller can queue their stage-1 games. Returns [] if the static gate
+        rejects every proposal (the caller then races what it has)."""
+        run_dir = Path(self.conn.execute(
+            "SELECT run_dir FROM runs WHERE run_id=?", (run_id,)).fetchone()[0])
+        cand_dir = run_dir / f"gen-{gen}" / "candidates"
+        cand_dir.mkdir(parents=True, exist_ok=True)
+        rng = random.Random((config.breeding_seed or config.seed) + gen * 1009 + 7919)
+        breed_cfg = replace(config, population=n)
+        population = self._population_new_pipeline(epoch_id, run_id, breed_cfg,
+                                                   gen - 1, gen, rng)
+        if not population:
+            return []
+        db = GARunDB(self.db_path)
+        try:
+            db.bind(run_id)
+            gen_id = db.conn.execute(
+                "SELECT gen_id FROM generations WHERE run_id=? AND idx=?",
+                (run_id, gen)).fetchone()[0]
+            existing = db.conn.execute(
+                "SELECT COUNT(*) FROM candidates WHERE gen_id=?", (gen_id,)).fetchone()[0]
+            names = [f"g{gen}_c{i:03d}" for i in range(existing, existing + len(population))]
+            for name, ind in zip(names, population):
+                deck_file = cand_dir / f"{name}.dck"
+                deck_ga.write_dck(deck_file, name, ind.deck.counts)
+                db.add_candidate(gen_id, name, ind.deck.counts, deck_file, lands=self.lands,
+                                 is_seed=ind.is_seed, parent_a=ind.parent_a,
+                                 parent_b=ind.parent_b, ops=ind.ops)
+        finally:
+            db.close()
+        return names
+
     def _spec_stage1_gate(self, epoch_id: int, gen: int, config: EpochConfig) -> None:
         """Stage 1 -> Stage 2 gate: keep candidates whose stage-1 Hoeffding UCB
         is not below their target cell's incumbent, then start incremental
@@ -1840,9 +1883,15 @@ class C2State:
         max_per_opp = max(1, int(profile["max_games"]) // a)
         empty_per_opp = max(1, int(profile["empty_cell_min_games"]) // a)
         ucb = float(profile["ucb"])
-        targets: dict[str, int] = {}
-        survivors: list[str] = []
+        # Re-entrant: a prior game-floor top-up wave may have left race state
+        # behind. Gate only the candidates not already in it (the new batch).
+        state = self._spec_meta_get(epoch_id, gen, "race")
+        targets: dict[str, int] = dict(state["targets"]) if state else {}
+        survivors: list[str] = list(state["active"]) if state else []
+        known = set(survivors)
         for name in names:
+            if name in known:
+                continue
             s = stats[name]
             coords = archive.coords_from(s)
             cell = archive.locate_cell(*coords) if coords is not None else None
@@ -1852,12 +1901,37 @@ class C2State:
                 continue  # culled on stage-1 noise vs the cell incumbent
             survivors.append(name)
             targets[name] = (empty_per_opp if inc is None else max_per_opp) * a
-        if not survivors:
+        if not survivors and state is None:
             self._settle_spec_generation(epoch_id, gen, config)
             return
-        self._spec_meta_put(epoch_id, gen, "race", {
-            "targets": targets, "active": survivors, "a": a,
-            "step_per_opp": step_per_opp, "s1_per_opp": s1_per_opp})
+        # Adaptive game floor (min_games_per_gen): while the survivors' projected
+        # total is short, breed an extra batch, persist it, and run it through this
+        # same stage-1 gate (re-entering via the "stage1" phase) until the floor is
+        # met or the small wave cap is hit.
+        floor = int(getattr(config, "min_games_per_gen", 0) or 0)
+        wave = int((state or {}).get("topup_wave", 0))
+        empty_target = empty_per_opp * a
+        if floor > 0 and wave < 3 and sum(targets.values()) < floor:
+            gap = floor - sum(targets.values())
+            new_names = self._spec_breed_topup(
+                epoch_id, gen, config, max(1, -(-gap // empty_target)), run_id)
+            if new_names:
+                opps = self._gauntlet_opponents(config, mgr)
+                per_opp = max(1, int(profile["stage1_games"]) // max(1, len(opps)))
+                self._enqueue_gauntlet_games(epoch_id, gen, new_names, config, opps,
+                                             stage=1, games_per_opp=per_opp)
+                merged = dict(state or {})
+                merged.update({"targets": targets, "active": survivors, "a": a,
+                               "step_per_opp": step_per_opp, "s1_per_opp": s1_per_opp,
+                               "topup_wave": wave + 1})
+                self._spec_meta_put(epoch_id, gen, "race", merged)
+                self._set_funnel_phase(epoch_id, gen, "stage1")
+                return
+        final = {"targets": targets, "active": survivors, "a": a,
+                 "step_per_opp": step_per_opp, "s1_per_opp": s1_per_opp}
+        if wave:
+            final["topup_wave"] = wave
+        self._spec_meta_put(epoch_id, gen, "race", final)
         opps = self._gauntlet_opponents(config, mgr)
         self._enqueue_gauntlet_games(epoch_id, gen, survivors, config, opps,
                                      stage=2, games_per_opp=step_per_opp,

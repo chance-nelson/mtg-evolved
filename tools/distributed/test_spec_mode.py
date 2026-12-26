@@ -296,6 +296,47 @@ class TestSpecTopK(SpecFixture):
             config.validate()
 
 
+class TestSpecGameFloor(SpecFixture):
+    """Adaptive game floor (min_games_per_gen): while a generation's projected
+    game total is below the floor, the stage-1 gate breeds extra candidates and
+    races them too.
+
+    SPEC has stage1_batch=2, max_games=12, empty_cell_min_games=8 and a 2-deck
+    gauntlet, so each gen-1 candidate's target is 12 (occupied cell) or 8
+    (empty cell): the base batch projects to at most 2*12 = 24 games."""
+
+    def test_floor_off_is_noop(self):
+        # Default min_games_per_gen=0 leaves behaviour unchanged: gen 1 races
+        # exactly stage1_batch candidates and records no top-up wave.
+        epoch_id = self.state.create_epoch(self.spec_config())["epoch_id"]
+        drain_epoch(self.state)
+        n = self._count("SELECT COUNT(DISTINCT candidate) FROM work_units "
+                        "WHERE epoch_id=? AND generation=1 AND stage IN (1,2)", epoch_id)
+        self.assertEqual(n, 2)
+        self.assertNotIn("topup_wave", self._meta(epoch_id, 1, "race"))
+
+    def test_floor_forces_topup(self):
+        # A floor of 25 is unreachable by the base batch (max 24 games), so the
+        # gate must breed extra candidates until the projection clears it.
+        epoch_id = self.state.create_epoch(
+            self.spec_config(min_games_per_gen=25))["epoch_id"]
+        drain_epoch(self.state)
+        status = self.state.conn.execute(
+            "SELECT status FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()[0]
+        self.assertEqual(status, "complete")
+        n = self._count("SELECT COUNT(DISTINCT candidate) FROM work_units "
+                        "WHERE epoch_id=? AND generation=1 AND stage IN (1,2)", epoch_id)
+        self.assertGreaterEqual(n, 3)  # base 2 + at least one top-up candidate
+        race = self._meta(epoch_id, 1, "race")
+        self.assertGreaterEqual(race.get("topup_wave", 0), 1)
+        self.assertGreaterEqual(sum(race["targets"].values()), 25)
+
+    def test_negative_floor_rejected(self):
+        from c2_core import C2Error
+        with self.assertRaises(C2Error):
+            self.spec_config(min_games_per_gen=-1).validate()
+
+
 class TestSpecHTTP(_ServerFixture, unittest.TestCase):
     """The live server accepts a spec epoch over POST and plans gen 0."""
 
