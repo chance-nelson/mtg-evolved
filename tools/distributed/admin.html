@@ -484,7 +484,7 @@ function mountArch3d() {
     });
     proj = model.pts.map((m) => {
       const q = arch3dProject(m.p, w, h);
-      q.r = Math.max(2, (4.5 + 5.5 * m.fn) * (1 + 0.28 * q.depth));
+      q.r = Math.max(2, (4.5 + 5.5 * m.fn) * (1 + 0.07 * q.depth));
       q.cell = m.cell;
       return q;
     }).sort((a, b) => a.depth - b.depth);
