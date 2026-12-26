@@ -27,6 +27,16 @@ Endpoints (all JSON):
   GET  /api/epochs      -> {epochs: [...]}
   GET  /api/epochs/<id> -> epoch status + queue counts
 
+  User-match endpoints (server token or api key — api keys may submit):
+  POST /api/decks           {name, dck|cards}     -> {deck}  (store a decklist)
+  GET  /api/decks                                   -> {decks: [...]}
+  GET  /api/epochs/<id>/decks                       -> {candidates: [...]}  (epoch picker source)
+  POST /api/matches         {games, deck_a, deck_b} -> {match}  (1..100 games;
+         each side {upload_id} | {epoch_id, candidate} | {name, cards})
+  GET  /api/matches                                   -> {matches: [...]}  (all keys)
+  GET  /api/matches/<id>                              -> {match + per-game record}
+  POST /api/matches/<id>/cancel                       -> {match}  (creator key or server token)
+
   Read-only panel data (server token or api key):
   GET  /admin/api/session                 -> {admin, credential, key_name}
   GET  /admin/api/overview               -> epochs + progress + clients + queue
@@ -78,7 +88,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import admin_api
-from c2_core import C2Error, C2State, EpochConfig
+from c2_core import C2Error, C2State, EpochConfig, parse_dck_text
 
 EPOCH_CONFIG_FIELDS = {
     f for f in EpochConfig.__dataclass_fields__
@@ -221,6 +231,24 @@ class Handler(BaseHTTPRequestHandler):
                         self._send(200, epoch)
                 self._guarded(_epoch)
                 return
+        if path == "/api/decks":
+            self._guarded(lambda: self._send(200, {"decks": self.state.list_decks()}))
+            return
+        if path == "/api/matches":
+            self._guarded(lambda: self._send(200, {"matches": self.state.list_matches()}))
+            return
+        if path.startswith("/api/matches/"):
+            ident = path.rsplit("/", 1)[1]
+            if ident.isdigit():
+                self._guarded(lambda mid=int(ident):
+                              self._send(200, {"match": self.state.match_detail(mid)}))
+                return
+        if path.startswith("/api/epochs/") and path.endswith("/decks"):
+            ident = path.split("/")[3]
+            if ident.isdigit():
+                self._guarded(lambda eid=int(ident):
+                              self._send(200, {"candidates": self.state.epoch_deck_list(eid)}))
+                return
         # -- admin panel ------------------------------------------------------
         if path == "/admin":
             try:
@@ -300,6 +328,12 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(self._handle_renew)
         elif path == "/api/results":
             self._guarded(self._handle_results)
+        elif path == "/api/decks":
+            self._guarded(self._handle_upload_deck)
+        elif path == "/api/matches":
+            self._guarded(self._handle_create_match)
+        elif path.startswith("/api/matches/") and path.endswith("/cancel"):
+            self._guarded(self._handle_cancel_match)
         elif path == "/api/epochs":
             self._guarded(self._handle_create_epoch, admin=True)
         elif path.startswith("/api/epochs/") and path.endswith("/stop"):
@@ -374,6 +408,34 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 rejected.append({"game_id": entry["game_id"], "reason": outcome["reason"]})
         self._send(200, {"accepted": accepted, "rejected": rejected})
+
+    def _handle_upload_deck(self):
+        body = self._read_json()
+        if "dck" in body:
+            if not isinstance(body["dck"], str):
+                raise C2Error("'dck' must be the .dck file's text")
+            cards = parse_dck_text(body["dck"])
+        elif "cards" in body:
+            cards = body["cards"]
+        else:
+            raise C2Error("provide 'dck' (.dck text) or a 'cards' {name: count} map")
+        key_id = self.auth_key["key_id"] if self.auth_key else None
+        self._send(200, {"deck": self.state.upload_deck(key_id, body.get("name"), cards)})
+
+    def _handle_create_match(self):
+        body = self._read_json()
+        key_id = self.auth_key["key_id"] if self.auth_key else None
+        match = self.state.create_match(key_id, body.get("deck_a"),
+                                        body.get("deck_b"), body.get("games"))
+        self._send(200, {"match": match})
+
+    def _handle_cancel_match(self):
+        ident = self.path.split("?")[0].rstrip("/").split("/")[3]
+        if not ident.isdigit():
+            raise C2Error("bad match id", 404)
+        key_id = self.auth_key["key_id"] if self.auth_key else None
+        match = self.state.cancel_match(int(ident), key_id, self.is_admin)
+        self._send(200, {"match": match})
 
     def _handle_create_epoch(self):
         body = self._read_json()

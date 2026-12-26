@@ -136,12 +136,110 @@ CREATE TABLE IF NOT EXISTS key_client_stats (
   games_failed INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (key_id, client_id)
 );
+
+-- v7 (user matches): on-demand deck-vs-deck series. user_decks holds
+-- uploaded/submitted decklists; user_matches one submitted series; match_games
+-- mirrors work_units' lease/result columns minus the epoch foreign key, so
+-- the same worker protocol leases and submits them unchanged.
+CREATE TABLE IF NOT EXISTS user_decks (
+  deck_id     INTEGER PRIMARY KEY AUTOINCREMENT,
+  key_id      INTEGER REFERENCES api_keys(key_id),
+  name        TEXT NOT NULL,
+  cards_json  TEXT NOT NULL,
+  total_cards INTEGER NOT NULL,
+  created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS user_matches (
+  match_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+  key_id      INTEGER REFERENCES api_keys(key_id),
+  deck_a_name TEXT NOT NULL,
+  deck_a_json TEXT NOT NULL,
+  deck_b_name TEXT NOT NULL,
+  deck_b_json TEXT NOT NULL,
+  games       INTEGER NOT NULL,
+  agent       TEXT NOT NULL,
+  max_turns   INTEGER NOT NULL,
+  timeout_sec INTEGER NOT NULL,
+  cancelled_at TEXT,
+  created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS match_games (
+  game_id       TEXT PRIMARY KEY,
+  match_id      INTEGER NOT NULL REFERENCES user_matches(match_id),
+  game_index    INTEGER NOT NULL,
+  candidate     TEXT NOT NULL,
+  opp_name      TEXT NOT NULL,
+  seed          INTEGER NOT NULL,
+  deck_a_json   TEXT NOT NULL,
+  deck_b_json   TEXT NOT NULL,
+  agent         TEXT NOT NULL,
+  max_turns     INTEGER NOT NULL,
+  timeout_sec   INTEGER NOT NULL,
+  state         TEXT NOT NULL DEFAULT 'pending',
+                    -- pending|assigned|done|failed (same vocabulary as work_units)
+  client_id     TEXT,
+  lease_until   REAL,
+  attempts      INTEGER NOT NULL DEFAULT 0,
+  created_at    TEXT NOT NULL,
+  assigned_at   TEXT,
+  completed_at  TEXT,
+  row_text      TEXT,
+  metadata_json TEXT,
+  error         TEXT,
+  key_id        INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_mg_state ON match_games(state, game_id);
+CREATE INDEX IF NOT EXISTS idx_mg_match ON match_games(match_id, state);
 """
 
 #: Game seeds follow the engine's vs-pool pairing (MatchSeriesConfig.poolSeedFor),
 #: so a distributed run pairs candidates exactly like a local one.
 def pool_seed_for(base: int, pool_index: int, game: int) -> int:
     return base * 131 + pool_index * 7919 + game * 17 + 3
+
+
+#: On-demand user matches (deck-vs-deck, submitted via the API): caps and
+#: defaults. Both seats are played by the fleet's production agent.
+MAX_MATCH_GAMES = 100           # games per user-submitted match
+MAX_ACTIVE_MATCHES_PER_KEY = 5  # open (queued/running) matches one key may hold
+MATCH_DECK_MAX_CARDS = 200      # sanity cap on a submitted decklist
+MATCH_AGENT = "production-candidate"
+MATCH_MAX_TURNS = 50
+MATCH_TIMEOUT_SEC = 900
+
+
+def parse_dck_text(text: str) -> dict[str, int]:
+    """Parse uploaded .dck decklist text into {card name: count}.
+
+    Only the [Main] section counts (the sideboard is ignored, matching
+    `deck_ga.read_dck`); [metadata] lines like `Name=...` are skipped. Raises
+    C2Error on malformed input or an empty main deck."""
+    cards: dict[str, int] = {}
+    section = None
+    for raw in (text or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().lower()
+            continue
+        if section not in (None, "main"):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            raise C2Error(f"bad decklist line: {line!r}")
+        try:
+            count = int(parts[0])
+        except ValueError:
+            raise C2Error(f"bad decklist line: {line!r}")
+        if count <= 0:
+            raise C2Error(f"card count must be positive: {line!r}")
+        cards[parts[1].strip()] = cards.get(parts[1].strip(), 0) + count
+    if not cards:
+        raise C2Error("decklist has no [Main] cards")
+    return cards
 
 
 class C2Error(Exception):
@@ -361,6 +459,9 @@ class C2State:
         nicknames and favorites, powering the panel's rename/star controls
         and the favorites view. Additive; un-annotated candidates simply
         have no row.
+        v7 (user matches): user_decks / user_matches / match_games tables
+        (in OPERATIONAL_SCHEMA, so CREATE TABLE IF NOT EXISTS covers the
+        upgrade). Additive; the epoch pipeline never reads them.
         """
         wu_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(work_units)")}
         if "stage" not in wu_cols:
@@ -875,35 +976,42 @@ class C2State:
 
     # -- queue ------------------------------------------------------------------
 
+    def _release_expired_in(self, table: str, id_col: str, now: float) -> int:
+        """Expiry handling for one lease table (work_units or match_games).
+        Caller holds the lock."""
+        expired = self.conn.execute(
+            f"""SELECT {id_col}, attempts, client_id, key_id FROM {table}
+               WHERE state='assigned' AND lease_until IS NOT NULL AND lease_until < ?""",
+            (now,),
+        ).fetchall()
+        for ident, attempts, expired_client, expired_key in expired:
+            if attempts >= self.MAX_ATTEMPTS:
+                self.conn.execute(
+                    f"UPDATE {table} SET state='failed', error=?, "
+                    f"client_id=NULL, lease_until=NULL WHERE {id_col}=?",
+                    (f"lease expired after {attempts} attempts", ident),
+                )
+                if expired_key is not None and expired_client is not None:
+                    self._bump_key_stat(expired_key, expired_client,
+                                        "games_failed")
+            else:
+                self.conn.execute(
+                    f"""UPDATE {table} SET state='pending', client_id=NULL, lease_until=NULL,
+                       assigned_at=NULL WHERE {id_col}=?""",
+                    (ident,),
+                )
+        return len(expired)
+
     def release_expired_leases(self, now: float | None = None) -> int:
         """Assigned units whose lease ran out go back to the queue — or fail after
-        MAX_ATTEMPTS. Returns the number of units touched."""
+        MAX_ATTEMPTS. Returns the number of units touched (epoch + match)."""
         now = now if now is not None else time.time()
         with self._lock:
-            expired = self.conn.execute(
-                """SELECT work_id, attempts, client_id, key_id FROM work_units
-                   WHERE state='assigned' AND lease_until IS NOT NULL AND lease_until < ?""",
-                (now,),
-            ).fetchall()
-            for work_id, attempts, expired_client, expired_key in expired:
-                if attempts >= self.MAX_ATTEMPTS:
-                    self.conn.execute(
-                        "UPDATE work_units SET state='failed', error=?, "
-                        "client_id=NULL, lease_until=NULL WHERE work_id=?",
-                        (f"lease expired after {attempts} attempts", work_id),
-                    )
-                    if expired_key is not None and expired_client is not None:
-                        self._bump_key_stat(expired_key, expired_client,
-                                            "games_failed")
-                else:
-                    self.conn.execute(
-                        """UPDATE work_units SET state='pending', client_id=NULL, lease_until=NULL,
-                           assigned_at=NULL WHERE work_id=?""",
-                        (work_id,),
-                    )
-            if expired:
+            n = self._release_expired_in("work_units", "work_id", now)
+            n += self._release_expired_in("match_games", "game_id", now)
+            if n:
                 self.conn.commit()
-        return len(expired)
+        return n
 
     def assign_work(self, client_id: str, capacity: int,
                     key_id: int | None = None) -> list[dict]:
@@ -914,15 +1022,38 @@ class C2State:
         """
         with self._lock:
             self.release_expired_leases()
+            out: list[dict] = []
+            now = time.time()
+            lease_until = now + self.LEASE_SEC
+            now_iso = deck_ga_db._now()
+            # On-demand user matches lease ahead of epoch units, so a submitted
+            # series starts playing without waiting for the evolution backlog.
+            mrows = self.conn.execute(
+                """SELECT game_id, match_id, game_index, candidate, opp_name, seed,
+                          deck_a_json, deck_b_json, agent, max_turns, timeout_sec
+                   FROM match_games WHERE state='pending'
+                   ORDER BY match_id, game_index LIMIT ?""",
+                (capacity,),
+            ).fetchall()
+            for r in mrows:
+                self.conn.execute(
+                    """UPDATE match_games SET state='assigned', client_id=?, lease_until=?,
+                       assigned_at=?, attempts=attempts+1, key_id=? WHERE game_id=?""",
+                    (client_id, lease_until, now_iso, key_id, r[0]),
+                )
+                out.append({
+                    "game_id": r[0], "epoch_id": None, "generation": None,
+                    "candidate": r[3], "opponent": r[4], "seed": r[5],
+                    "deck_a": json.loads(r[6]), "deck_b": json.loads(r[7]),
+                    "agent": r[8], "max_turns": r[9], "timeout_sec": r[10],
+                    "lease_sec": self.LEASE_SEC,
+                })
             rows = self.conn.execute(
                 """SELECT work_id, game_id, epoch_id, generation, candidate, opp_name, seed,
                           deck_a_json, deck_b_json, agent, max_turns, timeout_sec
                    FROM work_units WHERE state='pending' ORDER BY work_id LIMIT ?""",
-                (capacity,),
+                (capacity - len(mrows),),
             ).fetchall()
-            now = time.time()
-            lease_until = now + self.LEASE_SEC
-            now_iso = deck_ga_db._now()
             for r in rows:
                 self.conn.execute(
                     """UPDATE work_units SET state='assigned', client_id=?, lease_until=?,
@@ -930,7 +1061,7 @@ class C2State:
                     (client_id, lease_until, now_iso, key_id, r[0]),
                 )
             self.conn.commit()
-        return [
+        return out + [
             {
                 "game_id": r[1], "epoch_id": r[2], "generation": r[3],
                 "candidate": r[4], "opponent": r[5], "seed": r[6],
@@ -948,12 +1079,13 @@ class C2State:
         renewed = 0
         with self._lock:
             for game_id in game_ids:
-                cur = self.conn.execute(
-                    "UPDATE work_units SET lease_until=? WHERE game_id=? AND client_id=? "
-                    "AND state='assigned'",
-                    (lease_until, game_id, client_id),
-                )
-                renewed += cur.rowcount
+                for table, id_col in (("work_units", "game_id"), ("match_games", "game_id")):
+                    cur = self.conn.execute(
+                        f"UPDATE {table} SET lease_until=? WHERE {id_col}=? AND client_id=? "
+                        "AND state='assigned'",
+                        (lease_until, game_id, client_id),
+                    )
+                    renewed += cur.rowcount
             self.conn.commit()
         return renewed
 
@@ -969,9 +1101,22 @@ class C2State:
                 "SELECT work_id, epoch_id, state, candidate, opp_name, seed, key_id "
                 "FROM work_units WHERE game_id=?", (game_id,),
             ).fetchone()
+            table, id_val = "work_units", None
+            epoch_id = None
             if unit is None:
-                raise C2Error(f"unknown game_id {game_id!r}", 404)
+                # User-match games live in match_games (no epoch machinery).
+                munit = self.conn.execute(
+                    "SELECT game_id, state, candidate, opp_name, seed, key_id "
+                    "FROM match_games WHERE game_id=?", (game_id,),
+                ).fetchone()
+                if munit is None:
+                    raise C2Error(f"unknown game_id {game_id!r}", 404)
+                table, id_val = "match_games", munit[0]
+                unit = (munit[0], None, munit[1], munit[2], munit[3], munit[4], munit[5])
+            id_col = "work_id" if table == "work_units" else "game_id"
             work_id, epoch_id, state, candidate, opp_name, seed, unit_key_id = unit
+            if table == "work_units":
+                id_val = work_id
             if state == "done":
                 return {"accepted": False, "reason": "already submitted"}
             parsed = deck_ga_db.parse_result_row(row)
@@ -986,9 +1131,9 @@ class C2State:
                     422,
                 )
             self.conn.execute(
-                """UPDATE work_units SET state='done', completed_at=?, row_text=?,
-                   metadata_json=?, client_id=?, error=NULL WHERE work_id=?""",
-                (deck_ga_db._now(), row, json.dumps(metadata), client_id, work_id),
+                f"""UPDATE {table} SET state='done', completed_at=?, row_text=?,
+                   metadata_json=?, client_id=?, error=NULL WHERE {id_col}=?""",
+                (deck_ga_db._now(), row, json.dumps(metadata), client_id, id_val),
             )
             if unit_key_id is not None:
                 # Attribute the finished game to the key that leased the unit.
@@ -996,8 +1141,9 @@ class C2State:
             self.conn.commit()
             if isinstance(stream, str) and stream:
                 self._store_stream(game_id, stream)
-            self._ingest_game(epoch_id, row)
-            self.check_generations(epoch_id)
+            if epoch_id is not None:
+                self._ingest_game(epoch_id, row)
+                self.check_generations(epoch_id)
         return {"accepted": True, "reason": "ok"}
 
     def _ingest_game(self, epoch_id: int, row: str) -> None:
@@ -1036,9 +1182,12 @@ class C2State:
         if not _GAME_ID_RE.fullmatch(game_id or ""):
             return False
         with self._lock:
-            return self.conn.execute(
-                "SELECT 1 FROM work_units WHERE game_id=?", (game_id,),
-            ).fetchone() is not None
+            for table in ("work_units", "match_games"):
+                if self.conn.execute(
+                    f"SELECT 1 FROM {table} WHERE game_id=?", (game_id,),
+                ).fetchone() is not None:
+                    return True
+        return False
 
     def game_stream_file(self, game_id: str) -> Path | None:
         """Path to a game's stored jsonl action stream, or None if not stored.
@@ -2347,9 +2496,274 @@ class C2State:
                 advanced.append(epoch_id)
         return {"released": released, "advanced": advanced}
 
+    # -- user matches (on-demand deck-vs-deck series) --------------------------
+
+    def _validate_deck_cards(self, cards) -> dict[str, int]:
+        """Sanity-check a submitted {name: count} decklist. Card names are
+        checked against the implemented set when the server has one configured
+        (it is loaded lazily and cached); without one, name validation is
+        skipped and the engine rejects bad cards at play time."""
+        if not isinstance(cards, dict) or not cards:
+            raise C2Error("deck cards must be a non-empty {name: count} map")
+        total = 0
+        for name, count in cards.items():
+            if not isinstance(name, str) or not name.strip():
+                raise C2Error("card names must be non-empty strings")
+            if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+                raise C2Error(f"card count for {name!r} must be a positive integer")
+            total += count
+        if total > MATCH_DECK_MAX_CARDS:
+            raise C2Error(f"deck exceeds the {MATCH_DECK_MAX_CARDS}-card sanity cap")
+        try:
+            implemented = self.implemented
+        except Exception:
+            return cards  # no engine/card-list configured: skip name validation
+        unknown = sorted(n for n in cards if n not in implemented)
+        if unknown:
+            shown = ", ".join(unknown[:5]) + (" ..." if len(unknown) > 5 else "")
+            raise C2Error(f"unimplemented cards: {shown}")
+        return cards
+
+    def upload_deck(self, key_id: int | None, name, cards) -> dict:
+        """Store a submitted decklist (inline cards or parsed .dck text) for
+        reuse as a match side. Returns the stored deck row."""
+        if not isinstance(name, str) or not name.strip():
+            raise C2Error("deck name is required")
+        name = name.strip()[:120]
+        self._validate_deck_cards(cards)
+        total = sum(cards.values())
+        with self._lock:
+            cur = self.conn.execute(
+                """INSERT INTO user_decks(key_id, name, cards_json, total_cards, created_at)
+                   VALUES(?,?,?,?,?)""",
+                (key_id, name, json.dumps(cards), total, deck_ga_db._now()),
+            )
+            self.conn.commit()
+            return self._deck_dict(self.conn.execute(
+                "SELECT deck_id, key_id, name, cards_json, total_cards, created_at"
+                " FROM user_decks WHERE deck_id=?", (cur.lastrowid,)).fetchone())
+
+    @staticmethod
+    def _deck_dict(row) -> dict:
+        d = dict(zip(("deck_id", "key_id", "name", "cards_json",
+                      "total_cards", "created_at"), row))
+        d["cards"] = json.loads(d.pop("cards_json"))
+        return d
+
+    def list_decks(self) -> list[dict]:
+        rows = self.conn.execute(
+            """SELECT d.deck_id, d.key_id, d.name, d.cards_json, d.total_cards,
+                      d.created_at, k.name
+               FROM user_decks d LEFT JOIN api_keys k ON k.key_id = d.key_id
+               ORDER BY d.deck_id DESC LIMIT 200""").fetchall()
+        out = []
+        for r in rows:
+            d = self._deck_dict(r[:6])
+            d["key_name"] = r[6]
+            out.append(d)
+        return out
+
+    def epoch_deck_list(self, epoch_id: int) -> list[dict]:
+        """Every candidate of an epoch (newest generation first) — the picker
+        source for 'race a deck from one of our epochs'."""
+        run = self.conn.execute(
+            "SELECT run_id FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()
+        if run is None:
+            raise C2Error(f"no such epoch {epoch_id}", 404)
+        rows = self.conn.execute(
+            """SELECT c.name, g.idx, c.total_cards, c.lands, c.fitness_F, c.is_gen_best
+               FROM candidates c JOIN generations g ON g.gen_id = c.gen_id
+               WHERE g.run_id = ?
+               ORDER BY g.idx DESC, c.name LIMIT 2000""", (run[0],)).fetchall()
+        return [{"name": r[0], "generation": r[1], "total_cards": r[2],
+                 "lands": r[3], "fitness_F": r[4], "is_gen_best": bool(r[5])}
+                for r in rows]
+
+    def _resolve_match_deck(self, ref, side: str) -> tuple[str, dict]:
+        """One side of a match from any of the three reference forms:
+        {"upload_id": n} | {"epoch_id": n, "candidate": name} |
+        {"name": str, "cards": {name: count}}."""
+        if not isinstance(ref, dict):
+            raise C2Error(f"{side} must be an object "
+                          "(upload_id | epoch_id+candidate | name+cards)")
+        if "upload_id" in ref:
+            row = self.conn.execute(
+                "SELECT name, cards_json FROM user_decks WHERE deck_id=?",
+                (ref.get("upload_id"),)).fetchone()
+            if row is None:
+                raise C2Error(f"no such uploaded deck {ref.get('upload_id')!r}", 404)
+            return row[0], json.loads(row[1])
+        if "epoch_id" in ref and "candidate" in ref:
+            cand = self.conn.execute(
+                """SELECT c.cand_id FROM candidates c
+                   JOIN generations g ON g.gen_id = c.gen_id
+                   WHERE g.run_id = (SELECT run_id FROM epochs WHERE epoch_id = ?)
+                     AND c.name = ?""", (ref.get("epoch_id"), ref.get("candidate"))).fetchone()
+            if cand is None:
+                raise C2Error(f"epoch {ref.get('epoch_id')} has no candidate "
+                              f"{ref.get('candidate')!r}", 404)
+            cards = dict(self.conn.execute(
+                "SELECT card_name, count FROM cards WHERE cand_id=?", (cand[0],)).fetchall())
+            return str(ref["candidate"]), cards
+        if "name" in ref and "cards" in ref:
+            self._validate_deck_cards(ref.get("cards"))
+            return str(ref["name"])[:120], dict(ref["cards"])
+        raise C2Error(f"{side} must be one of: {{upload_id}} | "
+                      "{{epoch_id, candidate}} | {{name, cards}}")
+
+    def create_match(self, key_id: int | None, deck_a_ref, deck_b_ref, games) -> dict:
+        """Queue an on-demand deck-vs-deck series (1..MAX_MATCH_GAMES games).
+
+        Games land in match_games with the same lease/result vocabulary the
+        workers already speak; assign_work leases match units ahead of epoch
+        units so the series feels immediate. Seats mirror on odd game indices
+        and seeds follow pool_seed_for, exactly like the epoch races."""
+        if isinstance(games, bool) or not isinstance(games, int) \
+                or not (1 <= games <= MAX_MATCH_GAMES):
+            raise C2Error(f"games must be an integer 1..{MAX_MATCH_GAMES}")
+        name_a, cards_a = self._resolve_match_deck(deck_a_ref, "deck_a")
+        name_b, cards_b = self._resolve_match_deck(deck_b_ref, "deck_b")
+        deck_a = {"name": name_a, "cards": cards_a}
+        deck_b = {"name": name_b, "cards": cards_b}
+        with self._lock:
+            if key_id is not None:
+                active = self.conn.execute(
+                    """SELECT COUNT(*) FROM user_matches m
+                       WHERE m.key_id = ? AND m.cancelled_at IS NULL
+                         AND EXISTS (SELECT 1 FROM match_games g
+                                     WHERE g.match_id = m.match_id
+                                       AND g.state IN ('pending','assigned'))""",
+                    (key_id,)).fetchone()[0]
+                if active >= MAX_ACTIVE_MATCHES_PER_KEY:
+                    raise C2Error(f"this key already holds {active} open matches "
+                                  f"(cap {MAX_ACTIVE_MATCHES_PER_KEY})")
+            now = deck_ga_db._now()
+            cur = self.conn.execute(
+                """INSERT INTO user_matches(key_id, deck_a_name, deck_a_json,
+                      deck_b_name, deck_b_json, games, agent, max_turns,
+                      timeout_sec, created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                (key_id, name_a, json.dumps(deck_a), name_b, json.dumps(deck_b),
+                 games, MATCH_AGENT, MATCH_MAX_TURNS, MATCH_TIMEOUT_SEC, now),
+            )
+            match_id = cur.lastrowid
+            for i in range(games):
+                seat_a = deck_a if i % 2 == 0 else deck_b
+                seat_b = deck_b if i % 2 == 0 else deck_a
+                self.conn.execute(
+                    """INSERT INTO match_games(game_id, match_id, game_index,
+                          candidate, opp_name, seed, deck_a_json, deck_b_json,
+                          agent, max_turns, timeout_sec, created_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (f"m{match_id}-g{i}", match_id, i, name_a, name_b,
+                     pool_seed_for(match_id, 0, i),
+                     json.dumps(seat_a), json.dumps(seat_b),
+                     MATCH_AGENT, MATCH_MAX_TURNS, MATCH_TIMEOUT_SEC, now),
+                )
+            self.conn.commit()
+        return self.match_detail(match_id)
+
+    _MATCH_COLS = ("match_id, key_id, deck_a_name, deck_a_json, deck_b_name,"
+                   " deck_b_json, games, agent, max_turns, timeout_sec,"
+                   " cancelled_at, created_at")
+
+    def _match_status(self, m: dict) -> str:
+        if m["cancelled_at"]:
+            return "cancelled"
+        total = m.get("total", 0)
+        if total and m.get("done", 0) + m.get("failed", 0) >= total:
+            return "complete"
+        if m.get("assigned", 0):
+            return "running"
+        return "queued"
+
+    def list_matches(self) -> list[dict]:
+        rows = self.conn.execute(
+            f"""SELECT m.{self._MATCH_COLS.replace(', ', ', m.')}, k.name,
+                      COALESCE(SUM(g.state='done'), 0), COALESCE(SUM(g.state='failed'), 0),
+                      COALESCE(SUM(g.state='assigned'), 0), COALESCE(SUM(g.state='pending'), 0),
+                      COUNT(g.game_id)
+               FROM user_matches m
+               LEFT JOIN match_games g ON g.match_id = m.match_id
+               LEFT JOIN api_keys k ON k.key_id = m.key_id
+               GROUP BY m.match_id ORDER BY m.match_id DESC LIMIT 200""").fetchall()
+        # COALESCE keeps a fully-cancelled match (all games deleted) at zeros
+        # instead of NULL sums.
+        out = []
+        for r in rows:
+            m = dict(zip((*self._MATCH_COLS.split(", "), "key_name", "done",
+                          "failed", "assigned", "pending", "total"), r))
+            m["deck_a"] = json.loads(m.pop("deck_a_json"))
+            m["deck_b"] = json.loads(m.pop("deck_b_json"))
+            m["status"] = self._match_status(m)
+            out.append(m)
+        return out
+
+    def match_detail(self, match_id: int) -> dict:
+        row = self.conn.execute(
+            f"SELECT m.{self._MATCH_COLS.replace(', ', ', m.')}, k.name"
+            " FROM user_matches m"
+            " LEFT JOIN api_keys k ON k.key_id = m.key_id"
+            " WHERE m.match_id=?", (match_id,)).fetchone()
+        if row is None:
+            raise C2Error(f"no such match {match_id}", 404)
+        m = dict(zip((*self._MATCH_COLS.split(", "), "key_name"), row))
+        m["deck_a"] = json.loads(m.pop("deck_a_json"))
+        m["deck_b"] = json.loads(m.pop("deck_b_json"))
+        grows = self.conn.execute(
+            """SELECT game_id, game_index, seed, state, client_id, completed_at,
+                      error, row_text
+               FROM match_games WHERE match_id=? ORDER BY game_index""",
+            (match_id,)).fetchall()
+        games = []
+        for gid, idx, seed, state, client, completed, error, row_text in grows:
+            g = {"game_id": gid, "game_index": idx, "seed": seed, "state": state,
+                 "client_id": client, "completed_at": completed, "error": error,
+                 "result": None}
+            if row_text:
+                parsed = deck_ga_db.parse_result_row(row_text)
+                if parsed:
+                    g["result"] = parsed
+            games.append(g)
+        counts = {"done": 0, "failed": 0, "assigned": 0, "pending": 0}
+        for g in games:
+            if g["state"] in counts:
+                counts[g["state"]] += 1
+        m.update(counts, total=len(games))
+        m["status"] = self._match_status(m)
+        m["games"] = games
+        return m
+
+    def cancel_match(self, match_id: int, key_id: int | None,
+                     is_admin: bool = False) -> dict:
+        """Cancel a match: pending units are dropped, in-flight (assigned)
+        games finish and still count. Creators or the server token only."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT key_id, cancelled_at FROM user_matches WHERE match_id=?",
+                (match_id,)).fetchone()
+            if row is None:
+                raise C2Error(f"no such match {match_id}", 404)
+            if not is_admin and row[0] != key_id:
+                raise C2Error("only the creating key (or the server token) "
+                              "can cancel this match", 403)
+            if not row[1]:
+                self.conn.execute(
+                    "UPDATE user_matches SET cancelled_at=? WHERE match_id=?",
+                    (deck_ga_db._now(), match_id),
+                )
+                self.conn.execute(
+                    "DELETE FROM match_games WHERE match_id=? AND state='pending'",
+                    (match_id,),
+                )
+                self.conn.commit()
+        return self.match_detail(match_id)
+
     def queue_summary(self) -> dict:
         counts = dict(self.conn.execute(
             "SELECT state, COUNT(*) FROM work_units GROUP BY state").fetchall())
+        mcounts = dict(self.conn.execute(
+            "SELECT state, COUNT(*) FROM match_games GROUP BY state").fetchall())
         # last_heartbeat is an ISO-8601 Z string — compare against one (a
         # float cutoff compares TEXT > REAL and never ages anyone out).
         cutoff = (datetime.now(timezone.utc)
@@ -2364,6 +2778,8 @@ class C2State:
             "assigned": counts.get("assigned", 0),
             "done": counts.get("done", 0),
             "failed": counts.get("failed", 0),
+            "matches_pending": mcounts.get("pending", 0),
+            "matches_assigned": mcounts.get("assigned", 0),
             "live_clients": clients,
         }
 

@@ -57,6 +57,13 @@
   .badge.running { color: var(--accent); border-color: var(--accent); }
   .badge.complete { color: var(--green); border-color: var(--green); }
   .badge.failed, .badge.stopped { color: var(--red); border-color: var(--red); }
+  .badge.queued { color: var(--muted); }
+  .badge.cancelled { color: var(--muted); }
+  .badge.pending { color: var(--muted); }
+  .badge.done { color: var(--green); border-color: var(--green); }
+  .badge.assigned { color: var(--accent); border-color: var(--accent); }
+  .nmside { display: inline-block; vertical-align: top; width: 48%; margin-right: 2%; }
+  .nmside select, .nmside input[type=text] { width: 100%; margin-top: 4px; }
   .bar { background: var(--gray); border-radius: 4px; height: 8px; width: 130px;
          display: inline-block; vertical-align: middle; overflow: hidden; }
   .bar > div { height: 100%; background: var(--accent); }
@@ -240,6 +247,8 @@
     <div id="queuestats" class="muted">—</div>
     <h2>Decks</h2>
     <div class="sideitem" id="favnavitem" onclick="openFavorites()">★ Favorites</div>
+    <h2>Matches</h2>
+    <div class="sideitem" id="matchnavitem" onclick="openMatches()">⚔ Deck vs Deck</div>
     <div id="keyssection" style="display:none">
       <h2>API keys</h2>
       <div class="sideitem" id="keysnavitem" onclick="openKeys()">Manage keys</div>
@@ -688,7 +697,10 @@ function renderSidebar() {
     <span class="chip static">pending ${q.pending ?? 0}</span>
     <span class="chip static">assigned ${q.assigned ?? 0}</span>
     <span class="chip static">done ${q.done ?? 0}</span>
-    <span class="chip static">failed ${q.failed ?? 0}</span>`;
+    <span class="chip static">failed ${q.failed ?? 0}</span>${
+    (q.matches_pending ?? 0) + (q.matches_assigned ?? 0) > 0
+      ? `<br><span class="chip static">matches ${q.matches_pending ?? 0} queued · ${q.matches_assigned ?? 0} running</span>`
+      : ""}`;
   document.querySelectorAll("[data-epoch]").forEach((el) => {
     if (VIEW && VIEW.kind === "epoch" && +el.dataset.epoch === VIEW.id) el.classList.add("active");
   });
@@ -700,6 +712,8 @@ function renderSidebar() {
   if (ln) ln.classList.toggle("active", !!VIEW && VIEW.kind === "leaderboard");
   const fv = $("favnavitem");
   if (fv) fv.classList.toggle("active", !!VIEW && VIEW.kind === "favorites");
+  const mn = $("matchnavitem");
+  if (mn) mn.classList.toggle("active", !!VIEW && (VIEW.kind === "matches" || VIEW.kind === "match"));
 }
 
 async function refreshOverview() {
@@ -1585,6 +1599,280 @@ function renderFavorites() {
         </tr>`).join("")}
       </table>` : `<div class="muted">No favorited decks yet — open a candidate and press ☆ to star it.</div>`}
     </div>`;
+}
+
+// ---------- user matches (on-demand deck vs deck) ----------
+let MATCHES = null;     // last /api/matches payload
+let MATCH_TIMER = null; // pending auto-refresh handle
+let NM_DECKS = [];      // uploaded decks (picker source)
+let NM_EPOCHS = [];     // epochs (picker source)
+let NM = null;          // new-match form state (survives list refreshes)
+
+function newMatchState() {
+  const side = () => ({ mode: "upload", fname: "", dckText: "",
+                        deckId: null, epochId: null, cands: null, candName: "" });
+  return { games: 20, a: side(), b: side() };
+}
+
+// One self-rescheduling refresh while the view is on screen; the NAV_GEN
+// check makes navigation away cancel it (stale renders no-op everywhere).
+function scheduleMatchRefresh(gen, fn) {
+  clearTimeout(MATCH_TIMER);
+  MATCH_TIMER = setTimeout(() => { if (gen === NAV_GEN) fn(); }, 5000);
+}
+
+async function postJSON(path, body) {
+  const r = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...(TOKEN ? { "X-C2-Token": TOKEN } : {}) },
+    body: JSON.stringify(body || {}),
+  });
+  const b = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(b.error || r.status);
+  return b;
+}
+
+async function openMatches() {
+  syncHash("#matches");
+  VIEW = { kind: "matches" };
+  renderSidebar();
+  if (!NM) NM = newMatchState();
+  await loadMatches();
+}
+
+async function loadMatches() {
+  const gen = ++NAV_GEN;
+  $("main").innerHTML = loadingCard("matches");
+  try {
+    const [d, decks, epochs] = await Promise.all([
+      api("/api/matches"), api("/api/decks"), api("/api/epochs"),
+    ]);
+    if (gen !== NAV_GEN) return;
+    MATCHES = d.matches; NM_DECKS = decks.decks; NM_EPOCHS = epochs.epochs;
+    renderMatches();
+    scheduleMatchRefresh(gen, loadMatches);
+  } catch (e) {
+    if (gen === NAV_GEN) $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`;
+  }
+}
+
+function deckTotal(deck) {
+  return Object.values(deck?.cards || {}).reduce((x, y) => x + y, 0);
+}
+
+function renderSidePicker(label, s) {
+  let body = "";
+  if (s.mode === "upload") {
+    body = `<input type="file" accept=".dck,.txt" data-file="${label}">
+      <input type="text" placeholder="deck name" data-dname="${label}" value="${esc(s.fname)}">`
+      + (s.dckText ? `<div class="muted" style="margin-top:4px">loaded ${s.dckText.length} chars of ${esc(s.fname || "?")}.dck</div>` : "");
+  } else if (s.mode === "saved") {
+    body = NM_DECKS.length
+      ? `<select data-saved="${label}">
+           <option value="">— pick a deck —</option>
+           ${NM_DECKS.map((d) => `<option value="${d.deck_id}"${d.deck_id === s.deckId ? " selected" : ""}>#${d.deck_id} ${esc(d.name)} · ${d.total_cards} cards · ${esc((d.created_at || "").slice(0, 10))}</option>`).join("")}
+         </select>`
+      : `<div class="muted">No uploaded decks yet — use the Upload tab.</div>`;
+  } else {
+    body = `<select data-epoch="${label}">
+              <option value="">— pick an epoch —</option>
+              ${NM_EPOCHS.map((e) => `<option value="${e.epoch_id}"${e.epoch_id === s.epochId ? " selected" : ""}>#${e.epoch_id} ${esc(e.name || "(unnamed)")}</option>`).join("")}
+            </select>`
+      + (s.cands === null ? ""
+         : s.cands.length
+           ? `<select data-cand="${label}">
+                <option value="">— pick a candidate —</option>
+                ${s.cands.map((c) => `<option value="${esc(c.name)}"${c.name === s.candName ? " selected" : ""}>${esc(c.name)} · gen ${c.generation} · F ${fitText(c.fitness_F)}</option>`).join("")}
+              </select>`
+           : `<div class="muted">That epoch has no candidates yet.</div>`);
+  }
+  return `<div class="nmside">
+    <div class="muted">Deck ${label.toUpperCase()}</div>
+    <select data-mode="${label}">
+      <option value="upload"${s.mode === "upload" ? " selected" : ""}>Upload .dck</option>
+      <option value="saved"${s.mode === "saved" ? " selected" : ""}>Saved deck</option>
+      <option value="epoch"${s.mode === "epoch" ? " selected" : ""}>Epoch candidate</option>
+    </select>${body}
+  </div>`;
+}
+
+function renderMatches() {
+  const ms = MATCHES || [];
+  $("main").innerHTML = `
+    <div class="card">
+      <h3>New match</h3>
+      <div class="muted" style="margin-bottom:8px">Up to 100 games, played by the production agent
+        on the compute cluster. Seats alternate; any API key can watch the progress.</div>
+      ${renderSidePicker("a", NM.a)}${renderSidePicker("b", NM.b)}
+      <div style="clear:both;margin-top:8px">
+        <label class="muted">Games
+          <input type="number" id="nmgames" min="1" max="100" value="${NM.games}" style="width:80px">
+        </label>
+        <button id="nmsubmit" style="margin-left:10px">⚔ Submit match</button>
+        <span class="err" id="nmerr"></span>
+      </div>
+    </div>
+    <div class="card">
+      <h3>Matches (${ms.length})</h3>
+      ${ms.length ? `<table>
+        <tr><th></th><th>decks</th><th>progress</th><th>status</th><th>key</th><th>created</th></tr>
+        ${ms.map((m) => {
+          const fin = (m.done || 0) + (m.failed || 0);
+          return `<tr class="clickable" onclick="openMatch(${m.match_id})">
+            <td>#${m.match_id}</td>
+            <td><b>${esc(m.deck_a_name)}</b> <span class="muted">(${deckTotal(m.deck_a)})</span>
+                vs <b>${esc(m.deck_b_name)}</b> <span class="muted">(${deckTotal(m.deck_b)})</span></td>
+            <td><span class="bar"><div style="width:${m.total ? (fin / m.total * 100).toFixed(1) : 0}%"></div></span>
+                <span class="muted">${fin}/${m.total}</span>${m.failed ? ` <span class="err">${m.failed} failed</span>` : ""}</td>
+            <td><span class="badge ${esc(m.status)}">${esc(m.status)}</span></td>
+            <td>${esc(m.key_name || "server")}</td>
+            <td class="muted">${esc((m.created_at || "").replace("T", " ").slice(0, 16))}</td>
+          </tr>`; }).join("")}
+      </table>` : `<div class="muted">No matches yet — submit one above.</div>`}
+    </div>`;
+  wireMatchForm();
+}
+
+function wireMatchForm() {
+  document.querySelectorAll("[data-mode]").forEach((el) => el.onchange = () => {
+    NM[el.dataset.mode].mode = el.value; renderMatches();
+  });
+  document.querySelectorAll("[data-file]").forEach((el) => el.onchange = async () => {
+    const f = el.files && el.files[0];
+    if (!f) return;
+    const s = NM[el.dataset.file];
+    try { s.dckText = await f.text(); } catch (e) { s.dckText = ""; }
+    if (!s.fname) s.fname = f.name.replace(/\.(dck|txt)$/i, "");
+    renderMatches();
+  });
+  document.querySelectorAll("[data-dname]").forEach((el) => el.oninput = () => {
+    NM[el.dataset.dname].fname = el.value;
+  });
+  document.querySelectorAll("[data-saved]").forEach((el) => el.onchange = () => {
+    NM[el.dataset.saved].deckId = el.value ? +el.value : null;
+  });
+  document.querySelectorAll("[data-epoch]").forEach((el) => el.onchange = async () => {
+    const s = NM[el.dataset.epoch];
+    s.epochId = el.value ? +el.value : null;
+    s.cands = null; s.candName = "";
+    if (s.epochId) {
+      try { s.cands = (await api(`/api/epochs/${s.epochId}/decks`)).candidates; }
+      catch (e) { s.cands = []; }
+    }
+    renderMatches();
+  });
+  document.querySelectorAll("[data-cand]").forEach((el) => el.onchange = () => {
+    NM[el.dataset.cand].candName = el.value;
+  });
+  const g = $("nmgames");
+  if (g) g.oninput = () => { NM.games = +g.value; };
+  const btn = $("nmsubmit");
+  if (btn) btn.onclick = submitMatch;
+}
+
+async function submitMatch() {
+  const err = $("nmerr");
+  if (err) err.textContent = "";
+  const resolve = async (s, label) => {
+    if (s.mode === "upload") {
+      if (!s.dckText) throw new Error(`deck ${label.toUpperCase()}: choose a .dck file`);
+      if (!s.fname.trim()) throw new Error(`deck ${label.toUpperCase()}: a name is required`);
+      const b = await postJSON("/api/decks", { name: s.fname.trim(), dck: s.dckText });
+      return { upload_id: b.deck.deck_id };
+    }
+    if (s.mode === "saved") {
+      if (!s.deckId) throw new Error(`deck ${label.toUpperCase()}: pick a saved deck`);
+      return { upload_id: s.deckId };
+    }
+    if (!s.epochId || !s.candName) throw new Error(`deck ${label.toUpperCase()}: pick an epoch candidate`);
+    return { epoch_id: s.epochId, candidate: s.candName };
+  };
+  try {
+    const games = Math.max(1, Math.min(100, Math.round(NM.games || 1)));
+    const deck_a = await resolve(NM.a, "A");
+    const deck_b = await resolve(NM.b, "B");
+    await postJSON("/api/matches", { games, deck_a, deck_b });
+    NM = newMatchState();
+    NM_DECKS = [];  // re-fetch so the new upload shows in the Saved picker
+    await loadMatches();
+  } catch (e) {
+    if (err) err.textContent = e.message;
+  }
+}
+
+async function openMatch(id) {
+  syncHash(`#match/${id}`);
+  VIEW = { kind: "match", id };
+  renderSidebar();
+  await loadMatch(id);
+}
+
+async function loadMatch(id) {
+  const gen = ++NAV_GEN;
+  $("main").innerHTML = loadingCard(`match ${id}`);
+  try {
+    const d = await api(`/api/matches/${id}`);
+    if (gen !== NAV_GEN) return;
+    renderMatch(d.match);
+    scheduleMatchRefresh(gen, () => loadMatch(id));
+  } catch (e) {
+    if (gen === NAV_GEN) $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`;
+  }
+}
+
+function deckListText(deck) {
+  return Object.entries(deck?.cards || {})
+    .sort((x, y) => y[1] - x[1]).map(([n, c]) => `${c} ${esc(n)}`).join(", ");
+}
+
+function renderMatch(m) {
+  const fin = (m.done || 0) + (m.failed || 0);
+  $("main").innerHTML = `
+    <div class="card">
+      <h3>Match #${m.match_id}
+        <span class="badge ${esc(m.status)}">${esc(m.status)}</span>
+        <span class="muted">· ${fin}/${m.total} games · agent ${esc(m.agent)} ·
+          submitted by ${esc(m.key_name || "server token")} ·
+          ${esc((m.created_at || "").replace("T", " ").slice(0, 16))}</span>
+        ${m.status !== "complete" && m.status !== "cancelled"
+          ? `<button style="float:right" onclick="cancelMatchUI(${m.match_id})">cancel</button>` : ""}
+      </h3>
+      <div class="muted"><b>${esc(m.deck_a_name)}</b> (${deckTotal(m.deck_a)}) vs
+        <b>${esc(m.deck_b_name)}</b> (${deckTotal(m.deck_b)})</div>
+      <div style="margin-top:6px"><span class="bar" style="width:100%"><div style="width:${m.total ? (fin / m.total * 100).toFixed(1) : 0}%"></div></span></div>
+      <details style="margin-top:8px"><summary class="muted">decklists</summary>
+        <div class="muted" style="margin-top:6px"><b>${esc(m.deck_a_name)}:</b> ${deckListText(m.deck_a)}</div>
+        <div class="muted"><b>${esc(m.deck_b_name)}:</b> ${deckListText(m.deck_b)}</div>
+      </details>
+    </div>
+    <div class="card">
+      <h3>Games</h3>
+      <table>
+        <tr><th></th><th>state</th><th>winner</th><th>turns</th><th>seed</th><th>duration</th><th>worker</th></tr>
+        ${m.games.map((g) => {
+          const r = g.result;
+          const clickable = g.state === "done";
+          return `<tr${clickable ? ` class="clickable" onclick="openGame('${esc(g.game_id)}')" title="open the play-by-play replay"` : ""}>
+            <td>g${g.game_index}</td>
+            <td><span class="badge ${esc(g.state)}">${esc(g.state)}</span></td>
+            <td>${r ? esc(r.winnerBot || (r.winnerSeat === "" ? "draw" : "?")) : "—"}</td>
+            <td>${r ? esc(r.turns) : "—"}</td>
+            <td class="muted">${g.seed}</td>
+            <td class="muted">${r && r.durationMs ? (r.durationMs / 1000).toFixed(1) + "s" : "—"}</td>
+            <td class="muted">${esc(g.client_id || "")}</td>
+          </tr>`; }).join("")}
+      </table>
+      <div style="margin-top:10px"><button onclick="openMatches()">▴ all matches</button></div>
+    </div>`;
+}
+
+async function cancelMatchUI(id) {
+  try {
+    await postJSON(`/api/matches/${id}/cancel`, {});
+    await loadMatch(id);
+  } catch (e) {
+    $("statusdot").innerHTML = `<span class="err">${esc(e.message)}</span>`;
+  }
 }
 
 // ---------- candidate drawer ----------
@@ -2481,7 +2769,7 @@ function stopAuto() { if (AUTO_TIMER) clearInterval(AUTO_TIMER); }
 // a debounced hashchange handler applies it, so browser back/forward traverse
 // panel views and shared links land on the right view after login.
 const ROUTE_RE =
-  /^#(overview|keys|leaderboard|favorites|epoch\/\d+|lineage\/\d+|candidate\/\d+(\/full)?|game\/[A-Za-z0-9._-]+)$/;
+  /^#(overview|matches|match\/\d+|keys|leaderboard|favorites|epoch\/\d+|lineage\/\d+|candidate\/\d+(\/full)?|game\/[A-Za-z0-9._-]+)$/;
 
 function routeOfVIEW(v) {
   if (!v) return "#overview";
@@ -2490,6 +2778,8 @@ function routeOfVIEW(v) {
     case "lineage": return `#lineage/${v.runId}`;
     case "game": return `#game/${encodeURIComponent(v.gameId)}`;
     case "keys": return "#keys";
+    case "matches": return "#matches";
+    case "match": return `#match/${v.id}`;
     case "leaderboard": return "#leaderboard";
     case "favorites": return "#favorites";
     default: return "#overview";
@@ -2540,6 +2830,8 @@ function applyRoute(hash) {
     else if (name === "lineage") openLineage(+arg, "");
     else if (name === "game") openGame(arg);
     else if (name === "keys") openKeys();
+    else if (name === "matches") openMatches();
+    else if (name === "match") openMatch(+arg);
     else if (name === "leaderboard") openLeaderboard();
     else if (name === "favorites") openFavorites();
   } finally { ROUTE_SUPPRESS = false; }
