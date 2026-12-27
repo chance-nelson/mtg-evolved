@@ -353,7 +353,7 @@ proving out.
   operators via the injected `telemetry` argument (signature already reserved).
 
 **Depends.** Phase 1 complete. **Risk.** Engine change requires an engine
-rebuild + redeploy to ougi/hitagi; keep it behind a flag and validate on a
+rebuild + redeploy to the fleet hosts; keep it behind a flag and validate on a
 small epoch first.
 
 ---

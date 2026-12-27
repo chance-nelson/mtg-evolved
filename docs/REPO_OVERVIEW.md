@@ -133,7 +133,7 @@ stdout; a crash is recorded inside the log file as `Simulation crashed (Exit Cod
 Reads every log in `match_logs/`, takes the last `Match Result:` line, builds a
 deck × opponent win-rate pivot, and draws a seaborn heatmap (`meta_heatmap.png`). The
 diagonal-50% fill is commented out. Script-level code with no functions; hard-coded
-absolute paths (`/home/chance/mtg-bot/match_logs/`).
+absolute paths (`/home/<user>/mtg-bot/match_logs/`).
 
 ## 4. Game engine: Forge 2.0.13
 
@@ -302,7 +302,7 @@ Hard-coded paths that do not resolve here:
 | `match/match.py:8` | `forge_path="~/mtg-bot/forge-runtime/forge.sh"` | `~/mtg-bot` does not exist | pass the real path or derive from `__file__` |
 | `match/match.py:50` | `../match_logs` | depends on cwd | derive from `__file__` |
 | `match/match_analysis.py:12` | `~/mtg-bot/match_logs/` | does not exist | unused: line 16 opens the next path |
-| `match/match_analysis.py:16` | `/home/chance/mtg-bot/match_logs/` | different machine | derive from `__file__` |
+| `match/match_analysis.py:16` | `/home/<user>/mtg-bot/match_logs/` | different machine | derive from `__file__` |
 | `deck/deck.py:105` | `../deck_database/...` | depends on cwd | derive from `__file__` |
 | `build_edgelist.py:101` | `./vectors/card_metadata` default | works, wrong metric for the stored files | — |
 

@@ -2,7 +2,7 @@
 
 Runs of the distributed GA on real hardware, with what they showed.
 
-## 2026-12-07 — four-way breeding-strategy comparison (ougi, 24 cores)
+## 2026-12-07 — four-way breeding-strategy comparison (24-core host)
 
 **Design.** Four breeding strategies, every other condition identical:
 6 seed decks, fixed pool (2 decks), population 6, 8 games per matchup,
@@ -59,7 +59,7 @@ Champion held at 1.0; lineage and per-client metadata (`engine_commit`,
 batch wall times) verified. Worker containers reproduce host
 `actionStreamHash` values byte-identically.
 
-## 2026-12-05 — remote throughput measurement (ougi)
+## 2026-12-05 — remote throughput measurement
 
 v0 agent: median 26.7 s/game standalone; live agent: median 107 s. Under
 24-way parallelism v0 games stretch to ~60–90 s wall (memory-bandwidth
