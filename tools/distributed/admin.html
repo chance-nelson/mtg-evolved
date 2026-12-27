@@ -1167,7 +1167,6 @@ function drawThroughput(games) {
   }));
   const geo = { pts, hit: 16, hover: -1 };
   const base = H - padB;
-  const stag = 0.6 / pts.length;
   const frame = (p, hover) => {
     ctx.clearRect(0, 0, W, H);
     ctx.fillStyle = "#8b949e"; ctx.font = "11px monospace";
@@ -1180,9 +1179,13 @@ function drawThroughput(games) {
     ctx.fillText(fmt(t0), padL, H - 6);
     const endLabel = fmt(t1) + " \u00b7 " + perHour.toFixed(1) + "/h";
     ctx.fillText(endLabel, W - padR - ctx.measureText(endLabel).width, H - 6);
-    // Line grows from the baseline; each point follows with a slight stagger.
+    // Line grows from the baseline; each point follows with a slight
+    // stagger. Point i starts at 0.6*i/(n-1) and finishes exactly at p=1,
+    // so the settled line passes through the datapoints.
+    const np = pts.length;
     const ys = pts.map((pt, i) => {
-      const pi = Math.max(0, Math.min(1, (p - i * stag) / (1 - stag)));
+      const start = np > 1 ? 0.6 * (i / (np - 1)) : 0;
+      const pi = Math.max(0, Math.min(1, (p - start) / (1 - start)));
       return base + (pt.y - base) * pi;
     });
     const grad = ctx.createLinearGradient(0, 0, 0, H);
@@ -1252,7 +1255,6 @@ function drawWinrate(games) {
   }
   const geo = { pts, hit: 14, hover: -1 };
   const base = H - padB;
-  const stag = 0.6 / pts.length;
   const frame = (p, hover) => {
     ctx.clearRect(0, 0, W, H);
     ctx.strokeStyle = "#30363d"; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
@@ -1261,8 +1263,10 @@ function drawWinrate(games) {
     ctx.fillStyle = "#8b949e"; ctx.font = "11px monospace";
     ctx.fillText("100%", 2, padT + 9);
     ctx.fillText("0%", 2, H - padB - 1);
+    const np = pts.length;
     const ys = pts.map((pt, i) => {
-      const pi = Math.max(0, Math.min(1, (p - i * stag) / (1 - stag)));
+      const start = np > 1 ? 0.6 * (i / (np - 1)) : 0;
+      const pi = Math.max(0, Math.min(1, (p - start) / (1 - start)));
       return base + (pt.y - base) * pi;
     });
     const grad = ctx.createLinearGradient(0, 0, 0, H);
@@ -1323,10 +1327,21 @@ function drawWLD(st) {
   ].filter((s) => s.n > 0);
   const y = 10, h = H - 44;
   const geo = { pts: [], hit: 18, hover: -1 };
+  // Hit targets from the final layout — independent of the entry animation.
+  {
+    let x = 0;
+    for (const s of segs) {
+      const w = (W * s.n) / total;
+      geo.pts.push({
+        x: x + w / 2, y: y + h / 2,
+        tip: `<b>${s.label}</b> \u00b7 ${s.n} (${(100 * s.n / total).toFixed(1)}%)`,
+      });
+      x += w;
+    }
+  }
   const frame = (p, hover) => {
     ctx.clearRect(0, 0, W, H);
     let x = 0;
-    geo.pts = [];
     segs.forEach((s, i) => {
       const w = (W * s.n) / total * p;
       const hot = i === hover;
@@ -1341,10 +1356,6 @@ function drawWLD(st) {
         const label = String(s.n);
         ctx.fillText(label, x + w / 2 - ctx.measureText(label).width / 2, y + h / 2 + 5);
       }
-      geo.pts.push({
-        x: x + w / 2, y: y + h / 2,
-        tip: `<b>${s.label}</b> \u00b7 ${s.n} (${(100 * s.n / total).toFixed(1)}%)`,
-      });
       x += w;
     });
     ctx.font = "12px monospace";
@@ -1379,9 +1390,17 @@ function drawFleet(st) {
   const max = entries[0][1];
   const totalAll = entries.reduce((s, e) => s + e[1], 0);
   const geo = { pts: [], hit: 14, hover: -1 };
+  // Hit targets from the final layout — independent of the entry animation.
+  entries.forEach(([cid, n], i) => {
+    const yy = 6 + i * rowH;
+    const w = ((W - padL - padR) * n) / max;
+    geo.pts.push({
+      x: padL + w / 2, y: yy + 10,
+      tip: `<b>${esc(cid)}</b> \u00b7 ${n} games (${(100 * n / totalAll).toFixed(1)}%)`,
+    });
+  });
   const frame = (p, hover) => {
     ctx.clearRect(0, 0, W, cv.height);
-    geo.pts = [];
     entries.forEach(([cid, n], i) => {
       const yy = 6 + i * rowH;
       ctx.fillStyle = "#8b949e"; ctx.font = "11px monospace";
@@ -1396,10 +1415,6 @@ function drawFleet(st) {
       }
       ctx.fillStyle = "#c9d1d9";
       ctx.fillText(String(n), padL + w + 6, yy + 13);
-      geo.pts.push({
-        x: padL + w / 2, y: yy + 10,
-        tip: `<b>${esc(cid)}</b> \u00b7 ${n} games (${(100 * n / totalAll).toFixed(1)}%)`,
-      });
     });
   };
   geo.redraw = (hover) => { geo.hover = hover; frame(1, hover); };
