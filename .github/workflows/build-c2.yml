@@ -1,0 +1,88 @@
+name: build-c2-image
+
+# Builds the command-and-control server image and publishes it to the GitHub
+# Container Registry, so the C2 container can be recreated from a durable
+# image instead of carrying ad-hoc hot-patches:
+#
+#   docker pull ghcr.io/<owner>/mtg-evolved-c2:latest
+#
+# The engine is NOT baked in (workers bring their own; the C2 bind-mounts a
+# checkout) — but the image is still tagged with the engine commit the repo
+# pins, so a deployed image can be tied to the engine revision it ran with.
+#
+# Triggers: pushes to master (and version tags) that touch the image's
+# inputs, pull requests touching the same (build-only, no push), and manual
+# runs.
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+    paths:
+      - "distributed/docker/Dockerfile.c2"
+      - "tools/distributed/**"
+      - ".github/workflows/build-c2.yml"
+  pull_request:
+    paths:
+      - "distributed/docker/Dockerfile.c2"
+      - "tools/distributed/**"
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository_owner }}/mtg-evolved-c2
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-c2-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        # No submodule checkout: the C2 image doesn't include the engine.
+
+      - name: Engine pin (reproducibility tag)
+        id: engine
+        # The submodule's pinned commit, read from the tree without cloning.
+        run: echo "sha=$(git ls-tree HEAD engine | awk '{print $3}' | cut -c1-12)" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to the Container registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Docker metadata (tags)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=sha,prefix=sha-,format=short
+            type=raw,value=engine-${{ steps.engine.outputs.sha }},enable={{is_default_branch}}
+            type=semver,pattern={{version}}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: distributed/docker/Dockerfile.c2
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
