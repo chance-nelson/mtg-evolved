@@ -255,6 +255,22 @@ def epoch_detail(state, epoch_id: int) -> dict:
                        "FROM champion_events ce "
                        "JOIN candidates c ON c.cand_id=ce.cand_id "
                        "WHERE ce.run_id=? ORDER BY ce.gen_id", (e["run_id"],))
+        # The current top decile of every deck the epoch has ranked so far,
+        # by fitness — the same metric as the generations' best column and
+        # the champion track. Recomputed on every refresh, so the card shows
+        # the present state of the whole-epoch race.
+        ranked = _rows(state.conn,
+                       "SELECT cand_id, gen_id, name, fitness, wins, losses, "
+                       "draws, games FROM candidates "
+                       "WHERE run_id=? AND fitness IS NOT NULL "
+                       "ORDER BY fitness DESC", (e["run_id"],))
+        gen_of = {g["gen_id"]: g["idx"] for g in gens}  # gens = gen_id→idx map
+        k_top = max(1, round(len(ranked) * 0.10))
+        top_decks = [{"cand_id": r["cand_id"], "gen": gen_of.get(r["gen_id"], -1),
+                      "name": r["name"], "fitness": r["fitness"],
+                      "wins": r["wins"], "losses": r["losses"],
+                      "draws": r["draws"], "games": r["games"]}
+                     for r in ranked[:k_top]]
         work = _client_work_stats(state, " AND epoch_id=?", (epoch_id,))
         problem = _rows(state.conn,
                         """SELECT game_id, generation, candidate, opp_name, state,
@@ -373,6 +389,9 @@ def epoch_detail(state, epoch_id: int) -> dict:
                                     if g["gen_id"] == c["gen_id"]), -1),
                        "name": c["name"], "fitness": c["fitness"],
                        "cand_id": c["cand_id"]} for c in champs],
+        "top_decks": top_decks,
+        "top_decks_total": len(ranked),
+        "top_decks_cutoff": top_decks[-1]["fitness"] if top_decks else None,
         "client_stats": [{"client_id": cid, **stats}
                          for cid, stats in sorted(work.items())],
         "problem_units": problem,

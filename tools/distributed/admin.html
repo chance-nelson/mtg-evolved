@@ -1373,6 +1373,33 @@ function renderLeaderboard() {
 let EPOCH_CACHE_ID = null;
 let EPOCH_CACHE_JSON = null;
 
+// Top-decile card: the best 10% of every deck the epoch has ranked so far,
+// by fitness (the generations'-best metric). Rows open the candidate drawer.
+function topDecksHtml(d) {
+  const top = d.top_decks || [];
+  if (!top.length) return `<div class="muted">Nothing ranked yet.</div>`;
+  const rows = top.map((c, i) => `
+    <tr class="clickable" onclick="openCandidate(${c.cand_id})">
+      <td class="muted">${i + 1}</td>
+      <td>${c.gen}</td>
+      <td>${esc(c.name)}</td>
+      <td><b style="color:${fitColor(c.fitness)}">${fitText(c.fitness)}</b></td>
+      <td class="muted">${c.wins}-${c.losses}${c.draws ? "-" + c.draws : ""}</td>
+      <td class="muted">${c.games}</td>
+    </tr>`).join("");
+  return `
+    <div class="muted" style="font-size:12px;margin-bottom:6px">
+      ${top.length} of ${d.top_decks_total} ranked decks · cutoff
+      <b style="color:${fitColor(d.top_decks_cutoff)}">${fitText(d.top_decks_cutoff)}</b>
+    </div>
+    <div class="scroll" style="max-height:320px">
+      <table>
+        <tr><th>#</th><th>gen</th><th>deck</th><th>F</th><th>W-L-D</th><th>games</th></tr>
+        ${rows}
+      </table>
+    </div>`;
+}
+
 // Champion-track chips: each champion deck opens its candidate when the
 // API carries a cand_id; a cand_id-less champion stays a plain chip.
 function championChipsHtml(champs) {
@@ -1459,6 +1486,10 @@ async function openEpoch(id, keepDrawer) {
       <div class="card">
         <h3>Champion track</h3>
         ${championChipsHtml(d.champions)}
+      </div>
+      <div class="card">
+        <h3>Top 10% decks <span class="muted" style="font-weight:normal">— whole epoch, recomputed each refresh</span></h3>
+        ${topDecksHtml(d)}
       </div>
       ${(d.archive && d.archive.size) ? `<div class="card">
         <h3>MESB archive <span class="muted" style="font-weight:normal">(${d.archive.size} incumbents · ${d.archive.grid_shape.join("×")} · X = mean turns → · Y = non-creature ratio ↑${archIs3d(d.archive) ? " · Z = color entropy" : ""})</span>${archIs3d(d.archive) ? ` <button id="arch3dbtn" style="float:right" onclick="toggleArch3d()" title="toggle a rotatable 3D scatter of all incumbents">${_arch3dOn ? "2D grid" : "3D view"}</button>` : ""}</h3>

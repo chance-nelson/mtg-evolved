@@ -1043,6 +1043,15 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         # The champion track links every champion to its candidate.
         for ch in det["champions"]:
             self.assertIsInstance(ch["cand_id"], int)
+        # Top-decile card: the best 10% of the epoch's ranked decks.
+        top = det["top_decks"]
+        self.assertTrue(top)
+        self.assertEqual(len(top), max(1, round(0.10 * det["top_decks_total"])))
+        fits = [t["fitness"] for t in top]
+        self.assertEqual(fits, sorted(fits, reverse=True))
+        self.assertEqual(det["top_decks_cutoff"], fits[-1])
+        best = max(g["best"] for g in det["generations"] if g["best"] is not None)
+        self.assertAlmostEqual(top[0]["fitness"], best)
         self.assertIsNotNone(det["run_info"])
         # Per-client work stats for this epoch.
         cs = next(c for c in det["client_stats"] if c["client_id"] == "admin-test")
