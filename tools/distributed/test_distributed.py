@@ -672,7 +672,7 @@ class TestServerHTTP(_ServerFixture, unittest.TestCase):
         # routes, where the credential check runs before the 404/403 tier.
         status, body, _ = self._get_raw("/admin", token=None)
         self.assertEqual(status, 200)
-        self.assertIn("C2 Admin Panel", body)
+        self.assertIn("MTG Evolved", body)
         gated = ("/api/health", "/api/epochs", "/api/epochs/1",
                  "/admin/api/session", "/admin/api/overview",
                  "/admin/api/leaderboard", "/admin/api/keys", "/api/nope")
@@ -859,7 +859,10 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         status, body, ctype = self._get_raw("/admin")
         self.assertEqual(status, 200)
         self.assertIn("text/html", ctype)
-        self.assertIn("C2 Admin Panel", body)
+        self.assertIn("MTG Evolved", body)
+        # The mobile nav drawer is part of the served panel.
+        self.assertIn("hamburger", body)
+        self.assertIn("navbackdrop", body)
 
     def test_admin_api_requires_token(self):
         for path in ("/admin/api/overview", "/admin/api/epoch/1",
