@@ -22,7 +22,7 @@
            background: var(--panel); border-bottom: 1px solid var(--border);
            position: sticky; top: 0; z-index: 10; }
   header h1 { font-size: 15px; margin: 0; color: var(--accent); white-space: nowrap; }
-  .hamburger { display: none; background: #21262d; color: var(--text); border: 1px solid var(--border);
+  .hamburger { display: inline-block; background: #21262d; color: var(--text); border: 1px solid var(--border);
                border-radius: 6px; padding: 5px 11px; font-size: 16px; line-height: 1; cursor: pointer; }
   #navbackdrop { display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, .5); z-index: 70; }
   #navbackdrop.open { display: block; }
@@ -248,6 +248,31 @@
     input:not([type="checkbox"]):not([type="radio"]), select, textarea { font-size: 16px; }
     button { min-height: 34px; }
   }
+  /* ---------- collapsible sidebar (desktop) + live feed ---------- */
+  @media (min-width: 769px) {
+    body.navclosed #sidebar { display: none; }
+  }
+  .feedstats { display: flex; flex-wrap: wrap; gap: 10px; }
+  .statcard { flex: 1 1 130px; background: var(--bg); border: 1px solid var(--border);
+              border-radius: 8px; padding: 10px 12px; }
+  .statcard .v { font-size: 22px; }
+  .statcard .l { font-size: 11px; color: var(--muted); text-transform: uppercase;
+                 letter-spacing: .05em; margin-top: 2px; }
+  .vizgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 14px; }
+  .vizgrid .card { margin-bottom: 0; }
+  .vizgrid canvas { width: 100%; height: auto; display: block; }
+  @media (max-width: 900px) { .vizgrid { grid-template-columns: 1fr; } }
+  .genprog { margin-top: 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .genprog .bar { width: auto; flex: 1 1 120px; }
+  .feedrow { display: flex; gap: 10px; align-items: baseline; padding: 6px 4px;
+             border-bottom: 1px solid #21262d; flex-wrap: wrap; }
+  .feedrow:hover { background: #1c2128; }
+  .reschip { display: inline-block; min-width: 44px; text-align: center; padding: 1px 7px;
+             border-radius: 10px; font-size: 11px; border: 1px solid var(--border); }
+  .reschip.win { color: var(--green); border-color: var(--green); }
+  .reschip.loss { color: var(--red); border-color: var(--red); }
+  .reschip.draw { color: var(--muted); }
+  .feedmeta { color: var(--muted); font-size: 12px; }
 </style>
 </head>
 <body>
@@ -268,8 +293,6 @@
     <div class="sideitem" id="homenavitem" onclick="openOverview()">Overview</div>
     <h2>Epochs</h2>
     <div id="epochlist" class="muted">—</div>
-    <h2>Clients</h2>
-    <div id="clientlist" class="muted">—</div>
     <h2>Queue</h2>
     <div id="queuestats" class="muted">—</div>
     <h2>Decks</h2>
@@ -294,8 +317,16 @@ const $ = (id) => document.getElementById(id);
 
 // ---------- mobile nav drawer ----------
 function toggleNav() {
-  const open = $("sidebar").classList.toggle("navopen");
-  $("navbackdrop").classList.toggle("open", open);
+  const sb = $("sidebar");
+  if (window.innerWidth <= 768) {
+    // Mobile: overlay drawer with backdrop.
+    const open = sb.classList.toggle("navopen");
+    $("navbackdrop").classList.toggle("open", open);
+    return;
+  }
+  // Desktop: collapse the sidebar entirely; the choice persists.
+  const closed = document.body.classList.toggle("navclosed");
+  try { localStorage.setItem("mtgNavClosed", closed ? "1" : "0"); } catch (e) {}
 }
 function closeNav() {
   $("sidebar").classList.remove("navopen");
@@ -729,11 +760,6 @@ function renderSidebar() {
         gen ${e.current_generation < 0 ? "—" : e.current_generation}/${e.max_generations - 1}
       </div>
     </div>`).join("") : `<div class="muted">no epochs</div>`;
-  $("clientlist").innerHTML = ov.clients.length ? ov.clients.map((c) => `
-    <div class="sideitem">
-      ${esc(c.client_id)} <span class="muted">×${c.capacity}</span>
-      <div class="sub">hb ${relSec(c.age_sec)}${c.engine_commit ? " · " + esc(c.engine_commit.slice(0, 9)) : ""}</div>
-    </div>`).join("") : `<div class="muted">no clients</div>`;
   const q = ov.queue;
   $("queuestats").innerHTML = `
     <span class="chip static">pending ${q.pending ?? 0}</span>
@@ -765,7 +791,7 @@ async function refreshOverview() {
     OVERVIEW = await api("/admin/api/overview");
     $("statusdot").textContent = "connected";
     renderSidebar();
-    if (!VIEW || VIEW.kind === "overview") renderOverviewBody();
+    if (!VIEW || VIEW.kind === "overview") refreshFeed();
     else if (VIEW.kind === "epoch") openEpoch(VIEW.id, true);
     else if (VIEW.kind === "keys" && !RENAMING) loadKeys();
     else if (VIEW.kind === "leaderboard") loadLeaderboard();
@@ -778,43 +804,244 @@ function openOverview() {
   syncHash("#overview");
   VIEW = { kind: "overview" };
   renderSidebar();
-  renderOverviewBody();
+  if (FEED) renderFeed();
+  else $("main").innerHTML = `<div class="card muted">Loading live feed…</div>`;
+  refreshFeed();
 }
 
-function renderOverviewBody() {
-  const ov = OVERVIEW;
-  $("main").innerHTML = `
+// ---------- live feed ----------
+let FEED = null;            // last /admin/api/feed payload
+let FEED_SIG = "";          // payload signature — re-render only when it changes
+let FEED_BUSY = false;
+
+function feedAgeSec(iso) {
+  if (!iso) return null;
+  const t = Date.parse(iso.endsWith("Z") ? iso : iso + "Z");
+  return isNaN(t) ? null : Math.max(0, (Date.now() - t) / 1000);
+}
+
+async function refreshFeed() {
+  if (FEED_BUSY) return;
+  FEED_BUSY = true;
+  try {
+    const f = await api("/admin/api/feed");
+    const sig = JSON.stringify([f.games.map((g) => g.game_id + "@" + g.completed_at),
+                                f.progress]);
+    FEED = f;
+    if (sig !== FEED_SIG) { FEED_SIG = sig; renderFeed(); }
+  } catch (e) {
+    // refreshOverview owns the connection-status readout.
+  } finally { FEED_BUSY = false; }
+}
+
+function feedStats(games) {
+  const epochGames = games.filter((g) => g.source === "epoch");
+  const decided = epochGames.filter((g) => g.candidate_won !== null);
+  const wins = decided.filter((g) => g.candidate_won).length;
+  const clients = {};
+  for (const g of games) if (g.client) clients[g.client] = (clients[g.client] || 0) + 1;
+  let spanH = 0;
+  if (games.length > 1) {
+    const a = Date.parse(games[games.length - 1].completed_at);
+    const b = Date.parse(games[0].completed_at);
+    if (!isNaN(a) && !isNaN(b) && b > a) spanH = (b - a) / 3600000;
+  }
+  return {
+    n: games.length,
+    wins, losses: decided.length - wins, draws: epochGames.length - decided.length,
+    winRate: decided.length ? wins / decided.length : null,
+    clients,
+    rate: spanH > 0 ? games.length / spanH : null,
+    lastAge: games.length ? feedAgeSec(games[0].completed_at) : null,
+  };
+}
+
+function drawWinrate(games) {
+  const cv = $("cvWinrate");
+  if (!cv || !cv.getContext) return;
+  const ctx = cv.getContext("2d");
+  const W = cv.width, H = cv.height, padL = 36, padR = 8, padT = 8, padB = 8;
+  ctx.clearRect(0, 0, W, H);
+  ctx.strokeStyle = "#30363d"; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(padL, H / 2); ctx.lineTo(W - padR, H / 2); ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.fillStyle = "#8b949e"; ctx.font = "11px monospace";
+  ctx.fillText("100%", 2, padT + 9);
+  ctx.fillText("0%", 2, H - padB - 1);
+  // Chronological decided epoch games; rolling window of 10.
+  const seq = games.filter((g) => g.source === "epoch" && g.candidate_won !== null)
+                   .reverse();
+  if (seq.length < 2) {
+    ctx.fillText(seq.length ? "1 decided game" : "no decided games yet",
+                 padL + 6, H / 2 - 8);
+    return;
+  }
+  const win = Math.min(10, seq.length);
+  const pts = [];
+  let sum = 0;
+  for (let i = 0; i < seq.length; i++) {
+    sum += seq[i].candidate_won ? 1 : 0;
+    if (i >= win) sum -= seq[i - win].candidate_won ? 1 : 0;
+    const n = Math.min(i + 1, win);
+    pts.push([padL + (W - padL - padR) * (i / (seq.length - 1)),
+              padT + (H - padT - padB) * (1 - sum / n)]);
+  }
+  const grad = ctx.createLinearGradient(0, 0, 0, H);
+  grad.addColorStop(0, "rgba(88,166,255,.35)");
+  grad.addColorStop(1, "rgba(88,166,255,.03)");
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], H - padB);
+  for (const pt of pts) ctx.lineTo(pt[0], pt[1]);
+  ctx.lineTo(pts[pts.length - 1][0], H - padB);
+  ctx.closePath();
+  ctx.fillStyle = grad; ctx.fill();
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  for (const pt of pts) ctx.lineTo(pt[0], pt[1]);
+  ctx.strokeStyle = "#58a6ff"; ctx.lineWidth = 2; ctx.stroke();
+}
+
+function drawWLD(st) {
+  const cv = $("cvWld");
+  if (!cv || !cv.getContext) return;
+  const ctx = cv.getContext("2d");
+  const W = cv.width, H = cv.height;
+  ctx.clearRect(0, 0, W, H);
+  const total = st.wins + st.losses + st.draws;
+  if (!total) {
+    ctx.fillStyle = "#8b949e"; ctx.font = "12px monospace";
+    ctx.fillText("no games yet", 8, H / 2);
+    return;
+  }
+  const y = 10, h = H - 44;
+  let x = 0;
+  const seg = (n, color) => {
+    const w = (W * n) / total;
+    ctx.fillStyle = color;
+    ctx.fillRect(x, y, w, h);
+    if (w > 30) {
+      ctx.fillStyle = "#0d1117"; ctx.font = "bold 13px monospace";
+      const label = String(n);
+      ctx.fillText(label, x + w / 2 - ctx.measureText(label).width / 2, y + h / 2 + 5);
+    }
+    x += w;
+  };
+  seg(st.wins, "#2ea043");
+  seg(st.losses, "#f85149");
+  seg(st.draws, "#8b949e");
+  ctx.font = "12px monospace";
+  ctx.fillStyle = "#2ea043"; ctx.fillText("wins " + st.wins, 0, H - 8);
+  ctx.fillStyle = "#f85149"; ctx.fillText("losses " + st.losses, W / 2 - 28, H - 8);
+  ctx.fillStyle = "#8b949e";
+  const dl = "draws " + st.draws;
+  ctx.fillText(dl, W - ctx.measureText(dl).width, H - 8);
+}
+
+function drawFleet(st) {
+  const cv = $("cvFleet");
+  if (!cv || !cv.getContext) return;
+  const ctx = cv.getContext("2d");
+  const W = cv.width;
+  const entries = Object.entries(st.clients).sort((a, b) => b[1] - a[1]).slice(0, 9);
+  const rowH = 24, padL = 120, padR = 44;
+  ctx.clearRect(0, 0, W, cv.height);
+  if (!entries.length) {
+    ctx.fillStyle = "#8b949e"; ctx.font = "12px monospace";
+    ctx.fillText("no client attribution yet", 8, 20);
+    return;
+  }
+  const max = entries[0][1];
+  entries.forEach(([cid, n], i) => {
+    const y = 6 + i * rowH;
+    ctx.fillStyle = "#8b949e"; ctx.font = "11px monospace";
+    ctx.fillText(cid.length > 15 ? cid.slice(0, 14) + "…" : cid, 2, y + 13);
+    const w = ((W - padL - padR) * n) / max;
+    ctx.fillStyle = "#1f6feb";
+    ctx.fillRect(padL, y + 3, Math.max(2, w), 14);
+    ctx.fillStyle = "#c9d1d9";
+    ctx.fillText(String(n), padL + w + 6, y + 13);
+  });
+}
+
+function feedOppSummary(games) {
+  const opps = {}, cands = {};
+  for (const g of games) {
+    if (g.source !== "epoch") continue;
+    if (g.opponent) opps[g.opponent] = (opps[g.opponent] || 0) + 1;
+    if (g.candidate) cands[g.candidate] = (cands[g.candidate] || 0) + 1;
+  }
+  const top = (o) => {
+    const es = Object.entries(o).sort((a, b) => b[1] - a[1]).slice(0, 6);
+    return es.length
+      ? es.map(([k, n]) => `<div class="feedmeta">${esc(k)} <span class="chip static">×${n}</span></div>`).join("")
+      : `<div class="muted">—</div>`;
+  };
+  return `<div class="muted" style="font-size:11px;margin-bottom:4px">opponents</div>${top(opps)}
+    <div class="muted" style="font-size:11px;margin:8px 0 4px">candidates</div>${top(cands)}`;
+}
+
+function feedRow(g) {
+  const res = g.candidate_won === null ? "draw" : g.candidate_won ? "win" : "loss";
+  const resLabel = res === "draw" ? "DRAW" : res === "win" ? "WIN" : "LOSS";
+  const age = feedAgeSec(g.completed_at);
+  const bad = (g.illegal_count ?? 0) > 0
+    ? ` <span class="err" title="${esc(g.exception || "illegal actions")}">⚠${g.illegal_count}</span>`
+    : "";
+  const src = g.source === "match"
+    ? `<span class="clickable" onclick="openMatch(${g.match_id})">⚔ match #${g.match_id}</span>`
+    : `<span class="muted">#${g.epoch_id} gen ${g.generation}</span>`;
+  return `<div class="feedrow">
+    <span class="reschip ${res}">${resLabel}</span>
+    <span class="clickable" onclick="openGame('${esc(g.game_id)}')" title="play-by-play replay">${esc(g.seat0)} <span class="muted">vs</span> ${esc(g.seat1)}</span>${bad}
+    ${src}
+    <span class="feedmeta">${g.turns ?? "?"} turns · ${g.actions ?? "?"} actions · ${fmtMs(g.duration_ms)}</span>
+    ${g.client ? `<span class="feedmeta">@${esc(g.client)}${g.engine_commit ? " · " + esc(String(g.engine_commit).slice(0, 9)) : ""}</span>` : ""}
+    ${g.draw_reason ? `<span class="feedmeta">${esc(g.draw_reason)}</span>` : ""}
+    <span class="feedmeta" style="margin-left:auto">${age != null ? relSec(age) : "?"}</span>
+  </div>`;
+}
+
+function renderFeed() {
+  if (!FEED) return;
+  const games = FEED.games;
+  const st = feedStats(games);
+  const prog = FEED.progress || [];
+  const main = $("main");
+  const scroll = main.scrollTop;
+  const wr = st.winRate != null ? Math.round(st.winRate * 100) + "%" : "—";
+  const rate = st.rate != null ? st.rate.toFixed(1) + "/h" : "—";
+  main.innerHTML = `
     <div class="card">
-      <h3>Epochs</h3>
-      ${ov.epochs.length ? `<table>
-        <tr><th>#</th><th>name</th><th>strategy</th><th>status</th>
-            <th>progress</th><th>generation</th><th>agent</th><th>created</th></tr>
-        ${ov.epochs.map((e) => `
-        <tr class="clickable" onclick="openEpoch(${e.epoch_id})">
-          <td>${e.epoch_id}</td><td>${esc(e.name || "")}</td>
-          <td>${esc(e.breed_strategy)}</td>
-          <td><span class="badge ${e.status}">${e.status}</span></td>
-          <td><span class="bar"><div style="width:${(e.progress * 100).toFixed(1)}%"></div></span>
-              <span class="muted"> ${e.units.done}/${e.units.total}</span></td>
-          <td>${e.current_generation < 0 ? "—" : e.current_generation} / ${e.max_generations - 1}</td>
-          <td>${esc(e.agent)}</td>
-          <td class="muted">${esc((e.created_at || "").replace("T", " ").slice(0, 19))}</td>
-        </tr>`).join("")}
-      </table>` : `<div class="muted">No epochs yet — POST /api/epochs to create one.</div>`}
+      <h3>Live feed <span class="muted" style="font-weight:normal">— completed games as they arrive · newest first · auto 5s</span></h3>
+      <div class="feedstats">
+        <div class="statcard"><div class="v">${st.n}</div><div class="l">games in window</div></div>
+        <div class="statcard"><div class="v">${wr}</div><div class="l">win rate · evolved decks</div></div>
+        <div class="statcard"><div class="v">${rate}</div><div class="l">completion rate</div></div>
+        <div class="statcard"><div class="v">${Object.keys(st.clients).length}</div><div class="l">active clients</div></div>
+        <div class="statcard"><div class="v">${st.lastAge != null ? relSec(st.lastAge) : "—"}</div><div class="l">last game</div></div>
+      </div>
+      ${prog.map((p) => `
+        <div class="genprog">
+          <span class="clickable" onclick="openEpoch(${p.epoch_id})">epoch #${p.epoch_id} ${esc(p.name)}</span>
+          <span class="muted">gen ${p.generation}</span>
+          <span class="bar"><div style="width:${p.total ? ((p.done + p.assigned) / p.total * 100).toFixed(1) : 0}%"></div></span>
+          <span class="muted">${p.done}/${p.total} done${p.assigned ? " · " + p.assigned + " running" : ""}</span>
+        </div>`).join("")}
+    </div>
+    <div class="vizgrid">
+      <div class="card"><h3>Win-rate trend · rolling 10</h3><canvas id="cvWinrate" width="600" height="180"></canvas></div>
+      <div class="card"><h3>Results · evolved decks</h3><canvas id="cvWld" width="600" height="120"></canvas></div>
+      <div class="card"><h3>Fleet throughput · window</h3><canvas id="cvFleet" width="600" height="230"></canvas></div>
+      <div class="card"><h3>What the fleet is playing</h3>${feedOppSummary(games)}</div>
     </div>
     <div class="card">
-      <h3>Clients</h3>
-      ${ov.clients.length ? `<table>
-        <tr><th>client</th><th>capacity</th><th>games</th><th>avg game</th><th>engine</th><th>last heartbeat</th><th>first seen</th></tr>
-        ${ov.clients.map((c) => `
-        <tr><td>${esc(c.client_id)}</td><td>${c.capacity}</td>
-            <td>${c.games ?? 0}</td>
-            <td>${fmtMs(c.avg_game_ms)}</td>
-            <td class="muted">${esc(c.engine_commit || (c.engines || [])[0] || "?").slice(0, 12)}</td>
-            <td>${relSec(c.age_sec)}</td>
-            <td class="muted">${esc((c.first_seen || "").replace("T", " ").slice(0, 19))}</td></tr>`).join("")}
-      </table>` : `<div class="muted">No clients registered.</div>`}
+      <h3>Games</h3>
+      ${games.length ? games.map(feedRow).join("") : `<div class="muted">No completed games yet.</div>`}
     </div>`;
+  drawWinrate(games);
+  drawWLD(st);
+  drawFleet(st);
+  main.scrollTop = scroll;
 }
 
 // ---------- api keys ----------
@@ -2965,6 +3192,8 @@ window.addEventListener("hashchange", () => {
 
 // ---------- boot ----------
 (async function boot() {
+  // Persisted desktop sidebar collapse (the mobile drawer is unaffected).
+  try { if (localStorage.getItem("mtgNavClosed") === "1") document.body.classList.add("navclosed"); } catch (e) {}
   // Match view: game rows in the candidate drawer open the play-by-play replay.
   $("drawer").addEventListener("click", (ev) => {
     const tr = ev.target.closest("tr[data-game]");

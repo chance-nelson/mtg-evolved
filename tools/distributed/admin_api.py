@@ -584,3 +584,117 @@ def candidate(state, cand_id: int) -> dict:
         "ancestors": ancestors,
         "children": children,
     }
+
+# --- live feed ----------------------------------------------------------------
+
+def _parse_result_row(row_text: str) -> dict | None:
+    """Parse a results.csv row (the 17-field format submit_result stores).
+
+    The exception field may itself contain commas, so the row is split as
+    15 fixed fields, a joined exception, and the trailing stream hash."""
+    parts = (row_text or "").split(",")
+    if len(parts) < 17:
+        return None
+
+    def _int(s):
+        try:
+            return int(s)
+        except (ValueError, TypeError):
+            return None
+
+    return {
+        "matchup": parts[0],
+        "game_index": _int(parts[1]),
+        "seat0": parts[2],
+        "seat1": parts[3],
+        "seed": _int(parts[4]),
+        "winner_seat": _int(parts[5]) if parts[5] else None,
+        "winner_bot": parts[6] or None,
+        "turns": _int(parts[7]),
+        "actions": _int(parts[8]),
+        "duration_ms": _int(parts[9]),
+        "seat0_life": _int(parts[10]),
+        "seat1_life": _int(parts[11]),
+        "completed": parts[12] == "true",
+        "illegal_count": _int(parts[13]),
+        "draw_reason": parts[14] or None,
+        "exception": ",".join(parts[15:-1]) or None,
+        "stream_hash": parts[-1] or None,
+    }
+
+
+def recent_feed(state, limit: int = 100) -> dict:
+    """Live feed of recently completed games — epoch work units and user
+    match games, newest first — plus the current-generation progress of
+    every running epoch. Panel overview visualizations read this."""
+    limit = max(1, min(int(limit), 500))
+    with state._lock:
+        # INDEXED BY is load-bearing: sqlite 3.46's costing ignores the
+        # partial index's ORDER BY elimination and prefers sorting ~200k
+        # done rows (~2s), while 3.54 picks the index on its own (~1ms).
+        # The hint is deterministic on both, and idx_wu_done_recent ships
+        # in OPERATIONAL_SCHEMA, so it always exists when this runs.
+        rows = _rows(state.conn,
+            "SELECT 'epoch' AS source, game_id, epoch_id, NULL AS match_id, "
+            "generation, candidate, opp_name, completed_at, assigned_at, "
+            "row_text, metadata_json FROM work_units "
+            "INDEXED BY idx_wu_done_recent "
+            "WHERE state='done' AND row_text IS NOT NULL "
+            "ORDER BY completed_at DESC LIMIT ?", (limit,))
+        rows += _rows(state.conn,
+            "SELECT 'match' AS source, game_id, NULL AS epoch_id, match_id, "
+            "NULL AS generation, candidate, opp_name, completed_at, assigned_at, "
+            "row_text, metadata_json FROM match_games "
+            "WHERE state='done' AND row_text IS NOT NULL "
+            "ORDER BY completed_at DESC LIMIT ?", (limit,))
+        rows.sort(key=lambda r: r["completed_at"] or "", reverse=True)
+
+        games = []
+        for r in rows[:limit]:
+            res = _parse_result_row(r["row_text"])
+            if res is None:
+                continue
+            md = {}
+            try:
+                md = json.loads(r["metadata_json"] or "{}")
+            except (ValueError, TypeError):
+                pass
+            # Candidate-centric outcome: which seat held the tracked deck?
+            cand_seat = None
+            if r["candidate"]:
+                for seat, name in ((0, res["seat0"]), (1, res["seat1"])):
+                    if name == r["candidate"]:
+                        cand_seat = seat
+                        break
+            won = None
+            if cand_seat is not None and res["winner_seat"] is not None:
+                won = res["winner_seat"] == cand_seat
+            games.append({
+                "source": r["source"], "game_id": r["game_id"],
+                "epoch_id": r["epoch_id"], "match_id": r["match_id"],
+                "generation": r["generation"],
+                "candidate": r["candidate"], "opponent": r["opp_name"],
+                "completed_at": r["completed_at"], "assigned_at": r["assigned_at"],
+                "client": md.get("client"), "engine_commit": md.get("engine_commit"),
+                "wall_ms": md.get("wall_ms"),
+                "candidate_won": won, **res,
+            })
+
+        progress = []
+        for ep in _rows(state.conn, "SELECT epoch_id, name, current_generation "
+                                    "FROM epochs WHERE status='running'"):
+            gen = ep["current_generation"]
+            if gen is None or gen < 0:
+                continue
+            # fetchone() returns a tuple here: _rows() resets row_factory
+            # to None, and this read must not depend on that side effect.
+            row = state.conn.execute(
+                "SELECT SUM(state='done'), SUM(state='assigned'),"
+                " COUNT(*) FROM work_units"
+                " WHERE epoch_id=? AND generation=?",
+                (ep["epoch_id"], gen)).fetchone()
+            progress.append({"epoch_id": ep["epoch_id"], "name": ep["name"],
+                             "generation": gen, "done": row[0] or 0,
+                             "assigned": row[1] or 0,
+                             "total": row[2]})
+        return {"games": games, "progress": progress}

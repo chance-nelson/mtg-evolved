@@ -276,6 +276,18 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/admin/api/overview":
             self._guarded(lambda: self._send(200, admin_api.overview(self.state)))
             return
+        if path == "/admin/api/feed":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            limit = 100
+            for kv in qs.split("&"):
+                if kv.startswith("limit="):
+                    try:
+                        limit = int(kv[6:])
+                    except ValueError:
+                        pass
+            self._guarded(lambda l=limit:
+                          self._send(200, admin_api.recent_feed(self.state, l)))
+            return
         if path.startswith("/admin/api/epoch/"):
             ident = path.rsplit("/", 1)[1]
             if ident.isdigit():

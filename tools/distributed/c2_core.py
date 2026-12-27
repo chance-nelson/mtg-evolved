@@ -114,6 +114,14 @@ CREATE TABLE IF NOT EXISTS work_units (
 );
 CREATE INDEX IF NOT EXISTS idx_wu_state ON work_units(state, work_id);
 CREATE INDEX IF NOT EXISTS idx_wu_epoch_gen ON work_units(epoch_id, generation, state);
+-- Partial index for the admin live feed: the newest-done query filters on
+-- exactly these predicates and orders by completed_at, so it becomes an
+-- index scan instead of a sort over ~200k rows (~2s -> ~1ms). recent_feed
+-- references it via INDEXED BY — the sqlite 3.46 planner won't choose it
+-- on its own (costing gap fixed in 3.54).
+CREATE INDEX IF NOT EXISTS idx_wu_done_recent
+    ON work_units(completed_at DESC)
+    WHERE state='done' AND row_text IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS api_keys (
   key_id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -355,6 +363,17 @@ class C2State:
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(deck_ga_db.SCHEMA)
         self.conn.executescript(OPERATIONAL_SCHEMA)
+        # The live-feed partial index is only chosen by the query planner
+        # once table statistics exist; refresh them once per database.
+        # (sqlite_stat1 itself only appears after the first ANALYZE.)
+        try:
+            has_stat = self.conn.execute(
+                "SELECT 1 FROM sqlite_stat1 WHERE idx='idx_wu_done_recent'"
+            ).fetchone()
+        except sqlite3.OperationalError:
+            has_stat = None
+        if not has_stat:
+            self.conn.execute("ANALYZE work_units")
         self._migrate()
         self.conn.execute(
             "INSERT OR REPLACE INTO meta(key, value) VALUES('schema_version', ?)",

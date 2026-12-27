@@ -863,10 +863,17 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         # The mobile nav drawer is part of the served panel.
         self.assertIn("hamburger", body)
         self.assertIn("navbackdrop", body)
+        # Desktop sidebar collapse + the live-feed overview shipped with it;
+        # the Clients sidebar section is gone.
+        self.assertIn("navclosed", body)
+        self.assertIn("/admin/api/feed", body)
+        self.assertNotIn("clientlist", body)
+        self.assertNotIn("<h2>Clients</h2>", body)
 
     def test_admin_api_requires_token(self):
         for path in ("/admin/api/overview", "/admin/api/epoch/1",
-                     "/admin/api/run/1/lineage", "/admin/api/candidate/1"):
+                     "/admin/api/run/1/lineage", "/admin/api/candidate/1",
+                     "/admin/api/feed"):
             status, _ = self._get(path, token=None)
             self.assertEqual(status, 401, path)
             status, _ = self._get(path, token="wrong")
@@ -878,6 +885,90 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
             status, body = self._get(path)
             self.assertEqual(status, 404, path)
             self.assertIn("error", body)
+
+    def test_live_feed(self):
+        # Epoch games through the real drain path, plus one user-match game
+        # row and a second running epoch for the progress bar.
+        status, body = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "population": 3, "games_per_matchup": 2, "max_generations": 1,
+            "elites": 1, "name": "feed-epoch"})
+        self.assertEqual(status, 200)
+        epoch_id = body["epoch_id"]
+        self._post("/api/register", {"client_id": "feed-test", "capacity": 2,
+                                     "engine_commit": "feedbeef1"})
+        drain_epoch(self.state, client="feed-test",
+                    winner=lambda cand: cand == "g0_c00")
+        # A second epoch left running with pending units (created after the
+        # drain — drain_epoch empties every pending unit, not just one epoch).
+        status, body2 = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "population": 3, "games_per_matchup": 2, "max_generations": 1,
+            "elites": 1, "name": "feed-running"})
+        self.assertEqual(status, 200)
+        running_id = body2["epoch_id"]
+        # A user-match game, inserted the way the match path writes results
+        # (parent match row first — match_games.match_id is a real FK).
+        self.state.conn.execute(
+            "INSERT INTO user_matches (deck_a_name, deck_a_json, deck_b_name,"
+            " deck_b_json, games, agent, max_turns, timeout_sec, created_at)"
+            " VALUES ('deckA', '{}', 'deckB', '{}', 1, 'x', 50, 600,"
+            " '2026-12-28T00:00:00Z')")
+        match_id = self.state.conn.execute(
+            "SELECT last_insert_rowid()").fetchone()[0]
+        match_row = fake_row({"game_id": "fm1-g0", "seed": 7,
+                              "deck_a": {"name": "deckA"},
+                              "deck_b": {"name": "deckB"}}, 0)
+        self.state.conn.execute(
+            "INSERT INTO match_games (game_id, match_id, game_index, candidate,"
+            " opp_name, seed, deck_a_json, deck_b_json, agent, max_turns,"
+            " timeout_sec, state, client_id, attempts, created_at, assigned_at,"
+            " completed_at, row_text, metadata_json) VALUES"
+            " ('fm1-g0', ?, 0, 'deckA', 'deckB', 7, '{}', '{}', 'x', 50, 600,"
+            " 'done', 'feed-test', 1, '2026-12-28T00:00:00Z',"
+            " '2026-12-28T00:00:01Z', '2026-12-28T00:05:00Z', ?, ?)",
+            (match_id, match_row,
+             '{"client": "feed-test", "engine_commit": "feedbeef1"}'))
+        self.state.conn.commit()
+
+        status, feed = self._get("/admin/api/feed")
+        self.assertEqual(status, 200)
+        games = feed["games"]
+        self.assertTrue(games)
+        stamps = [g["completed_at"] for g in games]
+        self.assertEqual(stamps, sorted(stamps, reverse=True))
+        self.assertEqual({g["source"] for g in games}, {"epoch", "match"})
+
+        mg = next(g for g in games if g["source"] == "match")
+        self.assertEqual(mg["game_id"], "fm1-g0")
+        self.assertEqual(mg["turns"], 20)
+        self.assertEqual(mg["duration_ms"], 1000)
+        self.assertEqual(mg["client"], "feed-test")
+        self.assertTrue(mg["candidate_won"])  # deckA (seat 0) won
+
+        # The feed is global — other tests' epochs may appear too — so
+        # scope the per-epoch assertions to this test's epoch.
+        epoch_games = [g for g in games
+                       if g["source"] == "epoch" and g["epoch_id"] == epoch_id]
+        self.assertTrue(epoch_games)
+        for g in epoch_games:
+            self.assertEqual(g["candidate_won"], g["candidate"] == "g0_c00")
+
+        # The running epoch shows up in the progress bar.
+        prog = {p["epoch_id"]: p for p in feed["progress"]}
+        self.assertIn(running_id, prog)
+        self.assertGreater(prog[running_id]["total"], 0)
+        self.assertEqual(prog[running_id]["done"], 0)
+
+        # limit is honoured.
+        status, feed = self._get("/admin/api/feed?limit=3")
+        self.assertEqual(status, 200)
+        self.assertLessEqual(len(feed["games"]), 3)
+
+        # Cleanup: stop the running epoch so its pending units don't leak
+        # into other tests sharing the server fixture's queue.
+        status, _ = self._post(f"/api/epochs/{running_id}/stop")
+        self.assertEqual(status, 200)
 
     def test_full_admin_flow(self):
         # An epoch through two generations, drained deterministically: the
