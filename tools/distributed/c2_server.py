@@ -302,6 +302,32 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(lambda e=eid:
                           self._send(200, {"names": admin_api.ref_names(self.state, e)}))
             return
+        if path == "/admin/api/candidate_list":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            vals = parse_qs(qs).get("epoch", [])
+            eid = int(vals[0]) if vals and vals[0].isdigit() else -1
+            self._guarded(lambda e=eid:
+                          self._send(200, admin_api.candidate_list(self.state, e)))
+            return
+        if path == "/admin/api/compare":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            qp = parse_qs(qs)
+            vals = [qp.get("epoch", [""])[0], qp.get("a", [""])[0], qp.get("b", [""])[0]]
+            if all(v.isdigit() for v in vals):
+                e, ca, cb = (int(v) for v in vals)
+                self._guarded(lambda: self._send(
+                    200, admin_api.compare(self.state, e, ca, cb)))
+            else:
+                self._guarded(lambda: self._send(
+                    400, {"error": "compare needs epoch, a, b (integers)"}))
+            return
+        if path == "/admin/api/card_usage":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            vals = parse_qs(qs).get("epoch", [])
+            eid = int(vals[0]) if vals and vals[0].isdigit() else -1
+            self._guarded(lambda e=eid:
+                          self._send(200, admin_api.card_usage(self.state, e)))
+            return
         if path.startswith("/admin/api/epoch/"):
             ident = path.rsplit("/", 1)[1]
             if ident.isdigit():

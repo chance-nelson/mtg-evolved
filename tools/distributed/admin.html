@@ -210,6 +210,10 @@
                            filter: drop-shadow(0 2px 8px rgba(0,0,0,.6)); }
   /* decklist thumbnails (drawer) */
   .deckrow { display: flex; align-items: center; gap: 5px; margin: 2px 0; }
+  .cmpgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+  @media (max-width: 768px) { .cmpgrid { grid-template-columns: 1fr; } }
+  .cmpmiss { background: rgba(240, 98, 146, 0.16); border-radius: 3px; }
+  .cmpdiff { background: rgba(255, 183, 77, 0.14); border-radius: 3px; }
   .dimg { width: 21px; height: 29px; object-fit: cover; border-radius: 2px;
           border: 1px solid var(--border); background: #21262d; flex: none; }
   /* loading feedback */
@@ -1447,6 +1451,7 @@ async function openEpoch(id, keepDrawer) {
       <div class="card">
         <h3>Epoch #${d.epoch_id} — ${esc(d.name || "")}
           <span class="badge ${d.status}">${d.status}</span>
+          <button style="float:right" onclick="location.hash='#compare/${d.epoch_id}'" title="compare two decks of this epoch">Compare ▸</button>
           <button style="float:right" onclick="openLineage(${d.run_id}, '${esc(d.name || "")}')">View lineage ▸</button>
         </h3>
         <div class="kv">
@@ -1492,6 +1497,10 @@ async function openEpoch(id, keepDrawer) {
         <h3>Top 10% decks <span class="muted" style="font-weight:normal">— whole epoch, recomputed each refresh</span></h3>
         ${topDecksHtml(d)}
       </div>
+      <div class="card">
+        <h3>Card usage <span class="muted" style="font-weight:normal">— top decile of the epoch</span></h3>
+        <div id="usagecard"><span class="muted">loading…</span></div>
+      </div>
       ${(d.archive && d.archive.size) ? `<div class="card">
         <h3>MESB archive <span class="muted" style="font-weight:normal">(${d.archive.size} incumbents · ${d.archive.grid_shape.join("×")} · X = mean turns → · Y = non-creature ratio ↑${archIs3d(d.archive) ? " · Z = color entropy" : ""})</span>${archIs3d(d.archive) ? ` <button id="arch3dbtn" style="float:right" onclick="toggleArch3d()" title="toggle a rotatable 3D scatter of all incumbents">${_arch3dOn ? "2D grid" : "3D view"}</button>` : ""}</h3>
         <div id="archview">${archViewHtml(d.archive)}</div>
@@ -1524,6 +1533,7 @@ async function openEpoch(id, keepDrawer) {
             ${s.cards.length ? "" : '<span class="muted">(not queued yet)</span>'}</summary>
           ${s.cards.length ? deckListCards(s.cards) : ""}</details>`).join("")}
       </div>`;
+    patchUsageCard(d.epoch_id);
     if (_arch3dOn && archIs3d(d.archive)) mountArch3d();
     if (savedDetails) document.querySelectorAll("#main details").forEach((el) => {
       if (savedDetails.has(detailsKey(el))) el.open = true;
@@ -3294,6 +3304,7 @@ async function openCandidate(candId) {
         ${c.wins}-${c.losses}${c.draws ? "-" + c.draws : ""} in ${c.games} games
         ${d.gen_rank ? `· rank ${d.gen_rank}/${d.gen_size} this generation` : ""}
         ${c.incomplete ? '<span class="draw"> (incomplete)</span>' : ""}</div>
+      ${c.epoch_id ? `<button style="margin:6px 0" onclick="location.hash='#compare/${c.epoch_id}/${c.cand_id}'" title="compare this deck with another candidate of the epoch">Compare decks…</button>` : ""}
       <div style="margin:8px 0">
         parents:
         ${c.parent_a || c.parent_b
@@ -3388,8 +3399,173 @@ function stopAuto() { if (AUTO_TIMER) clearInterval(AUTO_TIMER); }
 // route), #game/<gameId>, #keys, #leaderboard. View functions sync the hash;
 // a debounced hashchange handler applies it, so browser back/forward traverse
 // panel views and shared links land on the right view after login.
+// ---------- deck compare ----------
+let CMP_CANDS = [];  // candidate_list of the epoch being compared
+
+async function openCompare(epochId, aId, bId) {
+  const gen = ++NAV_GEN;
+  syncHash(`#compare/${epochId}${aId ? "/" + aId : ""}${bId ? "/" + bId : ""}`);
+  VIEW = { kind: "compare", id: epochId, a: aId, b: bId };
+  renderSidebar();
+  closeDrawer();
+  $("main").innerHTML = loadingCard(`compare · epoch #${epochId}`);
+  try {
+    const cl = await api(`/admin/api/candidate_list?epoch=${epochId}`);
+    if (gen !== NAV_GEN) return;
+    CMP_CANDS = cl.candidates || [];
+    const opts = CMP_CANDS.map((c) =>
+      `<option value="${c.cand_id}">gen ${c.gen} · ${esc(c.name)} · F ${fitText(c.fitness)}</option>`).join("");
+    const has = (id) => CMP_CANDS.some((c) => c.cand_id === id);
+    const defA = has(aId) ? aId : (CMP_CANDS[0] || {}).cand_id;
+    const defB = has(bId) ? bId : ((CMP_CANDS[1] || CMP_CANDS[0] || {}).cand_id);
+    $("main").innerHTML = `
+      <div class="card">
+        <h3>Deck compare — epoch #${epochId}
+          <button style="float:right" onclick="location.hash='#epoch/${epochId}'">◂ Back to epoch</button></h3>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <select id="cmpA" style="max-width:340px">${opts}</select>
+          <span class="muted">vs</span>
+          <select id="cmpB" style="max-width:340px">${opts}</select>
+          <button onclick="runCompare()">Compare</button>
+        </div>
+      </div>
+      <div id="cmpbody"></div>`;
+    if (defA != null) $("cmpA").value = defA;
+    if (defB != null) $("cmpB").value = defB;
+    if (defA && defB && defA !== defB) runCompare();
+    else $("cmpbody").innerHTML = `<div class="card muted">Pick two different decks to compare.</div>`;
+  } catch (e) {
+    if (gen === NAV_GEN) $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`;
+  }
+}
+
+async function runCompare() {
+  const epochId = VIEW.id, a = +$("cmpA").value, b = +$("cmpB").value;
+  if (!a || !b || a === b) {
+    $("cmpbody").innerHTML = `<div class="card muted">Pick two different decks.</div>`;
+    return;
+  }
+  $("cmpbody").innerHTML = loadingCard("compare");
+  try {
+    const d = await api(`/admin/api/compare?epoch=${epochId}&a=${a}&b=${b}`);
+    if (!VIEW || VIEW.kind !== "compare" || VIEW.id !== epochId) return;
+    $("cmpbody").innerHTML = compareHtml(d);
+  } catch (e) {
+    $("cmpbody").innerHTML = `<div class="card err">${esc(e.message)}</div>`;
+  }
+}
+
+function compareHtml(d) {
+  const a = d.a, b = d.b, h = d.h2h;
+  const stat = (label, val) => `<span class="chip static">${label}: <b>${val}</b></span>`;
+  const chips = [
+    stat("overlap", (100 * d.overlap).toFixed(1) + "%"),
+    d.embedding_similarity != null
+      ? stat("embedding cos", (100 * d.embedding_similarity).toFixed(1) + "%") : "",
+    stat("head-to-head", `${h.a}–${h.b}–${h.draw} <span class="muted">(${h.games} games)</span>`),
+  ].filter(Boolean).join(" ");
+  const col = (side) => {
+    const c = side === "a" ? a : b, o = side === "a" ? b : a;
+    const otherIdx = side === "a" ? 1 : 0;
+    const total = Object.values(c.cards).reduce((s, x) => s + x, 0);
+    const rows = Object.entries(c.cards)
+      .sort((x, y) => y[1] - x[1] || x[0].localeCompare(y[0]))
+      .map(([name, cnt]) => {
+        let cls = "", title = "";
+        if (!(name in o.cards)) { cls = " cmpmiss"; title = " not in the other deck"; }
+        else if (d.count_diff[name]) {
+          cls = " cmpdiff";
+          title = `this deck ×${cnt} · other ×${d.count_diff[name][otherIdx]}`;
+        }
+        return `<div class="deckrow${cls}" title="${esc(title)}"><span class="cnt">${cnt}</span> ${esc(name)}</div>`;
+      }).join("");
+    return `<div class="card" style="padding:10px">
+      <h3 style="margin:0 0 4px"><span class="chip static clickable" onclick="openCandidate(${c.cand_id})" title="open candidate drawer">${esc(c.name)} ▸</span>
+        <span class="fit" style="color:${fitColor(c.fitness)}">${fitText(c.fitness)}</span>
+        <span class="muted" style="font-weight:normal;font-size:12px">gen ${c.gen} · ${c.wins}-${c.losses}${c.draws ? "-" + c.draws : ""} · ${total} cards</span></h3>
+      <div class="scroll" style="max-height:420px">${rows}</div>
+    </div>`;
+  };
+  const diffList = (obj) => Object.keys(obj).length
+    ? Object.entries(obj).sort((x, y) => y[1] - x[1])
+        .map(([k, v]) => `<div>×${v} ${esc(k)}</div>`).join("")
+    : '<span class="muted">none</span>';
+  return `
+    <div class="card"><div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">${chips}
+      <span class="muted" style="font-size:11.5px">pink = only in this deck · amber = different count</span></div></div>
+    <div class="cmpgrid">${col("a")}${col("b")}</div>
+    <div class="card">
+      <h3>Diff</h3>
+      <div class="cmpgrid">
+        <div><div class="muted" style="margin-bottom:4px">Only in ${esc(a.name)}</div>
+          <div class="scroll" style="max-height:200px;font-size:12.5px">${diffList(d.only_a)}</div></div>
+        <div><div class="muted" style="margin-bottom:4px">Only in ${esc(b.name)}</div>
+          <div class="scroll" style="max-height:200px;font-size:12.5px">${diffList(d.only_b)}</div></div>
+      </div>
+      ${Object.keys(d.count_diff).length ? `<div class="muted" style="margin:8px 0 4px">Different counts (A → B)</div>
+        <div class="scroll" style="max-height:160px;font-size:12.5px">${Object.entries(d.count_diff).map(([k, v]) => `<div>${esc(k)}: ${v[0]} → ${v[1]}</div>`).join("")}</div>` : ""}
+    </div>`;
+}
+
+// ---------- card usage (top decile + trend) ----------
+async function patchUsageCard(epochId) {
+  try {
+    const u = await api(`/admin/api/card_usage?epoch=${epochId}`);
+    const el = $("usagecard");
+    if (el && VIEW && VIEW.kind === "epoch" && VIEW.id === epochId) {
+      el.innerHTML = usageCardHtml(u);
+    }
+  } catch (e) { /* the card keeps its loading text */ }
+}
+
+function usageCardHtml(u) {
+  const rows = (u.usage || []).slice(0, 15).map((c) => {
+    const pct = 100 * c.decks / u.total_decks;
+    return `<tr><td>${esc(c.card_name)}</td>
+      <td class="muted">${c.decks}/${u.total_decks}</td>
+      <td><span class="bar"><div style="width:${pct.toFixed(1)}%"></div></span> ${pct.toFixed(0)}%</td>
+      <td class="muted">${c.copies}</td></tr>`;
+  }).join("");
+  if (!rows) return `<div class="muted">No ranked decks yet.</div>`;
+  return `
+    <div class="muted" style="font-size:12px;margin-bottom:6px">top ${u.total_decks} of ${u.ranked} ranked decks</div>
+    <div class="scroll" style="max-height:300px"><table>
+      <tr><th>card</th><th>decks</th><th>usage</th><th>copies</th></tr>
+      ${rows}
+    </table></div>
+    ${usageTrendSvg(u.trend)}`;
+}
+
+const USAGE_COLORS = ["#4fc3f7", "#aed581", "#ffb74d", "#f06292", "#ba68c8"];
+
+function usageTrendSvg(t) {
+  const cards = (t && t.cards) || [], gens = (t && t.gens) || [];
+  if (!cards.length || !gens.length) return "";
+  const W = 560, H = 150, L = 32, R = 8, T = 8, B = 18;
+  const xs = gens.length > 1 ? (W - L - R) / (gens.length - 1) : 0;
+  let out = `<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;margin-top:10px">`;
+  for (const p of [0, 50, 100]) {
+    const y = T + (H - T - B) * (1 - p / 100);
+    out += `<line x1="${L}" y1="${y.toFixed(1)}" x2="${W - R}" y2="${y.toFixed(1)}" stroke="#333" stroke-width="1"/>`;
+    out += `<text x="${L - 4}" y="${(y + 3).toFixed(1)}" fill="#888" font-size="9" text-anchor="end">${p}%</text>`;
+  }
+  cards.forEach((c, i) => {
+    const pts = (t.usage[c] || [])
+      .map((v, j) => `${(L + j * xs).toFixed(1)},${(T + (H - T - B) * (1 - v / 100)).toFixed(1)}`)
+      .join(" ");
+    out += `<polyline points="${pts}" fill="none" stroke="${USAGE_COLORS[i % USAGE_COLORS.length]}" stroke-width="1.5"/>`;
+  });
+  out += `<text x="${L}" y="${H - 4}" fill="#888" font-size="9">gen ${gens[0]}</text>`;
+  out += `<text x="${W - R}" y="${H - 4}" fill="#888" font-size="9" text-anchor="end">gen ${gens[gens.length - 1]}</text>`;
+  out += `</svg><div style="margin-top:4px">` +
+    cards.map((c, i) =>
+      `<span class="chip static" style="border-color:${USAGE_COLORS[i % USAGE_COLORS.length]}">${esc(c)}</span>`).join("") +
+    `</div><div class="muted" style="font-size:11px;margin-top:2px">share of each generation's top quartile</div>`;
+  return out;
+}
+
 const ROUTE_RE =
-  /^#(overview|matches|match\/\d+|keys|leaderboard|favorites|epoch\/\d+|lineage\/\d+|candidate\/\d+(\/full)?|game\/[A-Za-z0-9._-]+)$/;
+  /^#(overview|matches|match\/\d+|keys|leaderboard|favorites|epoch\/\d+|lineage\/\d+|candidate\/\d+(\/full)?|game\/[A-Za-z0-9._-]+|compare\/\d+(\/\d+)?(\/\d+)?)$/;
 
 function routeOfVIEW(v) {
   if (!v) return "#overview";
@@ -3402,6 +3578,7 @@ function routeOfVIEW(v) {
     case "match": return `#match/${v.id}`;
     case "leaderboard": return "#leaderboard";
     case "favorites": return "#favorites";
+    case "compare": return `#compare/${v.id}${v.a ? "/" + v.a : ""}${v.b ? "/" + v.b : ""}`;
     default: return "#overview";
   }
 }
@@ -3454,6 +3631,7 @@ function applyRoute(hash) {
     else if (name === "match") openMatch(+arg);
     else if (name === "leaderboard") openLeaderboard();
     else if (name === "favorites") openFavorites();
+    else if (name === "compare") openCompare(+arg, parts[2] ? +parts[2] : 0, parts[3] ? +parts[3] : 0);
   } finally { ROUTE_SUPPRESS = false; }
 }
 

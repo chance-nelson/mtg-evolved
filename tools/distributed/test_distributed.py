@@ -1161,6 +1161,58 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         self.assertTrue(any(g["unit_game_id"] for g in det2["games"]),
                         "no game linked to a work unit")
 
+    def test_compare_and_usage_endpoints(self):
+        """Deck compare + card-usage analytics over a drained epoch."""
+        status, body = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "population": 3, "games_per_matchup": 2, "max_generations": 1,
+            "elites": 1, "name": "compare-epoch"})
+        self.assertEqual(status, 200)
+        epoch_id = body["epoch_id"]
+        self._post("/api/register", {"client_id": "cmp-test", "capacity": 2,
+                                     "engine_commit": "cmp1"})
+        drain_epoch(self.state, client="cmp-test", winner=lambda c: c == "g0_c00")
+
+        status, cl = self._get(f"/admin/api/candidate_list?epoch={epoch_id}")
+        self.assertEqual(status, 200)
+        cands = cl["candidates"]
+        self.assertGreaterEqual(len(cands), 2)
+        a, b = cands[0]["cand_id"], cands[1]["cand_id"]
+
+        status, cmp_ = self._get(f"/admin/api/compare?epoch={epoch_id}&a={a}&b={b}")
+        self.assertEqual(status, 200)
+        self.assertEqual(cmp_["a"]["cand_id"], a)
+        self.assertEqual(cmp_["b"]["cand_id"], b)
+        # The candidate payload carries the epoch id so the drawer can link
+        # into the compare view.
+        status, cand = self._get(f"/admin/api/candidate/{a}")
+        self.assertEqual(status, 200)
+        self.assertEqual(cand["candidate"]["epoch_id"], epoch_id)
+        self.assertIsInstance(cmp_["overlap"], float)
+        # StubGraph has no vectors: embedding similarity degrades to None.
+        self.assertIsNone(cmp_["embedding_similarity"])
+        self.assertIsInstance(cmp_["only_a"], dict)
+        self.assertIsInstance(cmp_["only_b"], dict)
+        self.assertIsInstance(cmp_["count_diff"], dict)
+        self.assertEqual(cmp_["h2h"]["games"], 0)  # gen-0 seeds never meet
+
+        status, _ = self._get(f"/admin/api/compare?epoch={epoch_id}&a=x&b=1")
+        self.assertEqual(status, 400)
+        status, _ = self._get(f"/admin/api/compare?epoch=99999&a={a}&b={b}")
+        self.assertEqual(status, 404)
+
+        status, cu = self._get(f"/admin/api/card_usage?epoch={epoch_id}")
+        self.assertEqual(status, 200)
+        self.assertGreater(cu["total_decks"], 0)
+        self.assertTrue(cu["usage"])
+        self.assertEqual(cu["trend"]["cards"],
+                         [u["card_name"] for u in cu["usage"][:5]])
+        self.assertTrue(cu["trend"]["gens"])
+        for c in cu["trend"]["cards"]:
+            self.assertEqual(len(cu["trend"]["usage"][c]),
+                             len(cu["trend"]["gens"]))
+        self._post(f"/api/epochs/{epoch_id}/stop")
+
 
 class TestNewPipeline(CoreFixture):
     """The PLAN.md pipeline through the C2: MESB archive, ε-lexicase breeding,

@@ -9,10 +9,20 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import sys
 import time
 from itertools import combinations
 from pathlib import Path
 
+import numpy as np
+
+# deck_ga lives one level up (tools/), and c2_server may import this module
+# before c2_core has put tools/ on sys.path — replicate c2_core's guard.
+TOOLS = Path(__file__).resolve().parent.parent
+if str(TOOLS) not in sys.path:
+    sys.path.insert(0, str(TOOLS))
+
+import deck_ga
 from c2_core import C2Error
 
 
@@ -507,6 +517,8 @@ def candidate(state, cand_id: int) -> dict:
         me = rows[0]
         run_id = _rows(state.conn, "SELECT run_id FROM candidates WHERE cand_id=?",
                        (cand_id,))[0]["run_id"]
+        er = _rows(state.conn, "SELECT epoch_id FROM epochs WHERE run_id=?", (run_id,))
+        epoch_id = er[0]["epoch_id"] if er else None
         all_cands = {r["name"]: _candidate_row(r) for r in
                      _rows(state.conn, f"{_CAND_SELECT} WHERE c.run_id=?", (run_id,))}
         decklist = _rows(state.conn,
@@ -596,7 +608,7 @@ def candidate(state, cand_id: int) -> dict:
              "favorite": bool(note_row[0]["favorite"])}
             if note_row else {"nickname": None, "favorite": False})
     return {
-        "candidate": {**_candidate_row(me), "run_id": run_id,
+        "candidate": {**_candidate_row(me), "run_id": run_id, "epoch_id": epoch_id,
                       "total_cards": meta["total_cards"], "lands": meta["lands"],
                       "deck_file": meta["deck_file"]},
         "note": note,
@@ -800,3 +812,142 @@ def card_types(state, names: list[str]) -> dict:
             out[n] = {"types": m.get("types") or [],
                       "subtypes": m.get("subtypes") or []}
     return out
+
+
+# --- deck compare / card usage (epoch analytics) ----------------------------
+
+def _epoch_run_id(state, epoch_id: int) -> int:
+    row = state.conn.execute(
+        "SELECT run_id FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()
+    if row is None:
+        raise C2Error(f"no such epoch {epoch_id}", 404)
+    return row[0]
+
+
+def candidate_list(state, epoch_id: int) -> dict:
+    """Every candidate of an epoch (ranked decks first by fitness, then
+    unranked newest-first) — the compare view's pickers."""
+    run_id = _epoch_run_id(state, epoch_id)
+    with state._lock:
+        rows = _rows(state.conn,
+            "SELECT c.cand_id, c.name, c.fitness, g.idx AS gen FROM candidates c"
+            " JOIN generations g ON g.gen_id=c.gen_id WHERE c.run_id=?"
+            " ORDER BY (c.fitness IS NULL), c.fitness DESC, g.idx DESC", (run_id,))
+    return {"candidates": rows}
+
+
+def _deck_embedding_similarity(state, cards_a: dict, cards_b: dict):
+    """Cosine between the two decks' mean card-embedding vectors (the .mtgvec
+    corpus). None when the vector graph isn't available or a deck has no
+    vectorised cards."""
+    try:
+        g = state.graph
+        if not hasattr(g, "unit") or g.unit is None:
+            return None
+
+        def embed(cards):
+            idxs = []
+            for name in cards:
+                i = g.stem_index.get(deck_ga.norm_name(name))
+                if i is not None:
+                    idxs.append(i)
+            if not idxs:
+                return None
+            v = g.unit[idxs].mean(axis=0)
+            nrm = float(np.linalg.norm(v))
+            return v / nrm if nrm else None
+
+        va, vb = embed(cards_a), embed(cards_b)
+        if va is None or vb is None:
+            return None
+        return round(float(np.dot(va, vb)), 4)
+    except Exception:
+        return None
+
+
+def compare(state, epoch_id: int, cand_a: int, cand_b: int) -> dict:
+    """Side-by-side deck comparison of two candidates of one epoch: decklists,
+    diff, list-overlap + embedding similarity, and the head-to-head record."""
+    run_id = _epoch_run_id(state, epoch_id)
+    with state._lock:
+        def deck_of(cid: int):
+            r = state.conn.execute(
+                "SELECT c.cand_id, c.name, c.fitness, c.wins, c.losses, c.draws,"
+                " c.games, g.idx AS gen FROM candidates c"
+                " JOIN generations g ON g.gen_id=c.gen_id"
+                " WHERE c.cand_id=? AND c.run_id=?", (cid, run_id)).fetchone()
+            if r is None:
+                return None
+            cards = dict(state.conn.execute(
+                "SELECT card_name, count FROM cards WHERE cand_id=?", (cid,)).fetchall())
+            # Index access: _rows() leaves row_factory None on the shared
+            # connection, so fetchone() may return a plain tuple.
+            return {"cand_id": r[0], "name": r[1], "fitness": r[2],
+                    "wins": r[3], "losses": r[4], "draws": r[5], "games": r[6],
+                    "gen": r[7], "cards": cards}
+
+        a, b = deck_of(cand_a), deck_of(cand_b)
+        if a is None or b is None:
+            raise C2Error("candidate not in this epoch", 404)
+        # Head-to-head from the games table (outcome is candidate-relative).
+        h2 = {"a": 0, "b": 0, "draw": 0, "games": 0}
+        for cid, outcome, n in state.conn.execute(
+                "SELECT cand_id, outcome, COUNT(*) FROM games"
+                " WHERE run_id=? AND ((cand_id=? AND opp_name=?)"
+                " OR (cand_id=? AND opp_name=?)) GROUP BY cand_id, outcome",
+                (run_id, cand_a, a["name"], cand_b, b["name"])):
+            h2["games"] += n
+            if outcome == "draw":
+                h2["draw"] += n
+            elif (cid == cand_a) == (outcome == "win"):
+                h2["a"] += n
+            else:
+                h2["b"] += n
+        overlap = round(deck_similarity(a["cards"], b["cards"]), 4)
+        emb = _deck_embedding_similarity(state, a["cards"], b["cards"])
+    return {"a": a, "b": b,
+            "only_a": {c: n for c, n in a["cards"].items() if c not in b["cards"]},
+            "only_b": {c: n for c, n in b["cards"].items() if c not in a["cards"]},
+            "count_diff": {c: [a["cards"][c], b["cards"][c]]
+                           for c in a["cards"]
+                           if c in b["cards"] and a["cards"][c] != b["cards"][c]},
+            "overlap": overlap, "embedding_similarity": emb, "h2h": h2}
+
+
+def card_usage(state, epoch_id: int) -> dict:
+    """Card usage across the epoch's top decile, plus a per-generation trend
+    for the five most-used cards (top quartile of each generation — a larger
+    sample than the decile, so the trend isn't pure noise)."""
+    run_id = _epoch_run_id(state, epoch_id)
+    with state._lock:
+        ranked = _rows(state.conn,
+            "SELECT cand_id FROM candidates WHERE run_id=? AND fitness IS NOT NULL"
+            " ORDER BY fitness DESC", (run_id,))
+        k = max(1, round(len(ranked) * 0.10))
+        top_ids = [r["cand_id"] for r in ranked[:k]]
+        q = ",".join("?" * len(top_ids)) if top_ids else "NULL"
+        usage = _rows(state.conn,
+            f"SELECT card_name, COUNT(*) AS decks, SUM(count) AS copies FROM cards"
+            f" WHERE cand_id IN ({q}) GROUP BY card_name"
+            " ORDER BY decks DESC, copies DESC", top_ids)
+        trend_cards = [u["card_name"] for u in usage[:5]]
+        trend = {"cards": trend_cards, "gens": [], "usage": {c: [] for c in trend_cards}}
+        for g in _rows(state.conn,
+                       "SELECT gen_id, idx FROM generations WHERE run_id=? ORDER BY idx",
+                       (run_id,)):
+            gen_cands = _rows(state.conn,
+                "SELECT cand_id FROM candidates WHERE gen_id=? AND fitness IS NOT NULL"
+                " ORDER BY fitness DESC", (g["gen_id"],))
+            gk = max(1, round(len(gen_cands) * 0.25))
+            gids = [r["cand_id"] for r in gen_cands[:gk]]
+            if not gids:
+                continue
+            gq = ",".join("?" * len(gids))
+            got = {r["card_name"]: r["decks"] for r in _rows(state.conn,
+                f"SELECT card_name, COUNT(*) AS decks FROM cards"
+                f" WHERE cand_id IN ({gq}) GROUP BY card_name", gids)}
+            trend["gens"].append(g["idx"])
+            for c in trend_cards:
+                trend["usage"][c].append(round(100.0 * got.get(c, 0) / len(gids), 1))
+    return {"total_decks": k, "ranked": len(ranked),
+            "usage": usage[:40], "trend": trend}
