@@ -1002,6 +1002,127 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         finally:
             srv._card_meta = None
 
+    def test_feed_series_window_aggregation(self):
+        # Series endpoint: SQL-bucketed throughput over a selectable window,
+        # client stats, and a parsed rolling win-rate series — including the
+        # window clamp, zero-fill, and short-lived cache the panel relies on.
+        # The test server is shared with other tests, so every count is a
+        # delta against a pre-insert baseline, and the fixture games sit ~58
+        # minutes into the 1h window (other tests' drains are seconds old),
+        # which also puts them first in the chronological win-rate series.
+        status, body = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "population": 1, "games_per_matchup": 1, "max_generations": 1,
+            "elites": 0, "name": "series-epoch"})
+        self.assertEqual(status, 200)
+        epoch_id = body["epoch_id"]
+        now = time.time()
+        import admin_api
+
+        def iso(ts):
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+        def unit(game_id, candidate, completed, row):
+            self.state.conn.execute(
+                "INSERT INTO work_units (game_id, epoch_id, generation,"
+                " candidate, opp_name, seed, deck_a_json, deck_b_json, agent,"
+                " max_turns, timeout_sec, state, client_id, attempts,"
+                " created_at, assigned_at, completed_at, row_text,"
+                " metadata_json) VALUES (?,?,0,?,?,?,'{}','{}','x',50,600,"
+                " 'done','series-test',1,?,?,?,?,?)",
+                (game_id, epoch_id, candidate, "poolA", 11,
+                 iso(now - 3600), iso(now - 3600), iso(completed), row,
+                 '{"client": "series-test"}'))
+
+        win_unit = {"deck_a": {"name": "g0_c00"},
+                    "deck_b": {"name": "poolA"}, "seed": 11}
+        draw_parts = fake_row(win_unit, 0).split(",")
+        draw_parts[5] = ""
+        draw_parts[6] = ""
+
+        def clear_series_cache():
+            c = getattr(self.state, "_series_cache", None)
+            if c is not None:
+                c.clear()
+
+        clear_series_cache()
+        base1 = admin_api.feed_series(self.state, 1)
+        clear_series_cache()
+        base6 = admin_api.feed_series(self.state, 6)
+        base1_sum = sum(b["n"] for b in base1["throughput"])
+        base6_sum = sum(b["n"] for b in base6["throughput"])
+
+        # ~58 minutes into the window: isolated from other tests' fresh games.
+        unit("sv-win", "g0_c00", now - 3530, fake_row(win_unit, 0))
+        unit("sv-loss", "g0_c00", now - 3520, fake_row(win_unit, 1))
+        unit("sv-draw", "g0_c00", now - 3510, ",".join(draw_parts))
+        # Outside the 1h window but inside 6h.
+        unit("sv-old", "g0_c00", now - 7200, fake_row(win_unit, 0))
+        # A match game in the same window (throughput only — the win-rate
+        # series tracks evolved-deck games).
+        self.state.conn.execute(
+            "INSERT INTO user_matches (deck_a_name, deck_a_json, deck_b_name,"
+            " deck_b_json, games, agent, max_turns, timeout_sec, created_at)"
+            " VALUES ('deckA', '{}', 'deckB', '{}', 1, 'x', 50, 600, ?)",
+            (iso(now - 3505),))
+        match_id = self.state.conn.execute(
+            "SELECT last_insert_rowid()").fetchone()[0]
+        self.state.conn.execute(
+            "INSERT INTO match_games (game_id, match_id, game_index, candidate,"
+            " opp_name, seed, deck_a_json, deck_b_json, agent, max_turns,"
+            " timeout_sec, state, client_id, attempts, created_at, assigned_at,"
+            " completed_at, row_text, metadata_json) VALUES"
+            " ('sv-m0', ?, 0, 'deckA', 'deckB', 7, '{}', '{}', 'x', 50, 600,"
+            " 'done', 'series-test', 1, ?, ?, ?, ?, ?)",
+            (match_id, iso(now - 3505), iso(now - 3505), iso(now - 3505),
+             fake_row({"deck_a": {"name": "deckA"},
+                       "deck_b": {"name": "deckB"}, "seed": 7}, 0),
+             '{"client": "series-test"}'))
+        # Don't let later tests' drain_epoch pick up this epoch's units.
+        self.state.conn.execute(
+            "UPDATE work_units SET state='failed' WHERE epoch_id=? "
+            "AND state='pending'", (epoch_id,))
+        self.state.conn.commit()
+
+        clear_series_cache()
+        status, s = self._get("/admin/api/feed_series?hours=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(s["hours"], 1)
+        self.assertEqual(s["bucket_sec"], 60)
+        # Zero-filled: one bucket per minute across the hour.
+        self.assertEqual(len(s["throughput"]), 61)
+        ts = [b["t"] for b in s["throughput"]]
+        self.assertEqual(ts, sorted(set(ts)))
+        # 3 recent epoch games + 1 match game added on top of the baseline.
+        self.assertEqual(sum(b["n"] for b in s["throughput"]), base1_sum + 4)
+        self.assertEqual(s["stats"]["n"], base1["stats"]["n"] + 4)
+        self.assertEqual(s["stats"]["clients"], base1["stats"]["clients"] + 1)
+        self.assertEqual(s["clients_map"].get("series-test"), 4)
+        # W-L-D covers epoch games only: win, loss, draw added.
+        self.assertEqual(s["wld"]["wins"] - base1["wld"]["wins"], 1)
+        self.assertEqual(s["wld"]["losses"] - base1["wld"]["losses"], 1)
+        self.assertEqual(s["wld"]["draws"] - base1["wld"]["draws"], 1)
+        # The fixture games are the oldest in the window, so they lead the
+        # chronological rolling-10 series: win, then loss.
+        self.assertEqual(s["winrate"][0], {"wr": 100.0, "n": 1})
+        self.assertEqual(s["winrate"][1], {"wr": 50.0, "n": 2})
+        self.assertEqual(s["winrate_n"] - base1["winrate_n"], 2)
+        self.assertFalse(s["winrate_capped"])
+
+        # Window clamps to the nearest supported size.
+        self.assertEqual(self._get("/admin/api/feed_series?hours=3")[1]["hours"], 1)
+        self.assertEqual(self._get("/admin/api/feed_series?hours=100")[1]["hours"], 168)
+        # The 6h window picks the old game back up (73 five-minute buckets).
+        clear_series_cache()
+        s6 = self._get("/admin/api/feed_series?hours=6")[1]
+        self.assertEqual(len(s6["throughput"]), 73)
+        self.assertEqual(sum(b["n"] for b in s6["throughput"]), base6_sum + 5)
+
+        # Short-lived cache: an immediate re-call returns the same object.
+        p1 = admin_api.feed_series(self.state, 1)
+        p2 = admin_api.feed_series(self.state, 1)
+        self.assertIs(p1, p2)
+
     def test_ref_names_endpoint_and_feed_resolution(self):
         # The engine labels pool opponents ref{i} everywhere; every view
         # should show the pool deck's real Name= line instead.

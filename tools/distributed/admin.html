@@ -946,7 +946,7 @@ async function refreshOverview() {
     OVERVIEW = await api("/admin/api/overview");
     $("statusdot").textContent = "connected";
     renderSidebar();
-    if (!VIEW || VIEW.kind === "overview") refreshFeed();
+    if (!VIEW || VIEW.kind === "overview") { refreshFeed(); refreshSeries(); }
     else if (VIEW.kind === "epoch") openEpoch(VIEW.id, true);
     else if (VIEW.kind === "keys" && !RENAMING) loadKeys();
     else if (VIEW.kind === "leaderboard") loadLeaderboard();
@@ -963,15 +963,29 @@ function openOverview() {
   syncHash("#overview");
   VIEW = { kind: "overview" };
   renderSidebar();
+  requestChartAnim();
   if (FEED) renderFeed();
   else $("main").innerHTML = `<div class="card muted">Loading live feed…</div>`;
   refreshFeed();
+  refreshSeries();
 }
 
 // ---------- live feed ----------
 let FEED = null;            // last /admin/api/feed payload
 let FEED_SIG = "";          // payload signature — re-render only when it changes
 let FEED_BUSY = false;
+let SERIES = null;            // last /admin/api/feed_series payload (chart window)
+let SERIES_BUSY = false;
+let SERIES_PAINTED = "";      // sig of the payload the charts currently show
+let CHART_ANIM_NEXT = false;  // the next chart paint animates (nav / window change)
+let SERIES_HOURS = 1;         // overview chart window, persisted across reloads
+try {
+  const _v = parseInt(localStorage.getItem("mtgFeedWindow") || "1", 10);
+  if ([1, 6, 24, 168].includes(_v)) SERIES_HOURS = _v;
+} catch (e) {}
+
+function requestChartAnim() { CHART_ANIM_NEXT = true; }
+function windowLabel() { return SERIES_HOURS === 168 ? "7d" : SERIES_HOURS + "h"; }
 
 function feedAgeSec(iso) {
   if (!iso) return null;
@@ -1013,6 +1027,62 @@ function feedStats(games) {
     rate: spanH > 0 ? games.length / spanH : null,
     lastAge: games.length ? feedAgeSec(games[0].completed_at) : null,
   };
+}
+
+function seriesSig(s) {
+  return s.hours + ":" + s.stats.n + ":" + s.throughput.length + ":"
+       + s.winrate.length + ":" + (s.wld.wins + s.wld.losses);
+}
+
+function seriesStats(s) {
+  const wld = s.wld || { wins: 0, losses: 0, draws: 0 };
+  const decided = wld.wins + wld.losses;
+  return {
+    n: (s.stats && s.stats.n) || 0,
+    wins: wld.wins, losses: wld.losses, draws: wld.draws,
+    winRate: decided ? wld.wins / decided : null,
+    clients: s.clients_map || {},
+    rate: (s.stats && s.stats.rate_per_h) || null,
+    lastAge: s.stats && s.stats.last ? feedAgeSec(s.stats.last) : null,
+  };
+}
+
+// Repaint stats + charts in place from the cached series payload — never
+// re-renders the page, so the window selector keeps focus.
+function patchSeriesCharts(animate) {
+  if (!SERIES) return;
+  const st = seriesStats(SERIES);
+  const row = $("feedstatsrow");
+  if (row) row.outerHTML = statsRowHtml(st, windowLabel());
+  drawThroughput(SERIES, animate);
+  drawWinrate(SERIES.winrate || [], animate);
+  drawWLD(st, animate);
+  drawFleet(st, animate);
+}
+
+async function refreshSeries() {
+  if (SERIES_BUSY || !VIEW || VIEW.kind !== "overview") return;
+  SERIES_BUSY = true;
+  try {
+    const s = await api(`/admin/api/feed_series?hours=${SERIES_HOURS}`);
+    const sig = seriesSig(s);
+    SERIES = s;
+    if (VIEW && VIEW.kind === "overview") {
+      const anim = CHART_ANIM_NEXT; CHART_ANIM_NEXT = false;
+      // renderFeed already painted this exact payload (it reads SERIES) —
+      // skip the repaint so its entry animation is not cut short.
+      if (anim || SERIES_PAINTED !== sig) patchSeriesCharts(anim);
+    }
+  } catch (e) {
+    // Server without the endpoint: charts fall back to the feed window.
+  } finally { SERIES_BUSY = false; }
+}
+
+function onFeedWindowChange(v) {
+  SERIES_HOURS = parseInt(v, 10) || 1;
+  try { localStorage.setItem("mtgFeedWindow", String(SERIES_HOURS)); } catch (e) {}
+  requestChartAnim();
+  refreshSeries();
 }
 
 // ---------- chart hover / tooltip / entry animation ----------
@@ -1127,44 +1197,67 @@ function chartEmpty(cv, msg) {
 // Live throughput: games completed per time bucket across the feed window
 // (epoch + match games — the fleet's raw output). Buckets adapt to the
 // window span; the right-hand label carries the overall rate.
-function drawThroughput(games) {
+function drawThroughput(data, animate = true) {
   const cv = $("cvThroughput");
   if (!cv || !cv.getContext) return;
   const W = cv.width, H = cv.height, padL = 36, padR = 8, padT = 8, padB = 20;
-  const times = [];
-  for (const g of games) {
-    const t = Date.parse(g.completed_at);
-    if (!isNaN(t)) times.push(t);
-  }
-  if (times.length < 2) {
-    CHART_GEO.cvThroughput = { pts: [], hit: 16, hover: -1, redraw: () => {} };
-    chartEmpty(cv, times.length ? "1 game" : "no games yet");
-    attachChartHover("cvThroughput");
-    return;
-  }
-  const ctx = cv.getContext("2d");
-  const t0 = Math.min(...times), t1 = Math.max(...times);
-  const span = Math.max(1, t1 - t0);
-  // ~5-minute buckets, between 4 and 24 of them across the window.
-  const nb = Math.max(4, Math.min(24, Math.round(span / 300000)));
-  const width = span / nb;
-  const counts = new Array(nb).fill(0);
-  for (const t of times) {
-    let b = Math.floor((t - t0) / width);
-    if (b >= nb) b = nb - 1;
-    counts[b]++;
-  }
-  const max = Math.max(...counts, 1);
-  const perHour = times.length / (span / 3600000);
   const fmt = (t) => {
     const d = new Date(t);
     return d.getHours() + ":" + String(d.getMinutes()).padStart(2, "0");
   };
-  const pts = counts.map((c, i) => ({
-    x: padL + (W - padL - padR) * (nb > 1 ? i / (nb - 1) : 0.5),
-    y: padT + (H - padT - padB) * (1 - c / max),
-    tip: `<b>${c} games</b> \u00b7 ${fmt(t0 + i * width)}\u2013${fmt(t0 + (i + 1) * width)}`,
-  }));
+  let pts, t0, t1, max, perHour;
+  if (Array.isArray(data)) {
+    // Fallback (no series endpoint): bucket the recent-games list client-side.
+    const times = [];
+    for (const g of data) {
+      const t = Date.parse(g.completed_at);
+      if (!isNaN(t)) times.push(t);
+    }
+    if (times.length < 2) {
+      CHART_GEO.cvThroughput = { pts: [], hit: 16, hover: -1, redraw: () => {} };
+      chartEmpty(cv, times.length ? "1 game" : "no games yet");
+      attachChartHover("cvThroughput");
+      return;
+    }
+    t0 = Math.min(...times); t1 = Math.max(...times);
+    const spanMs = Math.max(1, t1 - t0);
+    // ~5-minute buckets, between 4 and 24 of them across the window.
+    const nb = Math.max(4, Math.min(24, Math.round(spanMs / 300000)));
+    const width = spanMs / nb;
+    const counts = new Array(nb).fill(0);
+    for (const t of times) {
+      let b = Math.floor((t - t0) / width);
+      if (b >= nb) b = nb - 1;
+      counts[b]++;
+    }
+    max = Math.max(...counts, 1);
+    perHour = times.length / (spanMs / 3600000);
+    pts = counts.map((c, i) => ({
+      x: padL + (W - padL - padR) * (nb > 1 ? i / (nb - 1) : 0.5),
+      y: padT + (H - padT - padB) * (1 - c / max),
+      tip: `<b>${c} games</b> \u00b7 ${fmt(t0 + i * width)}\u2013${fmt(t0 + (i + 1) * width)}`,
+    }));
+  } else {
+    // Series mode: server-bucketed counts over the selected window.
+    const buckets = data.throughput || [];
+    if (buckets.length < 2) {
+      CHART_GEO.cvThroughput = { pts: [], hit: 16, hover: -1, redraw: () => {} };
+      chartEmpty(cv, "no games in window");
+      attachChartHover("cvThroughput");
+      return;
+    }
+    const bwMs = (data.bucket_sec || 300) * 1000;
+    t0 = buckets[0].t;
+    t1 = buckets[buckets.length - 1].t + bwMs;
+    max = Math.max(...buckets.map((b) => b.n), 1);
+    perHour = buckets.reduce((acc, b) => acc + b.n, 0) / Math.max(1, data.hours || 1);
+    pts = buckets.map((b, i) => ({
+      x: padL + (W - padL - padR) * (i / (buckets.length - 1)),
+      y: padT + (H - padT - padB) * (1 - b.n / max),
+      tip: `<b>${b.n} games</b> \u00b7 ${fmt(b.t)}\u2013${fmt(b.t + bwMs)}`,
+    }));
+  }
+  const ctx = cv.getContext("2d");
   const geo = { pts, hit: 16, hover: -1 };
   const base = H - padB;
   const frame = (p, hover) => {
@@ -1222,36 +1315,56 @@ function drawThroughput(games) {
   geo.redraw = (hover) => { geo.hover = hover; frame(1, hover); };
   CHART_GEO.cvThroughput = geo;
   attachChartHover("cvThroughput");
-  frame(0, -1);  // paint the baseline immediately — no flash
-  animateChart("cvThroughput", 350, (p) => frame(p, geo.hover));
+  if (animate) {
+    frame(0, -1);  // paint the baseline immediately — no flash
+    animateChart("cvThroughput", 350, (p) => frame(p, geo.hover));
+  } else {
+    stopChartAnim("cvThroughput");
+    frame(1, -1);
+  }
 }
 
 // Rolling-10 win-rate line over the chronological decided epoch games.
-function drawWinrate(games) {
+// Series mode accepts precomputed [{wr, n}] points; the games-array fallback
+// derives the rolling window client-side.
+function drawWinrate(data, animate = true) {
   const cv = $("cvWinrate");
   if (!cv || !cv.getContext) return;
   const W = cv.width, H = cv.height, padL = 36, padR = 8, padT = 8, padB = 8;
-  const seq = games.filter((g) => g.source === "epoch" && g.candidate_won !== null)
-                   .reverse();
-  if (seq.length < 2) {
+  const seriesMode = Array.isArray(data) && data.length > 0 && data[0].wr !== undefined;
+  const seq = seriesMode ? null
+    : data.filter((g) => g.source === "epoch" && g.candidate_won !== null).reverse();
+  const count = seriesMode ? data.length : seq.length;
+  if (count < 2) {
     CHART_GEO.cvWinrate = { pts: [], hit: 16, hover: -1, redraw: () => {} };
-    chartEmpty(cv, seq.length ? "1 decided game" : "no decided games yet");
+    chartEmpty(cv, seriesMode ? "no decided games in window"
+                              : (seq.length ? "1 decided game" : "no decided games yet"));
     attachChartHover("cvWinrate");
     return;
   }
   const ctx = cv.getContext("2d");
-  const win = Math.min(10, seq.length);
   const pts = [];
-  let sum = 0;
-  for (let i = 0; i < seq.length; i++) {
-    sum += seq[i].candidate_won ? 1 : 0;
-    if (i >= win) sum -= seq[i - win].candidate_won ? 1 : 0;
-    const n = Math.min(i + 1, win);
-    pts.push({
-      x: padL + (W - padL - padR) * (i / (seq.length - 1)),
-      y: padT + (H - padT - padB) * (1 - sum / n),
-      tip: `<b>${Math.round(100 * sum / n)}%</b> rolling win rate (${sum}/${n})`,
+  if (seriesMode) {
+    data.forEach((pt, i) => {
+      pts.push({
+        x: padL + (W - padL - padR) * (i / (data.length - 1)),
+        y: padT + (H - padT - padB) * (1 - pt.wr / 100),
+        tip: `<b>${pt.wr}%</b> rolling win rate (last ${pt.n})`,
+      });
     });
+  } else {
+    const win = Math.min(10, seq.length);
+    let sum = 0;
+    for (let i = 0; i < seq.length; i++) {
+      sum += seq[i].candidate_won ? 1 : 0;
+      if (i >= win) sum -= seq[i - win].candidate_won ? 1 : 0;
+      const n = Math.min(i + 1, win);
+      pts.push({
+        x: padL + (W - padL - padR) * (i / (seq.length - 1)),
+        y: padT + (H - padT - padB) * (1 - sum / n),
+        tip: `<b>${Math.round(100 * sum / n)}%</b> rolling win rate (${sum}/${n})`,
+      });
+    }
   }
   const geo = { pts, hit: 14, hover: -1 };
   const base = H - padB;
@@ -1303,12 +1416,17 @@ function drawWinrate(games) {
   geo.redraw = (hover) => { geo.hover = hover; frame(1, hover); };
   CHART_GEO.cvWinrate = geo;
   attachChartHover("cvWinrate");
-  frame(0, -1);
-  animateChart("cvWinrate", 350, (p) => frame(p, geo.hover));
+  if (animate) {
+    frame(0, -1);
+    animateChart("cvWinrate", 350, (p) => frame(p, geo.hover));
+  } else {
+    stopChartAnim("cvWinrate");
+    frame(1, -1);
+  }
 }
 
 // W/L/D stacked bar; segments grow out from the left on entry.
-function drawWLD(st) {
+function drawWLD(st, animate = true) {
   const cv = $("cvWld");
   if (!cv || !cv.getContext) return;
   const ctx = cv.getContext("2d");
@@ -1369,12 +1487,17 @@ function drawWLD(st) {
   geo.redraw = (hover) => { geo.hover = hover; frame(1, hover); };
   CHART_GEO.cvWld = geo;
   attachChartHover("cvWld");
-  frame(0, -1);
-  animateChart("cvWld", 350, (p) => frame(p, geo.hover));
+  if (animate) {
+    frame(0, -1);  // paint the baseline immediately
+    animateChart("cvWld", 350, (p) => frame(p, geo.hover));
+  } else {
+    stopChartAnim("cvWld");
+    frame(1, -1);
+  }
 }
 
 // Per-client game counts; bars grow out from the left on entry.
-function drawFleet(st) {
+function drawFleet(st, animate = true) {
   const cv = $("cvFleet");
   if (!cv || !cv.getContext) return;
   const ctx = cv.getContext("2d");
@@ -1420,8 +1543,13 @@ function drawFleet(st) {
   geo.redraw = (hover) => { geo.hover = hover; frame(1, hover); };
   CHART_GEO.cvFleet = geo;
   attachChartHover("cvFleet");
-  frame(0, -1);
-  animateChart("cvFleet", 350, (p) => frame(p, geo.hover));
+  if (animate) {
+    frame(0, -1);  // paint the baseline immediately
+    animateChart("cvFleet", 350, (p) => frame(p, geo.hover));
+  } else {
+    stopChartAnim("cvFleet");
+    frame(1, -1);
+  }
 }
 
 function feedOppSummary(games) {
@@ -1463,25 +1591,30 @@ function feedRow(g) {
   </div>`;
 }
 
+function statsRowHtml(st, windowNote) {
+  const wr = st.winRate != null ? Math.round(st.winRate * 100) + "%" : "\u2014";
+  const rate = st.rate != null ? st.rate.toFixed(1) + "/h" : "\u2014";
+  return `
+    <div class="feedstats" id="feedstatsrow">
+      <div class="statcard"><div class="v">${st.n}</div><div class="l">games${windowNote ? " \u00b7 last " + windowNote : " in window"}</div></div>
+      <div class="statcard"><div class="v">${wr}</div><div class="l">win rate \u00b7 evolved decks</div></div>
+      <div class="statcard"><div class="v">${rate}</div><div class="l">completion rate</div></div>
+      <div class="statcard"><div class="v">${Object.keys(st.clients).length}</div><div class="l">active clients</div></div>
+      <div class="statcard"><div class="v">${st.lastAge != null ? relSec(st.lastAge) : "\u2014"}</div><div class="l">last game</div></div>
+    </div>`;
+}
+
 function renderFeed() {
   if (!FEED) return;
   const games = FEED.games;
-  const st = feedStats(games);
+  const st = SERIES ? seriesStats(SERIES) : feedStats(games);
   const prog = FEED.progress || [];
   const main = $("main");
   const scroll = main.scrollTop;
-  const wr = st.winRate != null ? Math.round(st.winRate * 100) + "%" : "—";
-  const rate = st.rate != null ? st.rate.toFixed(1) + "/h" : "—";
   main.innerHTML = `
     <div class="card">
-      <h3>Live feed <span class="muted" style="font-weight:normal">— completed games as they arrive · newest first · auto 5s</span></h3>
-      <div class="feedstats">
-        <div class="statcard"><div class="v">${st.n}</div><div class="l">games in window</div></div>
-        <div class="statcard"><div class="v">${wr}</div><div class="l">win rate · evolved decks</div></div>
-        <div class="statcard"><div class="v">${rate}</div><div class="l">completion rate</div></div>
-        <div class="statcard"><div class="v">${Object.keys(st.clients).length}</div><div class="l">active clients</div></div>
-        <div class="statcard"><div class="v">${st.lastAge != null ? relSec(st.lastAge) : "—"}</div><div class="l">last game</div></div>
-      </div>
+      <h3>Live feed <span class="muted" style="font-weight:normal">— completed games as they arrive · newest first · auto 5s</span><span style="float:right;font-weight:normal"><select id="feedWindow" onchange="onFeedWindowChange(this.value)" title="chart time window">${[1, 6, 24, 168].map((h) => `<option value="${h}"${h === SERIES_HOURS ? " selected" : ""}>${h === 168 ? "7d" : h + "h"}</option>`).join("")}</select></span></h3>
+      ${statsRowHtml(st, SERIES ? windowLabel() : "")}
       ${prog.map((p) => `
         <div class="genprog">
           <span class="clickable" onclick="openEpoch(${p.epoch_id})">epoch #${p.epoch_id} ${esc(p.name)}</span>
@@ -1491,7 +1624,7 @@ function renderFeed() {
         </div>`).join("")}
     </div>
     <div class="vizgrid">
-      <div class="card"><h3>Throughput · live <span class="muted" style="font-weight:normal">— games completed per time bucket</span></h3><canvas id="cvThroughput" width="600" height="300"></canvas></div>
+      <div class="card"><h3>Throughput · ${SERIES ? windowLabel() : "live"} <span class="muted" style="font-weight:normal">— games completed per time bucket</span></h3><canvas id="cvThroughput" width="600" height="300"></canvas></div>
       <div class="card"><h3>Results · evolved decks</h3>
         <div class="splitviz">
           <div><canvas id="cvWld" width="600" height="120"></canvas><div class="vizlabel">wins / losses / draws</div></div>
@@ -1505,10 +1638,17 @@ function renderFeed() {
       ${games.length ? games.map(feedRow).join("") : `<div class="muted">No completed games yet.</div>`}
     </div>`;
   hideChartTip();
-  drawThroughput(games);
-  drawWLD(st);
-  drawWinrate(games);
-  drawFleet(st);
+  const anim = CHART_ANIM_NEXT; CHART_ANIM_NEXT = false;
+  if (SERIES) {
+    drawThroughput(SERIES, anim);
+    drawWinrate(SERIES.winrate || [], anim);
+    SERIES_PAINTED = seriesSig(SERIES);
+  } else {
+    drawThroughput(games, anim);
+    drawWinrate(games, anim);
+  }
+  drawWLD(st, anim);
+  drawFleet(st, anim);
   main.scrollTop = scroll;
 }
 

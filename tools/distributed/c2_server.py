@@ -291,6 +291,18 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(lambda l=limit:
                           self._send(200, admin_api.recent_feed(self.state, l)))
             return
+        if path == "/admin/api/feed_series":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            hours = 1
+            for kv in qs.split("&"):
+                if kv.startswith("hours="):
+                    try:
+                        hours = int(kv[6:])
+                    except ValueError:
+                        pass
+            self._guarded(lambda h=hours:
+                          self._send(200, admin_api.feed_series(self.state, h)))
+            return
         if path == "/admin/api/card_types":
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
             names = parse_qs(qs).get("names", [])[:2000]

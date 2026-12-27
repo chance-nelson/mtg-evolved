@@ -122,6 +122,12 @@ CREATE INDEX IF NOT EXISTS idx_wu_epoch_gen ON work_units(epoch_id, generation, 
 CREATE INDEX IF NOT EXISTS idx_wu_done_recent
     ON work_units(completed_at DESC)
     WHERE state='done' AND row_text IS NOT NULL;
+-- Covering variant for the overview series' per-client counts: a plain
+-- done+range scan can't use idx_wu_done_recent (client_id is not in it and
+-- the predicate would not match), so it full-scans ~200k rows (~230ms).
+CREATE INDEX IF NOT EXISTS idx_wu_done_client
+    ON work_units(completed_at, client_id)
+    WHERE state='done' AND row_text IS NOT NULL;
 -- Covering indexes for admin reads that used to full-scan the ~200k-row
 -- work_units table: overview's per-epoch unit counts (epoch_id, state) and
 -- the epoch-scoped client-work-stats watermark scan (epoch_id, completed_at).

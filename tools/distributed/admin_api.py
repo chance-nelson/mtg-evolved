@@ -11,7 +11,7 @@ import json
 import sqlite3
 import sys
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from itertools import combinations
 from pathlib import Path
 
@@ -849,6 +849,133 @@ def recent_feed(state, limit: int = 100) -> dict:
                              "assigned": row[1] or 0,
                              "total": row[2]})
         return {"games": games, "progress": progress}
+
+
+# --- overview chart series over longer windows than the 500-game feed ---
+# Throughput and client stats are SQL-aggregated (index-only, exact for any
+# window); the win-rate series needs per-game outcome parsing, so it covers
+# the newest SERIES_WINRATE_CAP decided epoch games and says so when clipped.
+SERIES_HOURS = (1, 6, 24, 168)
+SERIES_BUCKET_SEC = {1: 60, 6: 300, 24: 1200, 168: 7200}
+SERIES_WINRATE_CAP = 8000
+SERIES_CACHE_TTL = 10.0       # short windows stay fresh…
+SERIES_CACHE_TTL_LONG = 30.0  # …long windows are trend views, refresh slower
+
+
+def feed_series(state, hours: int = 1) -> dict:
+    """Aggregated fleet activity for the overview charts over a selectable
+    window. Cached briefly per window so the panel's 5s refresh does not
+    re-scan the done rows every time."""
+    hours = int(hours)
+    hours = min(SERIES_HOURS, key=lambda h: abs(h - hours))
+    cache = getattr(state, "_series_cache", None)
+    if cache is None:
+        cache = state._series_cache = {}
+    now = time.time()
+    hit = cache.get(hours)
+    if hit is not None and hit[0] > now:
+        return hit[1]
+    cutoff = (datetime.fromtimestamp(now - hours * 3600, timezone.utc)
+              .strftime("%Y-%m-%dT%H:%M:%SZ"))
+    bw = SERIES_BUCKET_SEC[hours]
+    with state._lock:
+        # --- throughput: SQL-side bucketing, zero-filled, epoch + match ---
+        counts: dict[int, int] = {}
+        for sql, args in (
+            ("SELECT (CAST(strftime('%s', completed_at) AS INTEGER) / ?) * ? "
+             "AS b, COUNT(*) FROM work_units INDEXED BY idx_wu_done_recent "
+             "WHERE state='done' AND row_text IS NOT NULL AND completed_at >= ? "
+             "GROUP BY b", (bw, bw, cutoff)),
+            ("SELECT (CAST(strftime('%s', completed_at) AS INTEGER) / ?) * ? "
+             "AS b, COUNT(*) FROM match_games WHERE state='done' "
+             "AND row_text IS NOT NULL AND completed_at >= ? GROUP BY b",
+             (bw, bw, cutoff)),
+        ):
+            for b, n in state.conn.execute(sql, args):
+                counts[int(b)] = counts.get(int(b), 0) + int(n)
+        start_b = (int(now - hours * 3600) // bw) * bw
+        end_b = (int(now) // bw) * bw
+        throughput = []
+        b = start_b
+        while b <= end_b:
+            throughput.append({"t": b * 1000, "n": counts.get(b, 0)})
+            b += bw
+        n_total = sum(x["n"] for x in throughput)
+
+        # --- clients + last completion ---
+        # INDEXED BY is load-bearing (same reason as recent_feed): without
+        # it the done+range scan full-scans ~200k rows (~230ms on the live
+        # DB); idx_wu_done_client covers the query index-only.
+        clients: dict[str, int] = {}
+        for cid, n in state.conn.execute(
+            "SELECT client_id, COUNT(*) FROM work_units "
+            "INDEXED BY idx_wu_done_client "
+            "WHERE state='done' AND row_text IS NOT NULL AND completed_at >= ? "
+            "AND client_id IS NOT NULL GROUP BY client_id", (cutoff,)):
+            clients[cid] = clients.get(cid, 0) + int(n)
+        for cid, n in state.conn.execute(
+            "SELECT client_id, COUNT(*) FROM match_games "
+            "WHERE state='done' AND completed_at >= ? "
+            "AND client_id IS NOT NULL GROUP BY client_id", (cutoff,)):
+            clients[cid] = clients.get(cid, 0) + int(n)
+        last = state.conn.execute(
+            "SELECT MAX(completed_at) FROM work_units "
+            "INDEXED BY idx_wu_done_client "
+            "WHERE state='done' AND row_text IS NOT NULL AND completed_at >= ?",
+            (cutoff,)).fetchone()[0]
+
+        # --- win-rate / W-L-D: newest capped slice of decided epoch games ---
+        rows = _rows(state.conn,
+            "SELECT candidate, row_text FROM work_units "
+            "INDEXED BY idx_wu_done_recent "
+            "WHERE state='done' AND row_text IS NOT NULL AND completed_at >= ? "
+            "ORDER BY completed_at DESC LIMIT ?",
+            (cutoff, SERIES_WINRATE_CAP))
+        # newest first: True win / False loss / None draw-or-undecided
+        outcomes = []
+        for r in rows:
+            res = _parse_result_row(r["row_text"])
+            if res is None:
+                continue
+            cand_seat = None
+            if r["candidate"]:
+                for seat, name in ((0, res["seat0"]), (1, res["seat1"])):
+                    if name == r["candidate"]:
+                        cand_seat = seat
+                        break
+            if cand_seat is None or res["winner_seat"] is None:
+                outcomes.append(None)
+            else:
+                outcomes.append(res["winner_seat"] == cand_seat)
+        decided = [o for o in reversed(outcomes) if o is not None]
+        wins = sum(1 for o in decided if o)
+        winrate = []
+        if decided:
+            step = max(1, len(decided) // 300)
+            window: list[bool] = []
+            for i, o in enumerate(decided):
+                window.append(o)
+                if len(window) > 10:
+                    window.pop(0)
+                if (i + 1) % step == 0 or i == len(decided) - 1:
+                    winrate.append({"wr": round(100.0 * sum(window) / len(window), 1),
+                                    "n": len(window)})
+    payload = {
+        "hours": hours, "bucket_sec": bw, "now_ms": int(now * 1000),
+        "throughput": throughput,
+        "stats": {"n": n_total,
+                  "rate_per_h": round(n_total / hours, 1),
+                  "clients": len(clients), "last": last},
+        "clients_map": clients,
+        "winrate": winrate,
+        "wld": {"wins": wins, "losses": len(decided) - wins,
+                "draws": len(outcomes) - len(decided)},
+        "winrate_n": len(decided),
+        "winrate_capped": len(rows) >= SERIES_WINRATE_CAP,
+    }
+    ttl = SERIES_CACHE_TTL if hours <= 6 else SERIES_CACHE_TTL_LONG
+    cache[hours] = (now + ttl, payload)
+    return payload
 
 
 def card_types(state, names: list[str]) -> dict:
