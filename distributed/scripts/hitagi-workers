@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# hitagi-workers — on-demand control of the MTG fleet workers on this host.
+#
+# Deployed to: chance@hitagi (10.8.69.32) : /home/chance/.local/bin/hitagi-workers
+#
+#   hitagi-workers status               worker state + host memory + strata + C2
+#   hitagi-workers start  [w1|w2|all]   preflight, start, verify C2 connectivity
+#   hitagi-workers stop   [w1|w2|all]   graceful stop (leases expire, work requeues)
+#   hitagi-workers restart [w1|w2|all]  preflight first, then stop + start
+#
+# Safety: start refuses while the qwen4_lite strata process is running (it
+# holds ~48 GiB) or when MemAvailable is below the per-worker budget
+# (~4.8 GiB each). Pass --force to override.
+#
+# The C2 token is read from the existing containers' environment — it is
+# never duplicated into this script.
+
+set -euo pipefail
+
+ALL_WORKERS=(hitagi-w1 hitagi-w2)
+MEM_BUDGET_MB=5120                    # per worker: JVM engine + client + headroom
+C2_URL="https://mtg-evolved.chancen.xyz"
+STRATA_PATTERN='qwen4_lite/strata'
+
+die()  { echo "error: $*" >&2; exit 1; }
+
+mem_available_mb() { awk '/^MemAvailable:/ {print int($2/1024)}' /proc/meminfo; }
+
+strata_pids() { pgrep -f "$STRATA_PATTERN" 2>/dev/null || true; }
+
+container_state() { docker inspect "$1" --format '{{.State.Status}}' 2>/dev/null || echo "missing"; }
+
+container_env() {  # container_env <name> <KEY>
+  docker inspect "$1" --format '{{range .Config.Env}}{{println .}}{{end}}' 2>/dev/null \
+    | sed -n "s/^$2=//p" | head -1
+}
+
+load_targets() {  # load_targets <array-name> <spec> — direct call, no pipe (a pipe
+                  # would run the assignment in a subshell and silently drop it)
+  local -n __out="$1"
+  local spec="${2:-all}"
+  __out=()
+  case "$spec" in
+    w1)  __out=(hitagi-w1) ;;
+    w2)  __out=(hitagi-w2) ;;
+    all) __out=("${ALL_WORKERS[@]}") ;;
+    *)   die "unknown target '$spec' (want w1, w2, or all)" ;;
+  esac
+}
+
+preflight_start() {  # preflight_start <targets...>
+  local -a targets=("$@")
+  local t pids need avail
+  for t in "${targets[@]}"; do
+    if [ "$(container_state "$t")" = "missing" ]; then
+      die "container $t does not exist — recreate it before starting"
+    fi
+  done
+
+  pids="$(strata_pids)"
+  if [ -n "$pids" ]; then
+    echo "qwen4_lite strata is running (pids: $(echo "$pids" | tr '\n' ' ')) — it holds ~48 GiB."
+    if [ "${FORCE:-0}" != 1 ]; then
+      echo "Stop it first (e.g. 'notstrata'), or re-run with --force to start anyway."
+      exit 2
+    fi
+    echo "WARNING: starting anyway (--force) — memory pressure likely."
+  fi
+
+  need=0
+  for t in "${targets[@]}"; do
+    [ "$(container_state "$t")" = "running" ] || need=$((need + MEM_BUDGET_MB))
+  done
+  if [ "$need" -gt 0 ]; then
+    avail=$(mem_available_mb)
+    if [ "$avail" -lt "$need" ] && [ "${FORCE:-0}" != 1 ]; then
+      echo "not enough memory: ${avail} MiB available, ${need} MiB needed"
+      echo "(${MEM_BUDGET_MB} MiB per not-running worker). Free memory first,"
+      echo "or re-run with --force."
+      exit 2
+    fi
+  fi
+}
+
+verify_c2() {  # best-effort: heartbeat with the worker's own token + capacity
+  local t="$1" tok cap code
+  if [ "$(container_state "$t")" != "running" ]; then
+    echo "  $t: not running — skipped C2 check"
+    return 0
+  fi
+  tok="$(container_env "$t" C2_TOKEN)"
+  cap="$(container_env "$t" CLIENT_CONCURRENCY)"
+  cap="${cap:-0}"
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+    -X POST "$C2_URL/api/heartbeat" \
+    -H "Content-Type: application/json" -H "X-C2-Token: $tok" \
+    -d "{\"client_id\": \"$t\", \"capacity\": $cap}" || echo 000)
+  if [ "$code" = "200" ]; then
+    echo "  $t: C2 accepted heartbeat (http 200)"
+  else
+    echo "  $t: C2 heartbeat returned http $code"
+  fi
+}
+
+cmd_status() {
+  local t state up mem avail pids rss
+  for t in "${ALL_WORKERS[@]}"; do
+    state="$(container_state "$t")"
+    if [ "$state" = "running" ]; then
+      up=$(docker inspect "$t" --format '{{.State.StartedAt}}')
+      mem=$(docker stats --no-stream --format '{{.MemUsage}}' "$t" 2>/dev/null | cut -d/ -f1 | xargs)
+      echo "$t: running (since $up, mem ${mem:-?})"
+    else
+      echo "$t: $state"
+    fi
+  done
+  avail=$(mem_available_mb)
+  echo "host: ${avail} MiB available"
+  pids="$(strata_pids)"
+  if [ -n "$pids" ]; then
+    rss=$(ps -o rss= -p "$(echo "$pids" | paste -sd, -)" 2>/dev/null \
+          | awk '{s+=$1} END {print int(s/1024)}')
+    echo "qwen4_lite strata: running (pids $(echo "$pids" | paste -sd' ' -), ~${rss:-?} MiB RSS)"
+  else
+    echo "qwen4_lite strata: not running"
+  fi
+}
+
+cmd_start() {  # cmd_start <target-spec>
+  local -a targets=()
+  load_targets targets "${1:-all}"
+  preflight_start "${targets[@]}"
+  local t
+  for t in "${targets[@]}"; do
+    if [ "$(container_state "$t")" = "running" ]; then
+      echo "$t: already running"
+      continue
+    fi
+    docker start "$t" >/dev/null
+    sleep 2
+    if [ "$(container_state "$t")" = "running" ]; then
+      echo "$t: started"
+    else
+      echo "$t: FAILED to start — last log lines:"
+      docker logs --tail 5 "$t" 2>&1 || true
+    fi
+  done
+  for t in "${targets[@]}"; do verify_c2 "$t"; done
+}
+
+cmd_stop() {  # cmd_stop <target-spec>
+  local -a targets=()
+  load_targets targets "${1:-all}"
+  local t
+  for t in "${targets[@]}"; do
+    if [ "$(container_state "$t")" = "running" ]; then
+      docker stop -t 30 "$t" >/dev/null && echo "$t: stopped"
+    else
+      echo "$t: not running ($(container_state "$t"))"
+    fi
+  done
+}
+
+cmd_restart() {  # preflight BEFORE stopping, so a refused start never leaves workers down
+  local -a targets=()
+  load_targets targets "${1:-all}"
+  preflight_start "${targets[@]}"
+  local t
+  for t in "${targets[@]}"; do
+    [ "$(container_state "$t")" = "running" ] && docker stop -t 30 "$t" >/dev/null
+  done
+  cmd_start "${1:-all}"
+}
+
+usage() {
+  sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+# ---- arg parsing -------------------------------------------------------------
+FORCE=0
+args=()
+for a in "$@"; do
+  case "$a" in
+    --force) FORCE=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) args+=("$a") ;;
+  esac
+done
+set -- ${args[@]+"${args[@]}"}
+
+cmd="${1:-status}"
+case "$cmd" in
+  status)  cmd_status ;;
+  start)   cmd_start "${2:-all}" ;;
+  stop)    cmd_stop  "${2:-all}" ;;
+  restart) cmd_restart "${2:-all}" ;;
+  *)       usage; exit 1 ;;
+esac
