@@ -306,12 +306,11 @@
   .vizgrid .card { margin-bottom: 0; }
   .vizgrid canvas { width: 100%; height: auto; display: block; }
   @media (max-width: 900px) { .vizgrid { grid-template-columns: 1fr; } }
-  .splitviz { display: flex; gap: 14px; align-items: flex-start; }
-  .splitviz > div { flex: 1 1 0; min-width: 0; }
+  .splitviz { display: flex; flex-direction: column; gap: 14px; }
+  .splitviz > div { min-width: 0; }
   .splitviz canvas { width: 100%; height: auto; display: block; }
   .vizlabel { font-size: 11px; color: var(--muted); text-transform: uppercase;
               letter-spacing: .4px; margin-top: 4px; text-align: center; }
-  @media (max-width: 900px) { .splitviz { flex-direction: column; } }
   .genprog { margin-top: 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .genprog .bar { width: auto; flex: 1 1 120px; }
   .feedrow { display: flex; gap: 10px; align-items: baseline; padding: 6px 4px;
@@ -1248,7 +1247,7 @@ function renderFeed() {
         </div>`).join("")}
     </div>
     <div class="vizgrid">
-      <div class="card"><h3>Throughput · live <span class="muted" style="font-weight:normal">— games completed per time bucket</span></h3><canvas id="cvThroughput" width="600" height="180"></canvas></div>
+      <div class="card"><h3>Throughput · live <span class="muted" style="font-weight:normal">— games completed per time bucket</span></h3><canvas id="cvThroughput" width="600" height="300"></canvas></div>
       <div class="card"><h3>Results · evolved decks</h3>
         <div class="splitviz">
           <div><canvas id="cvWld" width="600" height="120"></canvas><div class="vizlabel">wins / losses / draws</div></div>
