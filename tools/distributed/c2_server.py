@@ -339,6 +339,16 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(lambda e=eid:
                           self._send(200, {"tournaments": self.state.tournaments(e)}))
             return
+        if path == "/admin/api/holdout":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            vals = parse_qs(qs).get("epoch", [])
+            eid = int(vals[0]) if vals and vals[0].isdigit() else None
+            if eid is None:
+                self._send(400, {"error": "holdout needs ?epoch=<id>"})
+                return
+            self._guarded(lambda e=eid:
+                          self._send(200, self.state.holdout_status(e)))
+            return
         if path.startswith("/admin/api/epoch/"):
             ident = path.rsplit("/", 1)[1]
             if ident.isdigit():
@@ -403,6 +413,8 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(self._handle_evaluate_deck, admin=True)
         elif path == "/admin/api/tournaments":
             self._guarded(self._handle_create_tournament, admin=True)
+        elif path == "/admin/api/holdout":
+            self._guarded(self._handle_create_holdout, admin=True)
         elif path.startswith("/api/epochs/") and path.endswith("/stop"):
             self._guarded(self._handle_stop_epoch, admin=True)
         elif path == "/admin/api/keys":
@@ -530,6 +542,16 @@ class Handler(BaseHTTPRequestHandler):
         result = self.state.create_eval(
             name, cards, ref_epoch_id, body.get("games_per_matchup", 8), deck_id)
         self._send(200, {"eval": result})
+
+    def _handle_create_holdout(self):
+        body = self._read_json()
+        epoch_id = body.get("epoch_id")
+        if isinstance(epoch_id, bool) or not isinstance(epoch_id, int):
+            raise C2Error("epoch_id must be an integer")
+        result = self.state.create_holdout(
+            epoch_id, body.get("top_n", 10), body.get("games", 4),
+            body.get("decks", 8))
+        self._send(200, {"holdout": result})
 
     def _handle_create_tournament(self):
         body = self._read_json()

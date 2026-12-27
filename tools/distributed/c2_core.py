@@ -184,6 +184,16 @@ CREATE TABLE IF NOT EXISTS deck_evals (
   created_at        TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS holdout_runs (
+  run_row_id   INTEGER PRIMARY KEY AUTOINCREMENT,
+  epoch_id     INTEGER NOT NULL REFERENCES epochs(epoch_id),
+  cand_id      INTEGER NOT NULL,
+  holdout_name TEXT NOT NULL,
+  match_id     INTEGER NOT NULL REFERENCES user_matches(match_id),
+  games        INTEGER NOT NULL,
+  created_at   TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS tournaments (
   tournament_id    INTEGER PRIMARY KEY AUTOINCREMENT,
   epoch_id         INTEGER NOT NULL REFERENCES epochs(epoch_id),
@@ -2756,6 +2766,190 @@ class C2State:
                 d["beats_pct"] = round(100.0 * r[16] / r[15], 1)
             out.append(d)
         return out
+
+    # -- holdout generalization eval (top decks vs non-pool decks) -----------
+
+    def _holdout_decks(self, config: dict, decks: int) -> list[tuple[str, dict]]:
+        """(name, cards) holdout decks, isolated from fitness tracking.
+
+        Source 1: real .dck files the admin placed in data_dir/holdout_decks
+        (pool decks and engine-unplayable decks are skipped). Source 2:
+        synthetic tier-mixed decks from the card database, deterministic
+        under the epoch's seed — a different distribution from the curated
+        pool, which is what "generalization" needs to test.
+        """
+        pool_basenames = {Path(x).name for x in (config.get("pool") or [])}
+        picked: list[tuple[str, dict]] = []
+        d = Path(self.data_dir) / "holdout_decks"
+        if d.is_dir():
+            for path in sorted(d.glob("*.dck")):
+                if path.name in pool_basenames:
+                    continue
+                try:
+                    _, counts = deck_ga.read_dck(path, self.implemented)
+                except Exception:
+                    continue
+                if not counts:
+                    continue
+                unknown = [c for c in counts
+                           if deck_ga.resolve_to_engine(c, self.implemented)
+                           not in self.implemented]
+                if unknown:
+                    continue
+                picked.append((path.stem, counts))
+                if len(picked) >= decks:
+                    return picked
+        from seeding import generate_seeds
+        rng = random.Random(int(config.get("seed") or 0) + 9999)
+        try:
+            pairs = generate_seeds(decks, self.card_meta, self.graph, rng,
+                                   seed_genomes=None, allowed=self.implemented)
+        except ValueError as exc:
+            raise C2Error(f"synthetic holdout generation failed: {exc}")
+        out = []
+        for i, (genome, tier) in enumerate(pairs):
+            counts = self.solver.build_60(genome, self.card_meta)
+            out.append((f"Holdout-{i + 1} (tier {tier})", counts))
+        return out
+
+    def create_holdout(self, epoch_id: int, top_n: int = 10, games: int = 4,
+                       decks: int = 8) -> dict:
+        """Queue top_n candidates against `decks` non-pool holdout decks.
+
+        The series run through the match lane (kind='holdout'), which never
+        feeds the fitness tracking tables — the eval measures generalization
+        *without* contaminating the signal the GA optimizes. The result
+        compares each candidate's holdout win rate with its pool win rate.
+        """
+        if isinstance(top_n, bool) or not isinstance(top_n, int) or not (1 <= top_n <= 100):
+            raise C2Error("top_n must be an integer 1..100")
+        if isinstance(games, bool) or not isinstance(games, int) \
+                or not (1 <= games <= MAX_MATCH_GAMES):
+            raise C2Error(f"games must be an integer 1..{MAX_MATCH_GAMES}")
+        if isinstance(decks, bool) or not isinstance(decks, int) or not (1 <= decks <= 32):
+            raise C2Error("decks must be an integer 1..32")
+        with self._lock:
+            erow = self.conn.execute(
+                "SELECT run_id, config_json FROM epochs WHERE epoch_id=?",
+                (epoch_id,)).fetchone()
+            if erow is None:
+                raise C2Error(f"no such epoch {epoch_id}", 404)
+            run_id, cfg_json = erow
+            config = json.loads(cfg_json)
+            agent = config.get("agent") or MATCH_AGENT
+            ranked = self.conn.execute(
+                """SELECT cand_id, name FROM candidates
+                   WHERE run_id=? AND fitness IS NOT NULL
+                   ORDER BY fitness DESC, cand_id ASC LIMIT ?""",
+                (run_id, top_n)).fetchall()
+            if not ranked:
+                raise C2Error(f"epoch {epoch_id} has no ranked candidates yet")
+            holdouts = self._holdout_decks(config, decks)
+            if not holdouts:
+                raise C2Error("no holdout decks available")
+            n_runs = 0
+            for cand_id, cand_name in ranked:
+                for hname, hcards in holdouts:
+                    m = self.create_match(
+                        None,
+                        {"epoch_id": epoch_id, "candidate": cand_name},
+                        {"name": hname, "cards": hcards},
+                        games, kind="holdout", agent=agent)
+                    self.conn.execute(
+                        """INSERT INTO holdout_runs(epoch_id, cand_id, holdout_name,
+                              match_id, games, created_at)
+                           VALUES(?,?,?,?,?,?)""",
+                        (epoch_id, cand_id, hname, m["match_id"], games,
+                         deck_ga_db._now()))
+                    n_runs += 1
+            self.conn.commit()
+        return {"runs": n_runs, "candidates": len(ranked),
+                "holdout_decks": [n for n, _ in holdouts]}
+
+    def holdout_status(self, epoch_id: int) -> dict:
+        """Holdout eval state for an epoch: per candidate, the pool record
+        and the (isolated) holdout record, plus the generalization gap."""
+        with self._lock:
+            cands = self.conn.execute(
+                """SELECT DISTINCT h.cand_id FROM holdout_runs h
+                   WHERE h.epoch_id=? ORDER BY h.cand_id""",
+                (epoch_id,)).fetchall()
+            runs = self.conn.execute(
+                """SELECT h.run_row_id, h.cand_id, h.holdout_name, h.match_id,
+                          COALESCE(SUM(g.state='done'), 0),
+                          COALESCE(SUM(g.state='failed'), 0), COUNT(g.game_id)
+                   FROM holdout_runs h
+                   LEFT JOIN match_games g ON g.match_id = h.match_id
+                   WHERE h.epoch_id=?
+                   GROUP BY h.run_row_id ORDER BY h.run_row_id DESC""",
+                (epoch_id,)).fetchall()
+            match_ids = sorted({r[3] for r in runs})
+            done_rows: dict[int, list[str]] = {mid: [] for mid in match_ids}
+            if match_ids:
+                q = ",".join("?" * len(match_ids))
+                for mid, row_text in self.conn.execute(
+                        f"""SELECT match_id, row_text FROM match_games
+                            WHERE match_id IN ({q}) AND state='done'
+                              AND row_text IS NOT NULL""", match_ids):
+                    done_rows[mid].append(row_text)
+            by_cand: dict[int, dict] = {}
+            for run_row_id, cand_id, hname, mid, done, failed, total in runs:
+                entry = by_cand.setdefault(cand_id, {"wins": 0, "losses": 0,
+                                                     "draws": 0, "runs": []})
+                entry["runs"].append({"holdout_name": hname, "match_id": mid,
+                                      "done": done, "failed": failed,
+                                      "total": total})
+            if by_cand:
+                q = ",".join("?" * len(by_cand))
+                for cand_id, name, fitness, wins, losses, draws, games in self.conn.execute(
+                        f"""SELECT cand_id, name, fitness, wins, losses, draws, games
+                            FROM candidates WHERE cand_id IN ({q})""",
+                        list(by_cand)):
+                    e = by_cand[cand_id]
+                    e.update(name=name, fitness=fitness, pool_wins=wins,
+                             pool_losses=losses, pool_draws=draws, pool_games=games)
+            # Series winners: winnerBot is the candidate name when the
+            # candidate won the game (seat order mirrors, the name does not).
+            for run_row_id, cand_id, hname, mid, done, failed, total in runs:
+                e = by_cand[cand_id]
+                cname = e.get("name")
+                for row_text in done_rows.get(mid, []):
+                    parsed = deck_ga_db.parse_result_row(row_text)
+                    if parsed is None or cname is None:
+                        e["draws"] = e.get("draws", 0) + 1
+                        continue
+                    wb = parsed.get("winnerBot")
+                    if wb == cname:
+                        e["wins"] += 1
+                    elif wb:
+                        e["losses"] += 1
+                    else:
+                        e["draws"] += 1
+            out = []
+            for cand_id in sorted(by_cand, key=lambda c: -(by_cand[c].get("fitness") or 0)):
+                e = by_cand[cand_id]
+                pw, pl = e.get("pool_wins", 0), e.get("pool_losses", 0)
+                hw, hl = e.get("wins", 0), e.get("losses", 0)
+                pool_wr = pw / (pw + pl) if (pw + pl) else None
+                hold_wr = hw / (hw + hl) if (hw + hl) else None
+                out.append({
+                    "cand_id": cand_id, "name": e.get("name"),
+                    "fitness": e.get("fitness"),
+                    "pool": {"wins": pw, "losses": pl,
+                             "draws": e.get("pool_draws", 0),
+                             "games": e.get("pool_games", 0),
+                             "win_rate": pool_wr},
+                    "holdout": {"wins": hw, "losses": hl,
+                                "draws": e.get("draws", 0),
+                                "games": hw + hl + e.get("draws", 0),
+                                "win_rate": hold_wr},
+                    "gap": (hold_wr - pool_wr)
+                           if (pool_wr is not None and hold_wr is not None) else None,
+                    "runs": e["runs"],
+                })
+            deck_names = sorted({r[2] for r in runs})
+        return {"epoch_id": epoch_id, "candidates": out,
+                "holdout_decks": deck_names}
 
     # -- tournaments (single-elimination brackets over an epoch's top decks) --
 

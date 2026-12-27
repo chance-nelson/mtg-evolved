@@ -1353,6 +1353,57 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         with self.assertRaises(C2Error):
             self.state.create_tournament(99999)
 
+    def test_holdout_generalization_flow(self):
+        """Holdout eval: top candidates play non-pool decks through the match
+        lane (no fitness contamination), and the status reports the pool-vs-
+        holdout win-rate gap."""
+        status, body = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "population": 4, "games_per_matchup": 2, "max_generations": 1,
+            "elites": 1, "name": "hold-epoch"})
+        self.assertEqual(status, 200)
+        epoch_id = body["epoch_id"]
+        self._post("/api/register", {"client_id": "h-test", "capacity": 4,
+                                     "engine_commit": "h1"})
+        drain_epoch(self.state, client="h-test", winner=lambda c: c == "g0_c00")
+
+        # Two real holdout decks in data_dir/holdout_decks (not pool decks).
+        hdir = self.state.data_dir / "holdout_decks"
+        hdir.mkdir(parents=True, exist_ok=True)
+        (hdir / "HoldoutA.dck").write_text(
+            "[metadata]\nName=HoldoutA\n\n[Main]\n4 Lightning Bolt\n"
+            "4 Lightning Strike\n4 Giant Growth\n20 Mountain\n28 Forest\n")
+        (hdir / "HoldoutB.dck").write_text(
+            "[metadata]\nName=HoldoutB\n\n[Main]\n4 Counterspell\n"
+            "4 Mind Rot\n4 Giant Growth\n24 Island\n24 Plains\n")
+
+        result = self.state.create_holdout(epoch_id, top_n=2, games=2, decks=2)
+        self.assertEqual(result["runs"], 4)   # 2 candidates x 2 decks
+        self.assertEqual(sorted(result["holdout_decks"]), ["HoldoutA", "HoldoutB"])
+        # Holdout series stay out of the user-match list.
+        self.assertTrue(all(m["kind"] != "holdout"
+                            for m in self.state.list_matches()))
+
+        # Seat 0 wins every game: each 2-game series splits 1-1, so every
+        # candidate goes 2-2 against the holdouts.
+        self._drain_matches("h-test")
+        st = self.state.holdout_status(epoch_id)
+        self.assertEqual(len(st["candidates"]), 2)
+        for c in st["candidates"]:
+            self.assertEqual(len(c["runs"]), 2)
+            self.assertEqual(c["holdout"]["wins"], 2)
+            self.assertEqual(c["holdout"]["losses"], 2)
+            self.assertEqual(c["holdout"]["win_rate"], 0.5)
+            self.assertIsNotNone(c["gap"])
+            self.assertEqual(c["pool"]["games"] > 0, True)
+        self.assertEqual(st["holdout_decks"], ["HoldoutA", "HoldoutB"])
+
+        # Validation.
+        with self.assertRaises(C2Error):
+            self.state.create_holdout(epoch_id, top_n=0)
+        with self.assertRaises(C2Error):
+            self.state.create_holdout(99999)
+
 
 class TestNewPipeline(CoreFixture):
     """The PLAN.md pipeline through the C2: MESB archive, ε-lexicase breeding,

@@ -942,6 +942,7 @@ async function refreshOverview() {
     else if (VIEW.kind === "evaluate") refreshEvaluateTable();
     else if (VIEW.kind === "tournaments") refreshTournaments();
     else if (VIEW.kind === "tournament") refreshTournament(false);
+    else if (VIEW.kind === "holdout") refreshHoldout();
   } catch (e) { $("statusdot").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
   finally { REFRESH_BUSY = false; }
 }
@@ -1466,6 +1467,7 @@ async function openEpoch(id, keepDrawer) {
       <div class="card">
         <h3>Epoch #${d.epoch_id} — ${esc(d.name || "")}
           <span class="badge ${d.status}">${d.status}</span>
+          <button style="float:right" onclick="location.hash='#holdout/${d.epoch_id}'" title="generalization eval: top decks vs non-pool decks">Generalization ▸</button>
           <button style="float:right" onclick="location.hash='#tournaments/${d.epoch_id}'" title="single-elimination tournament over the top decks">Tournament ▸</button>
           <button style="float:right" onclick="location.hash='#compare/${d.epoch_id}'" title="compare two decks of this epoch">Compare ▸</button>
           <button style="float:right" onclick="openLineage(${d.run_id}, '${esc(d.name || "")}')">View lineage ▸</button>
@@ -3415,6 +3417,122 @@ function stopAuto() { if (AUTO_TIMER) clearInterval(AUTO_TIMER); }
 // route), #game/<gameId>, #keys, #leaderboard. View functions sync the hash;
 // a debounced hashchange handler applies it, so browser back/forward traverse
 // panel views and shared links land on the right view after login.
+// ---------- holdout generalization eval ----------
+async function openHoldout(epochId) {
+  const gen = ++NAV_GEN;
+  syncHash(`#holdout/${epochId}`);
+  VIEW = { kind: "holdout", epochId };
+  renderSidebar();
+  closeDrawer();
+  $("main").innerHTML = loadingCard(`holdout eval \u00b7 epoch #${epochId}`);
+  try {
+    const st = await api(`/admin/api/holdout?epoch=${epochId}`);
+    if (gen !== NAV_GEN) return;
+    $("main").innerHTML = `
+      <div class="card">
+        <h3>Generalization eval \u2014 epoch #${epochId}
+          <button style="float:right" onclick="location.hash='#epoch/${epochId}'">\u25c2 Back to epoch</button></h3>
+        <div class="muted" style="font-size:12.5px;margin-bottom:8px">
+          Plays the epoch's top candidates against <b>non-pool</b> decks through the
+          match lane \u2014 those games never touch fitness tracking, so the eval
+          measures generalization without contaminating the signal the GA optimizes.
+          The gap compares each deck's win rate against the holdouts with its win
+          rate against the epoch's own pool.</div>
+        <div style="display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap">
+          <label>top N candidates<br><input type="number" id="hon" value="10" min="1" max="100" style="width:70px"></label>
+          <label>games / matchup<br><input type="number" id="hog" value="4" min="1" max="100" style="width:70px"></label>
+          <label>holdout decks<br><input type="number" id="hod" value="8" min="1" max="32" style="width:70px"></label>
+          <button class="primary" onclick="submitHoldout(${epochId})">Run eval \u25b8</button>
+        </div>
+        <div class="muted" style="font-size:11.5px;margin-top:6px" id="hocost"></div>
+        <div id="homsg" style="margin-top:8px"></div>
+      </div>
+      <div id="holdtable">${holdoutTableHtml(st)}</div>`;
+    const updCost = () => {
+      const n = +$("hon").value || 0, g = +$("hog").value || 0, d = +$("hod").value || 0;
+      $("hocost").textContent = `cost: ${n} \u00d7 ${d} \u00d7 ${g} = ${n * d * g} games`;
+    };
+    for (const id of ["hon", "hog", "hod"]) $(id).addEventListener("input", updCost);
+    updCost();
+  } catch (e) {
+    if (gen === NAV_GEN) $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`;
+  }
+}
+
+// The 5s auto-refresh patches only the results; the form is never stomped.
+async function refreshHoldout() {
+  if (!VIEW || VIEW.kind !== "holdout" || !$("holdtable")) return;
+  try {
+    const st = await api(`/admin/api/holdout?epoch=${VIEW.epochId}`);
+    if (!VIEW || VIEW.kind !== "holdout") return;
+    const cur = $("holdtable");
+    if (cur) cur.innerHTML = holdoutTableHtml(st);
+  } catch (e) { /* keep the last table */ }
+}
+
+async function submitHoldout(epochId) {
+  const top_n = +$("hon").value || 10, games = +$("hog").value || 4,
+        decks = +$("hod").value || 8;
+  $("homsg").innerHTML = `<span class="muted">queuing eval\u2026</span>`;
+  try {
+    const r = await keysFetch("/admin/api/holdout",
+                              { epoch_id: epochId, top_n, games, decks });
+    $("homsg").innerHTML = `<span class="win">${r.holdout.runs} series queued `
+      + `(${r.holdout.candidates} candidates \u00d7 ${r.holdout.holdout_decks.length} holdout decks) \u2014 `
+      + `results appear below as games finish.</span>`;
+    refreshHoldout();
+  } catch (e) {
+    $("homsg").innerHTML = `<span class="err">${esc(e.message)}</span>`;
+  }
+}
+
+function holdoutTableHtml(st) {
+  const decks = (st.holdout_decks || []);
+  const deckChips = decks.length
+    ? `<div class="muted" style="margin-bottom:6px">holdout decks: ${decks.map((d) => `<span class="chip static">${esc(d)}</span>`).join(" ")}</div>`
+    : "";
+  if (!st.candidates.length) {
+    return `<div class="card">${deckChips}<div class="muted">No holdout runs yet \u2014 queue one above.</div></div>`;
+  }
+  const wr = (x) => x.win_rate != null ? (100 * x.win_rate).toFixed(0) + "%" : "\u2014";
+  const rows = st.candidates.map((c) => {
+    const gapCls = c.gap == null ? "" : c.gap >= 0 ? "win" : "loss";
+    const done = c.runs.reduce((s, r) => s + r.done, 0);
+    const total = c.runs.reduce((s, r) => s + r.total, 0);
+    return `<tr>
+      <td><span class="chip static clickable" onclick="openCandidate(${c.cand_id})" title="open candidate">${esc(c.name)}</span></td>
+      <td><b style="color:${fitColor(c.fitness)}">${fitText(c.fitness)}</b></td>
+      <td class="muted">${c.pool.wins}-${c.pool.losses}${c.pool.draws ? "-" + c.pool.draws : ""} \u00b7 ${wr(c.pool)}</td>
+      <td class="muted">${c.holdout.wins}-${c.holdout.losses}${c.holdout.draws ? "-" + c.holdout.draws : ""} \u00b7 ${wr(c.holdout)}</td>
+      <td class="${gapCls}"><b>${c.gap != null ? (c.gap >= 0 ? "+" : "") + (100 * c.gap).toFixed(0) + " pts" : "\u2014"}</b></td>
+      <td class="muted">${c.runs.length} series \u00b7 ${done}/${total} games</td>
+    </tr>`;
+  }).join("");
+  const recent = st.candidates.flatMap((c) =>
+      c.runs.map((r) => ({ ...r, cand: c.name })))
+    .slice(0, 20);
+  const recentRows = recent.map((r) => `
+    <tr><td>${esc(r.cand)}</td><td>${esc(r.holdout_name)}</td>
+        <td class="muted">${r.done}/${r.total}${r.failed ? ` (\u2717${r.failed})` : ""}</td>
+        <td><a href="#match/${r.match_id}">series \u25b8</a></td></tr>`).join("");
+  return `
+    <div class="card">
+      <h3>Results <span class="muted" style="font-weight:normal">\u2014 pool vs holdout win rate (decided games)</span></h3>
+      ${deckChips}
+      <div class="scroll"><table>
+        <tr><th>candidate</th><th>F</th><th>vs pool</th><th>vs holdouts</th><th>gap</th><th>progress</th></tr>
+        ${rows}
+      </table></div>
+    </div>
+    ${recent.length ? `<div class="card">
+      <h3>Recent series</h3>
+      <div class="scroll" style="max-height:300px"><table>
+        <tr><th>candidate</th><th>holdout</th><th>games</th><th></th></tr>
+        ${recentRows}
+      </table></div>
+    </div>` : ""}`;
+}
+
 // ---------- tournaments (single-elimination brackets) ----------
 async function openTournaments(epochId) {
   const gen = ++NAV_GEN;
@@ -3854,7 +3972,7 @@ function usageTrendSvg(t) {
 }
 
 const ROUTE_RE =
-  /^#(overview|matches|match\/\d+|keys|leaderboard|favorites|epoch\/\d+|lineage\/\d+|candidate\/\d+(\/full)?|game\/[A-Za-z0-9._-]+|compare\/\d+(\/\d+)?(\/\d+)?|evaluate|tournaments\/\d+|tournament\/\d+)$/;
+  /^#(overview|matches|match\/\d+|keys|leaderboard|favorites|epoch\/\d+|lineage\/\d+|candidate\/\d+(\/full)?|game\/[A-Za-z0-9._-]+|compare\/\d+(\/\d+)?(\/\d+)?|evaluate|tournaments\/\d+|tournament\/\d+|holdout\/\d+)$/;
 
 function routeOfVIEW(v) {
   if (!v) return "#overview";
@@ -3871,6 +3989,7 @@ function routeOfVIEW(v) {
     case "evaluate": return "#evaluate";
     case "tournaments": return `#tournaments/${v.epochId}`;
     case "tournament": return `#tournament/${v.id}`;
+    case "holdout": return `#holdout/${v.epochId}`;
     default: return "#overview";
   }
 }
@@ -3927,6 +4046,7 @@ function applyRoute(hash) {
     else if (name === "evaluate") openEvaluate();
     else if (name === "tournaments") openTournaments(+arg);
     else if (name === "tournament") openTournament(+arg);
+    else if (name === "holdout") openHoldout(+arg);
   } finally { ROUTE_SUPPRESS = false; }
 }
 
