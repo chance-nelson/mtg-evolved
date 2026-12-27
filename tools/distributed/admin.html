@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>C2 Admin Panel</title>
+<title>MTG Evolved</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='8' r='7' fill='%2358a6ff'/%3E%3C/svg%3E">
 <style>
   :root {
@@ -22,9 +22,13 @@
            background: var(--panel); border-bottom: 1px solid var(--border);
            position: sticky; top: 0; z-index: 10; }
   header h1 { font-size: 15px; margin: 0; color: var(--accent); white-space: nowrap; }
+  .hamburger { display: none; background: #21262d; color: var(--text); border: 1px solid var(--border);
+               border-radius: 6px; padding: 5px 11px; font-size: 16px; line-height: 1; cursor: pointer; }
+  #navbackdrop { display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, .5); z-index: 70; }
+  #navbackdrop.open { display: block; }
   #loginbar { margin-left: auto; display: flex; gap: 8px; align-items: center; }
   #loginbar input { background: var(--bg); border: 1px solid var(--border); color: var(--text);
-                    padding: 5px 8px; border-radius: 6px; width: 220px; font: inherit; }
+                    padding: 5px 8px; border-radius: 6px; width: min(220px, 42vw); font: inherit; }
   button { background: #21262d; color: var(--text); border: 1px solid var(--border);
            padding: 5px 12px; border-radius: 6px; cursor: pointer; font: inherit; }
   button:hover { border-color: var(--accent); color: var(--accent); }
@@ -227,11 +231,29 @@
   .controls select { background: #21262d; color: var(--text); border: 1px solid var(--border);
                      border-radius: 5px; padding: 4px; }
   .controls input[type=range] { accent-color: var(--accent); }
+  /* ---------- mobile ---------- */
+  @media (max-width: 768px) {
+    .hamburger { display: inline-block; }
+    header { flex-wrap: wrap; row-gap: 8px; padding: 8px 12px; }
+    header h1 { font-size: 14px; }
+    #sidebar { position: fixed; top: 0; left: 0; bottom: 0; width: min(300px, 85vw);
+               min-width: 0; z-index: 80; overflow-y: auto;
+               transform: translateX(-105%); transition: transform .2s ease;
+               box-shadow: 2px 0 14px rgba(0, 0, 0, .45); }
+    #sidebar.navopen { transform: translateX(0); }
+    .sideitem { padding: 10px 12px; margin-bottom: 4px; }
+    #main { padding: 10px; }
+    .card { overflow-x: auto; padding: 12px; }
+    .nmside { width: 100%; margin-right: 0; margin-bottom: 8px; }
+    input:not([type="checkbox"]):not([type="radio"]), select, textarea { font-size: 16px; }
+    button { min-height: 34px; }
+  }
 </style>
 </head>
 <body>
 <header>
-  <h1>&#x2b21; C2 Admin Panel</h1>
+  <button class="hamburger" onclick="toggleNav()" aria-label="Toggle navigation">&#9776;</button>
+  <h1>&#x2b21; MTG Evolved</h1>
   <span id="statusdot"></span>
   <span id="modebadge" class="chip static" style="display:none"></span>
   <div id="loginbar">
@@ -240,6 +262,7 @@
   </div>
   <label id="autolabel" style="display:none"><input id="autochk" type="checkbox" checked> auto 5s</label>
 </header>
+<div id="navbackdrop" onclick="closeNav()"></div>
 <div id="layout">
   <nav id="sidebar">
     <div class="sideitem" id="homenavitem" onclick="openOverview()">Overview</div>
@@ -268,6 +291,21 @@
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
+
+// ---------- mobile nav drawer ----------
+function toggleNav() {
+  const open = $("sidebar").classList.toggle("navopen");
+  $("navbackdrop").classList.toggle("open", open);
+}
+function closeNav() {
+  $("sidebar").classList.remove("navopen");
+  $("navbackdrop").classList.remove("open");
+}
+document.addEventListener("click", (e) => {
+  const t = e.target;
+  if (t && t.closest && t.closest("#sidebar") && $("sidebar").classList.contains("navopen")) closeNav();
+});
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeNav(); });
 let TOKEN = sessionStorage.getItem("c2-token") || "";
 let VIEW = null;            // {kind:"overview"} | {kind:"epoch", id} | {kind:"lineage", runId, name} | {kind:"game", gameId}
 let AUTO_TIMER = null;
