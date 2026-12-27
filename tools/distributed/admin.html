@@ -456,6 +456,8 @@ let _archZ = 0;        // selected entropy band — module state so an auto-refr
                        // re-render doesn't snap the slider back to band 0
 let _arch3dOn = false; // 3D scatter toggle (also survives refreshes)
 const _arch3dCam = { rx: -0.42, ry: 0.62, zoom: 1 };  // orbit camera, persists
+let _archFMin = null, _archFMax = null; // fitness-filter bounds (persist across refreshes)
+let _arch3dRedraw = null;                // latest 3D draw(); slider callbacks redraw through it
 function archIs3d(a) {
   return Array.isArray(a.z_bounds) && a.z_bounds.length >= 2;
 }
@@ -466,6 +468,18 @@ function archViewHtml(a) {
   if (_arch3dOn && archIs3d(a)) {
     return '<canvas id="arch3d" style="width:100%;height:440px;display:block;' +
       'cursor:grab;touch-action:none;border:1px solid var(--border);border-radius:6px"></canvas>' +
+      '<div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:6px">' +
+      '<span class="muted" style="font-size:11px">fitness</span>' +
+      '<label class="muted" style="font-size:11px">min <input type="range" id="arch3dfmin"' +
+      ' oninput="setArchFitness(this.value,\'min\')"' +
+      ' style="width:130px;vertical-align:middle;accent-color:var(--accent)"></label>' +
+      '<label class="muted" style="font-size:11px">max <input type="range" id="arch3dfmax"' +
+      ' oninput="setArchFitness(this.value,\'max\')"' +
+      ' style="width:130px;vertical-align:middle;accent-color:var(--accent)"></label>' +
+      '<button onclick="archFitnessReset()" style="padding:1px 8px;font-size:11px"' +
+      ' title="show every fitness value">all</button>' +
+      '<span id="arch3dflabel" class="muted" style="font-size:11px"></span>' +
+      "</div>" +
       '<div id="arch3dinfo" class="muted" style="font-size:11px;margin-top:4px">' +
       arch3dInfoText(null) + "</div>";
   }
@@ -485,6 +499,32 @@ function archiveGrid(a) {
     '<span id="archzlabel" class="muted" style="font-size:11px">' + label + "</span>" +
     "</div>" +
     '<div id="archgrid">' + archiveGridBody(a, _archZ) + "</div>";
+}
+// Dual fitness filter for the 3D scatter: two independent range inputs
+// (min + max). Dragging one past the other clamps at the other's value.
+function setArchFitness(v, which) {
+  const x = parseFloat(v);
+  if (isNaN(x)) return;
+  if (which === "min") _archFMin = _archFMax != null ? Math.min(x, _archFMax) : x;
+  else _archFMax = _archFMin != null ? Math.max(x, _archFMin) : x;
+  const smin = $("arch3dfmin"), smax = $("arch3dfmax");
+  if (smin && _archFMin != null) smin.value = _archFMin;
+  if (smax && _archFMax != null) smax.value = _archFMax;
+  if (_arch3dRedraw) _arch3dRedraw();
+}
+function archFitnessReset() {
+  const fs = ((_archData && _archData.cells) || []).map((c) => c.fitness_F)
+    .filter((f) => f != null);
+  if (fs.length) {
+    _archFMin = Math.min.apply(null, fs);
+    _archFMax = Math.max.apply(null, fs);
+  } else {
+    _archFMin = _archFMax = null;
+  }
+  const smin = $("arch3dfmin"), smax = $("arch3dfmax");
+  if (smin && _archFMin != null) smin.value = _archFMin;
+  if (smax && _archFMax != null) smax.value = _archFMax;
+  if (_arch3dRedraw) _arch3dRedraw();
 }
 function setArchZ(z) {
   const zi = parseInt(z, 10) || 0;
@@ -568,6 +608,20 @@ function mountArch3d() {
   const cv = $("arch3d");
   if (!cv) return;
   const model = arch3dModel();
+  // Fitness-filter bounds come from the data; the user's selection persists
+  // across refresh re-renders (module state), clamped into the new range.
+  const fvals = model.pts.map((m) => m.cell.fitness_F).filter((f) => f != null);
+  const dmin = fvals.length ? Math.min.apply(null, fvals) : 0;
+  const dmax = fvals.length ? Math.max.apply(null, fvals) : 1;
+  const fstep = (dmax - dmin) / 200 || 0.001;
+  if (_archFMin == null) _archFMin = dmin;
+  if (_archFMax == null) _archFMax = dmax;
+  _archFMin = Math.max(dmin, Math.min(_archFMin, dmax));
+  _archFMax = Math.max(dmin, Math.min(_archFMax, dmax));
+  for (const pair of [["arch3dfmin", _archFMin], ["arch3dfmax", _archFMax]]) {
+    const s = $(pair[0]);
+    if (s) { s.min = dmin; s.max = dmax; s.step = fstep; s.value = pair[1]; }
+  }
   let proj = [];
   function draw() {
     const dpr = window.devicePixelRatio || 1;
@@ -594,12 +648,20 @@ function mountArch3d() {
       const tick = a.min != null ? "  " + a.min.toFixed(2) + "–" + a.max.toFixed(2) : "";
       ctx.fillText(ad[3] + tick, e.x + 4, e.y - 4);
     });
-    proj = model.pts.map((m) => {
+    const vis = model.pts.filter((m) => m.cell.fitness_F == null ||
+      ((_archFMin == null || m.cell.fitness_F >= _archFMin) &&
+       (_archFMax == null || m.cell.fitness_F <= _archFMax)));
+    proj = vis.map((m) => {
       const q = arch3dProject(m.p, w, h);
       q.r = 7; // uniform dot size: fitness is encoded in color, depth in occlusion + opacity
       q.cell = m.cell;
       return q;
     }).sort((a, b) => a.depth - b.depth);
+    const fl = $("arch3dflabel");
+    if (fl) {
+      fl.textContent = "F " + fitText(_archFMin) + "–" + fitText(_archFMax) +
+        " · " + vis.length + "/" + model.pts.length + " shown";
+    }
     proj.forEach((q) => {
       ctx.beginPath();
       ctx.arc(q.x, q.y, q.r, 0, Math.PI * 2);
@@ -694,6 +756,7 @@ function mountArch3d() {
     _arch3dCam.zoom = Math.max(0.35, Math.min(3.5, _arch3dCam.zoom * (ev.deltaY > 0 ? 0.9 : 1.1)));
     draw();
   }, { passive: false });
+  _arch3dRedraw = draw;  // slider callbacks redraw through the live closure
   draw();
 }
 function archiveGridBody(a, z) {

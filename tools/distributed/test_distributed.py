@@ -868,6 +868,7 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         self.assertIn("navclosed", body)
         self.assertIn("/admin/api/feed", body)
         self.assertIn("/admin/api/card_types", body)
+        self.assertIn("arch3dfmin", body)  # 3D archive fitness filter
         self.assertNotIn("clientlist", body)
         self.assertNotIn("<h2>Clients</h2>", body)
 
