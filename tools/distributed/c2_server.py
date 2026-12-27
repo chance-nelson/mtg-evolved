@@ -328,6 +328,10 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(lambda e=eid:
                           self._send(200, admin_api.card_usage(self.state, e)))
             return
+        if path == "/admin/api/evaluations":
+            self._guarded(lambda:
+                          self._send(200, {"evaluations": self.state.evaluations()}))
+            return
         if path.startswith("/admin/api/epoch/"):
             ident = path.rsplit("/", 1)[1]
             if ident.isdigit():
@@ -388,6 +392,8 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(self._handle_cancel_match)
         elif path == "/api/epochs":
             self._guarded(self._handle_create_epoch, admin=True)
+        elif path == "/admin/api/evaluate_deck":
+            self._guarded(self._handle_evaluate_deck, admin=True)
         elif path.startswith("/api/epochs/") and path.endswith("/stop"):
             self._guarded(self._handle_stop_epoch, admin=True)
         elif path == "/admin/api/keys":
@@ -488,6 +494,33 @@ class Handler(BaseHTTPRequestHandler):
         key_id = self.auth_key["key_id"] if self.auth_key else None
         match = self.state.cancel_match(int(ident), key_id, self.is_admin)
         self._send(200, {"match": match})
+
+    def _handle_evaluate_deck(self):
+        body = self._read_json()
+        deck_id = body.get("deck_id")
+        dck = body.get("dck")
+        name = str(body.get("name") or "").strip()
+        if deck_id is not None:
+            row = self.state.conn.execute(
+                "SELECT name, cards_json FROM user_decks WHERE deck_id=?",
+                (deck_id,)).fetchone()
+            if row is None:
+                raise C2Error(f"no such uploaded deck {deck_id}", 404)
+            name, cards = row[0], json.loads(row[1])
+            deck_id = int(deck_id)
+        elif dck:
+            cards = parse_dck_text(str(dck))
+            if not name:
+                raise C2Error("dck uploads need a name")
+            deck_id = None
+        else:
+            raise C2Error("need deck_id (uploaded deck) or dck (decklist text)")
+        ref_epoch_id = body.get("ref_epoch_id")
+        if isinstance(ref_epoch_id, bool) or not isinstance(ref_epoch_id, int):
+            raise C2Error("ref_epoch_id must be an integer")
+        result = self.state.create_eval(
+            name, cards, ref_epoch_id, body.get("games_per_matchup", 8), deck_id)
+        self._send(200, {"eval": result})
 
     def _handle_create_epoch(self):
         body = self._read_json()

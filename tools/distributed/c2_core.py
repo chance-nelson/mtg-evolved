@@ -173,6 +173,16 @@ CREATE TABLE IF NOT EXISTS user_matches (
   created_at  TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS deck_evals (
+  eval_id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  deck_name         TEXT NOT NULL,
+  deck_id           INTEGER REFERENCES user_decks(deck_id),
+  ref_epoch_id      INTEGER NOT NULL REFERENCES epochs(epoch_id),
+  eval_epoch_id     INTEGER NOT NULL REFERENCES epochs(epoch_id),
+  games_per_matchup INTEGER NOT NULL,
+  created_at        TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS match_games (
   game_id       TEXT PRIMARY KEY,
   match_id      INTEGER NOT NULL REFERENCES user_matches(match_id),
@@ -2537,7 +2547,8 @@ class C2State:
             implemented = self.implemented
         except Exception:
             return cards  # no engine/card-list configured: skip name validation
-        unknown = sorted(n for n in cards if n not in implemented)
+        unknown = sorted(n for n in cards
+                         if deck_ga.resolve_to_engine(n, implemented) not in implemented)
         if unknown:
             shown = ", ".join(unknown[:5]) + (" ..." if len(unknown) > 5 else "")
             raise C2Error(f"unimplemented cards: {shown}")
@@ -2597,6 +2608,104 @@ class C2State:
         return [{"name": r[0], "generation": r[1], "total_cards": r[2],
                  "lands": r[3], "fitness_F": r[4], "is_gen_best": bool(r[5])}
                 for r in rows]
+
+    EVAL_MAX_GAMES = 32
+
+    def create_eval(self, deck_name: str, cards, ref_epoch_id: int,
+                    games_per_matchup: int, deck_id: int | None = None) -> dict:
+        """Evaluate one deck against an existing epoch's pool.
+
+        Creates a one-generation, single-candidate epoch that mirrors the
+        reference epoch's configuration (same pool, agent, turn limit and
+        size-penalty knobs, so fitness is comparable), records it in
+        `deck_evals`, and lets the normal epoch machinery play it out. The
+        result is read back as a percentile against the reference epoch's
+        ranked decks (see evaluations())."""
+        if isinstance(games_per_matchup, bool) or not isinstance(games_per_matchup, int) \
+                or not (1 <= games_per_matchup <= self.EVAL_MAX_GAMES):
+            raise C2Error(f"games_per_matchup must be an integer 1..{self.EVAL_MAX_GAMES}")
+        deck_name = str(deck_name or "").strip()[:120]
+        if not deck_name:
+            raise C2Error("deck needs a name")
+        cards = self._validate_deck_cards(cards)
+        with self._lock:
+            ref = self.conn.execute(
+                "SELECT config_json FROM epochs WHERE epoch_id=?",
+                (ref_epoch_id,)).fetchone()
+            if ref is None:
+                raise C2Error(f"no such epoch {ref_epoch_id}", 404)
+            ref_cfg = json.loads(ref[0])
+        fields = set(EpochConfig.__dataclass_fields__)
+        cfg = {k: v for k, v in ref_cfg.items() if k in fields}
+        # Mirror the reference config, except: one seed deck, one generation,
+        # one candidate, no breeding, no spec/funnel machinery, and the
+        # user-chosen game count.
+        cfg.update(population=1, max_generations=1, elites=0,
+                   mutations_per_child=0, games_per_matchup=games_per_matchup,
+                   min_games_per_gen=0, funnel=None, spec=None, breeding_seed=0,
+                   name=f"eval: {deck_name} vs epoch {ref_epoch_id}")
+        # Write the deck as a .dck the epoch machinery can read; create_epoch
+        # validates it against the engine before anything is queued.
+        eval_dir = Path(self.data_dir) / "eval_decks"
+        eval_dir.mkdir(parents=True, exist_ok=True)
+        stamp = deck_ga_db._now().replace(":", "").replace("-", "")
+        slug = "".join(ch if ch.isalnum() else "_" for ch in deck_name)[:40]
+        dck_path = eval_dir / f"eval-{stamp}-{slug}.dck"
+        lines = ["[metadata]", f"Name={deck_name}", "", "[Main]"]
+        lines += [f"{n} {c}" for c, n in sorted(cards.items())]
+        dck_path.write_text("\n".join(lines) + "\n")
+        cfg["seed_decks"] = [str(dck_path)]
+        result = self.create_epoch(EpochConfig(**cfg))
+        with self._lock:
+            cur = self.conn.execute(
+                """INSERT INTO deck_evals(deck_name, deck_id, ref_epoch_id,
+                      eval_epoch_id, games_per_matchup, created_at)
+                   VALUES(?,?,?,?,?,?)""",
+                (deck_name, deck_id, ref_epoch_id, result["epoch_id"],
+                 games_per_matchup, deck_ga_db._now()),
+            )
+            self.conn.commit()
+            eval_id = cur.lastrowid
+        return {"eval_id": eval_id, "eval_epoch_id": result["epoch_id"],
+                "epoch_name": cfg["name"]}
+
+    def evaluations(self) -> list[dict]:
+        """All deck evaluations, newest first, with live status and the
+        percentile against the reference epoch's ranked decks (the share of
+        them the evaluated deck beats on fitness)."""
+        with self._lock:
+            rows = self.conn.execute(
+                """SELECT e.eval_id, e.deck_name, e.deck_id, e.ref_epoch_id,
+                          e.eval_epoch_id, e.games_per_matchup, e.created_at,
+                          ep.status, ep.current_generation,
+                          c.cand_id, c.fitness, c.wins, c.losses, c.draws, c.games,
+                          (SELECT COUNT(*) FROM candidates rc
+                            JOIN generations rg ON rg.gen_id = rc.gen_id
+                           WHERE rg.run_id = (SELECT run_id FROM epochs
+                                               WHERE epoch_id = e.ref_epoch_id)
+                             AND rc.fitness IS NOT NULL) AS ref_total,
+                          (SELECT COUNT(*) FROM candidates rc
+                            JOIN generations rg ON rg.gen_id = rc.gen_id
+                           WHERE rg.run_id = (SELECT run_id FROM epochs
+                                               WHERE epoch_id = e.ref_epoch_id)
+                             AND rc.fitness IS NOT NULL AND rc.fitness <= c.fitness)
+                  FROM deck_evals e
+                  JOIN epochs ep ON ep.epoch_id = e.eval_epoch_id
+                  LEFT JOIN candidates c ON c.run_id = ep.run_id
+                  ORDER BY e.eval_id DESC""").fetchall()
+        out = []
+        for r in rows:
+            d = {"eval_id": r[0], "deck_name": r[1], "deck_id": r[2],
+                 "ref_epoch_id": r[3], "eval_epoch_id": r[4],
+                 "games_per_matchup": r[5], "created_at": r[6],
+                 "status": r[7], "current_generation": r[8],
+                 "cand_id": r[9], "fitness": r[10], "wins": r[11],
+                 "losses": r[12], "draws": r[13], "games": r[14],
+                 "ref_total": r[15], "beats_pct": None}
+            if r[10] is not None and r[15]:
+                d["beats_pct"] = round(100.0 * r[16] / r[15], 1)
+            out.append(d)
+        return out
 
     def _resolve_match_deck(self, ref, side: str) -> tuple[str, dict]:
         """One side of a match from any of the three reference forms:

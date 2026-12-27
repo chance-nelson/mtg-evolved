@@ -327,6 +327,7 @@
     <div class="sideitem" id="homenavitem" onclick="openOverview()">Overview</div>
     <h2>Decks</h2>
     <div class="sideitem" id="favnavitem" onclick="openFavorites()">★ Favorites</div>
+    <div class="sideitem" id="evalnavitem" onclick="openEvaluate()">⚖ Evaluate my deck</div>
     <h2>Matches</h2>
     <div class="sideitem" id="matchnavitem" onclick="openMatches()">⚔ Deck vs Deck</div>
     <div id="keyssection" style="display:none">
@@ -914,6 +915,8 @@ function renderSidebar() {
   if (fv) fv.classList.toggle("active", !!VIEW && VIEW.kind === "favorites");
   const mn = $("matchnavitem");
   if (mn) mn.classList.toggle("active", !!VIEW && (VIEW.kind === "matches" || VIEW.kind === "match"));
+  const ev = $("evalnavitem");
+  if (ev) ev.classList.toggle("active", !!VIEW && VIEW.kind === "evaluate");
 }
 
 async function refreshOverview() {
@@ -927,6 +930,7 @@ async function refreshOverview() {
     else if (VIEW.kind === "epoch") openEpoch(VIEW.id, true);
     else if (VIEW.kind === "keys" && !RENAMING) loadKeys();
     else if (VIEW.kind === "leaderboard") loadLeaderboard();
+    else if (VIEW.kind === "evaluate") refreshEvaluateTable();
   } catch (e) { $("statusdot").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
   finally { REFRESH_BUSY = false; }
 }
@@ -3399,6 +3403,130 @@ function stopAuto() { if (AUTO_TIMER) clearInterval(AUTO_TIMER); }
 // route), #game/<gameId>, #keys, #leaderboard. View functions sync the hash;
 // a debounced hashchange handler applies it, so browser back/forward traverse
 // panel views and shared links land on the right view after login.
+// ---------- evaluate my deck ----------
+async function openEvaluate() {
+  const gen = ++NAV_GEN;
+  syncHash("#evaluate");
+  VIEW = { kind: "evaluate" };
+  renderSidebar();
+  closeDrawer();
+  $("main").innerHTML = loadingCard("evaluate my deck");
+  await refreshEvaluate();
+}
+
+async function refreshEvaluate() {
+  try {
+    const [decks, evs] = await Promise.all([
+      api("/api/decks"), api("/admin/api/evaluations")]);
+    if (!VIEW || VIEW.kind !== "evaluate") return;
+    $("main").innerHTML = evaluateHtml(decks.decks || [], evs.evaluations || []);
+  } catch (e) {
+    $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`;
+  }
+}
+
+// The 5s auto-refresh calls this: it patches only the results table, so the
+// form (selects, file input) is never stomped mid-interaction.
+async function refreshEvaluateTable() {
+  const el = $("evaltable");
+  if (!el) return;
+  try {
+    const evs = await api("/admin/api/evaluations");
+    if (!VIEW || VIEW.kind !== "evaluate") return;
+    const cur = $("evaltable");
+    if (cur) cur.innerHTML = evalTableHtml(evs.evaluations || []);
+  } catch (e) { /* keep the last table */ }
+}
+
+function evalTableHtml(evals) {
+  if (!evals.length) {
+    return `<div class="muted">No evaluations yet \u2014 upload a deck above.</div>`;
+  }
+  const rows = evals.map((e) => `
+    <tr>
+      <td class="muted">${esc((e.created_at || "").replace("T", " ").slice(0, 16))}</td>
+      <td>${esc(e.deck_name)}</td>
+      <td><a href="#epoch/${e.ref_epoch_id}">#${e.ref_epoch_id}</a></td>
+      <td><span class="badge ${e.status}">${e.status}</span></td>
+      <td>${e.fitness != null ? `<b style="color:${fitColor(e.fitness)}">${fitText(e.fitness)}</b>` : '<span class="muted">\u2014</span>'}</td>
+      <td>${e.beats_pct != null ? `<b>beats ${e.beats_pct}%</b> <span class="muted">of ${e.ref_total}</span>` : '<span class="muted">\u2014</span>'}</td>
+      <td class="muted">${e.wins != null ? `${e.wins}-${e.losses}${e.draws ? "-" + e.draws : ""} in ${e.games}` : "\u2014"}</td>
+      <td><a href="#epoch/${e.eval_epoch_id}">view \u25b8</a>${e.cand_id != null ? ` \u00b7 <span class="chip static clickable" onclick="openCandidate(${e.cand_id})">deck</span>` : ""}</td>
+    </tr>`).join("");
+  return `<div class="scroll"><table>
+    <tr><th>created</th><th>deck</th><th>vs epoch</th><th>status</th><th>F</th><th>percentile</th><th>record</th><th></th></tr>
+    ${rows}</table></div>`;
+}
+
+function evaluateHtml(decks, evals) {
+  const eps = (OVERVIEW && OVERVIEW.epochs ? OVERVIEW.epochs : [])
+    .slice()
+    .sort((a, b) => ((a.status === "running" ? 0 : 1) - (b.status === "running" ? 0 : 1))
+                    || (b.epoch_id - a.epoch_id));
+  const deckOpts = decks.map((d) =>
+    `<option value="${d.deck_id}">${esc(d.name)} (${d.total_cards} cards)</option>`).join("");
+  const epOpts = eps.map((e) =>
+    `<option value="${e.epoch_id}">#${e.epoch_id} ${esc(e.name || "")} \u2014 ${e.status}</option>`).join("");
+  return `
+    <div class="card">
+      <h3>Evaluate my deck</h3>
+      <div class="muted" style="font-size:12.5px;margin-bottom:8px">
+        Plays your deck against a reference epoch's full pool \u2014 same agent, turn
+        limit and size penalty, so fitness is comparable \u2014 and ranks it against
+        that epoch's decks. One generation, one candidate; costs
+        games_per_matchup \u00d7 2 \u00d7 pool-size games.
+      </div>
+      <div style="display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap">
+        <label>uploaded deck<br><select id="evdeck" style="max-width:300px">${deckOpts || '<option value="">(no uploads yet)</option>'}</select></label>
+        <label>or .dck file<br><input type="file" id="evfile" accept=".dck,.txt"></label>
+        <label>reference epoch<br><select id="evref" style="max-width:300px">${epOpts || '<option value="">(no epochs)</option>'}</select></label>
+        <label>games / matchup<br><input type="number" id="evk" value="8" min="1" max="32" style="width:70px"></label>
+        <button class="primary" onclick="submitEval()">Evaluate \u25b8</button>
+      </div>
+      <div class="muted" style="font-size:11.5px;margin-top:6px">
+        A .dck file takes precedence over the uploaded-deck select.
+      </div>
+      <div id="evmsg" style="margin-top:8px"></div>
+    </div>
+    <div class="card">
+      <h3>Evaluations <button style="float:right" onclick="refreshEvaluate()">refresh</button></h3>
+      <div id="evaltable">${evalTableHtml(evals)}</div>
+    </div>`;
+}
+
+async function submitEval() {
+  const refId = +$("evref").value;
+  const k = +$("evk").value || 8;
+  if (!refId) {
+    $("evmsg").innerHTML = `<span class="err">Pick a reference epoch.</span>`;
+    return;
+  }
+  const fileEl = $("evfile");
+  let body;
+  if (fileEl && fileEl.files && fileEl.files[0]) {
+    const f = fileEl.files[0];
+    body = { dck: await f.text(),
+             name: f.name.replace(/\.(dck|txt)$/i, ""),
+             ref_epoch_id: refId, games_per_matchup: k };
+  } else {
+    const deckId = +$("evdeck").value;
+    if (!deckId) {
+      $("evmsg").innerHTML = `<span class="err">Pick an uploaded deck or a .dck file.</span>`;
+      return;
+    }
+    body = { deck_id: deckId, ref_epoch_id: refId, games_per_matchup: k };
+  }
+  $("evmsg").innerHTML = `<span class="muted">creating eval epoch\u2026</span>`;
+  try {
+    const r = await keysFetch("/admin/api/evaluate_deck", body);
+    $("evmsg").innerHTML = `<span class="win">Eval #${r.eval.eval_id} created \u2014 `
+      + `<a href="#epoch/${r.eval.eval_epoch_id}">watch it run \u25b8</a></span>`;
+    refreshEvaluate();
+  } catch (e) {
+    $("evmsg").innerHTML = `<span class="err">${esc(e.message)}</span>`;
+  }
+}
+
 // ---------- deck compare ----------
 let CMP_CANDS = [];  // candidate_list of the epoch being compared
 
@@ -3565,7 +3693,7 @@ function usageTrendSvg(t) {
 }
 
 const ROUTE_RE =
-  /^#(overview|matches|match\/\d+|keys|leaderboard|favorites|epoch\/\d+|lineage\/\d+|candidate\/\d+(\/full)?|game\/[A-Za-z0-9._-]+|compare\/\d+(\/\d+)?(\/\d+)?)$/;
+  /^#(overview|matches|match\/\d+|keys|leaderboard|favorites|epoch\/\d+|lineage\/\d+|candidate\/\d+(\/full)?|game\/[A-Za-z0-9._-]+|compare\/\d+(\/\d+)?(\/\d+)?|evaluate)$/;
 
 function routeOfVIEW(v) {
   if (!v) return "#overview";
@@ -3579,6 +3707,7 @@ function routeOfVIEW(v) {
     case "leaderboard": return "#leaderboard";
     case "favorites": return "#favorites";
     case "compare": return `#compare/${v.id}${v.a ? "/" + v.a : ""}${v.b ? "/" + v.b : ""}`;
+    case "evaluate": return "#evaluate";
     default: return "#overview";
   }
 }
@@ -3632,6 +3761,7 @@ function applyRoute(hash) {
     else if (name === "leaderboard") openLeaderboard();
     else if (name === "favorites") openFavorites();
     else if (name === "compare") openCompare(+arg, parts[2] ? +parts[2] : 0, parts[3] ? +parts[3] : 0);
+    else if (name === "evaluate") openEvaluate();
   } finally { ROUTE_SUPPRESS = false; }
 }
 

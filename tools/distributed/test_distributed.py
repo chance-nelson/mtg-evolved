@@ -1213,6 +1213,80 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
                              len(cu["trend"]["gens"]))
         self._post(f"/api/epochs/{epoch_id}/stop")
 
+    def test_evaluate_deck_flow(self):
+        """Evaluate-my-deck: the eval epoch mirrors the reference config, the
+        deck plays out through the normal machinery, and the result comes back
+        as a percentile against the reference epoch's ranked decks."""
+        status, body = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "population": 3, "games_per_matchup": 2, "max_generations": 1,
+            "elites": 1, "name": "ref-epoch", "size_penalty_k": 0.02,
+            "size_penalty_target": 70})
+        self.assertEqual(status, 200)
+        ref_id = body["epoch_id"]
+        self._post("/api/register", {"client_id": "ev-test", "capacity": 2,
+                                     "engine_commit": "ev1"})
+        drain_epoch(self.state, client="ev-test", winner=lambda c: c == "g0_c00")
+
+        # Upload a deck to evaluate (the .dck text path). Includes a DFC
+        # export-style name: the engine declares one face, so validation
+        # must resolve "A // B" the way read_dck does.
+        dck = ("[metadata]\nName=Test Homebrew\n\n[Main]\n"
+               "4 Lightning Bolt\n4 Counterspell // Fake Back Face\n"
+               "4 Giant Growth\n20 Mountain\n28 Forest\n")
+        status, up = self._post("/api/decks", {"name": "Test Homebrew", "dck": dck})
+        self.assertEqual(status, 200)
+        deck_id = up["deck"]["deck_id"]
+
+        status, ev = self._post("/admin/api/evaluate_deck", {
+            "deck_id": deck_id, "ref_epoch_id": ref_id, "games_per_matchup": 2})
+        self.assertEqual(status, 200)
+        eval_epoch = ev["eval"]["eval_epoch_id"]
+        self.assertEqual(ev["eval"]["epoch_name"],
+                         f"eval: Test Homebrew vs epoch {ref_id}")
+
+        # The eval epoch mirrors the reference: same pool and size penalty,
+        # one candidate, one generation, no game floor.
+        status, det = self._get(f"/admin/api/epoch/{eval_epoch}")
+        self.assertEqual(status, 200)
+        cfg = det["config"]
+        self.assertEqual(cfg["size_penalty_k"], 0.02)
+        self.assertEqual(cfg["population"], 1)
+        self.assertEqual(cfg["max_generations"], 1)
+        self.assertEqual(cfg["min_games_per_gen"], 0)
+        ref_det = self._get(f"/admin/api/epoch/{ref_id}")[1]
+        self.assertEqual([Path(p).name for p in cfg["pool"]],
+                         [Path(p).name for p in ref_det["config"]["pool"]])
+        # The deck was written as a .dck under data_dir/eval_decks.
+        eval_files = list((self.state.data_dir / "eval_decks").glob("*.dck"))
+        self.assertTrue(any("Test_Homebrew" in f.name for f in eval_files))
+
+        # Play it out, then read the result back.
+        drain_epoch(self.state, client="ev-test", winner=lambda c: True)
+        status, lst = self._get("/admin/api/evaluations")
+        self.assertEqual(status, 200)
+        e = lst["evaluations"][0]
+        self.assertEqual(e["eval_id"], ev["eval"]["eval_id"])
+        self.assertEqual(e["deck_name"], "Test Homebrew")
+        self.assertEqual(e["status"], "complete")
+        self.assertIsNotNone(e["fitness"])
+        self.assertIsNotNone(e["beats_pct"])
+        self.assertGreaterEqual(e["beats_pct"], 0.0)
+        self.assertLessEqual(e["beats_pct"], 100.0)
+        self.assertGreater(e["ref_total"], 0)
+
+        # Validation: unknown reference epoch, bad game count, missing deck.
+        status, _ = self._post("/admin/api/evaluate_deck", {
+            "deck_id": deck_id, "ref_epoch_id": 99999, "games_per_matchup": 2})
+        self.assertEqual(status, 404)
+        status, _ = self._post("/admin/api/evaluate_deck", {
+            "deck_id": deck_id, "ref_epoch_id": ref_id, "games_per_matchup": 0})
+        self.assertEqual(status, 400)
+        status, _ = self._post("/admin/api/evaluate_deck", {
+            "ref_epoch_id": ref_id, "games_per_matchup": 2})
+        self.assertEqual(status, 400)
+        self._post(f"/api/epochs/{ref_id}/stop")
+
 
 class TestNewPipeline(CoreFixture):
     """The PLAN.md pipeline through the C2: MESB archive, ε-lexicase breeding,
