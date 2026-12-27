@@ -295,6 +295,13 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(lambda ns=names:
                           self._send(200, {"types": admin_api.card_types(self.state, ns)}))
             return
+        if path == "/admin/api/ref_names":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            vals = parse_qs(qs).get("epoch", [])
+            eid = int(vals[0]) if vals and vals[0].isdigit() else -1
+            self._guarded(lambda e=eid:
+                          self._send(200, {"names": admin_api.ref_names(self.state, e)}))
+            return
         if path.startswith("/admin/api/epoch/"):
             ident = path.rsplit("/", 1)[1]
             if ident.isdigit():

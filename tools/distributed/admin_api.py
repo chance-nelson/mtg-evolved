@@ -11,6 +11,7 @@ import json
 import sqlite3
 import time
 from itertools import combinations
+from pathlib import Path
 
 from c2_core import C2Error
 
@@ -583,8 +584,11 @@ def candidate(state, cand_id: int) -> dict:
                      if c["cand_id"] == cand_id), None)
     pool_names = {}
     if pool_json:
-        for i, p in enumerate(json.loads(pool_json[0]["pool_json"])):
-            pool_names[f"ref{i}"] = p.rsplit("/", 1)[-1]
+        try:
+            paths = json.loads(pool_json[0]["pool_json"])
+        except (ValueError, TypeError):
+            paths = []
+        pool_names = _ref_name_map(paths if isinstance(paths, list) else [])
     note_row = _rows(state.conn,
         "SELECT nickname, favorite FROM candidate_notes WHERE cand_id=?",
         (cand_id,))
@@ -644,6 +648,43 @@ def _parse_result_row(row_text: str) -> dict | None:
     }
 
 
+def _ref_name_map(pool_paths: list[str]) -> dict[str, str]:
+    """ref{i} -> the deck's real name: the Name= line of the i-th pool .dck
+    (metadata block), falling back to the bare filename. The engine labels
+    pool opponents ref{i} everywhere (work units, results rows, stream
+    metadata), so every view resolves through this map."""
+    out: dict[str, str] = {}
+    for i, p in enumerate(pool_paths):
+        name = None
+        try:
+            with open(p, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if line.startswith("Name="):
+                        name = line[5:].strip()
+                        break
+                    if line.startswith("[Main]"):
+                        break  # Name= only ever lives in the metadata block
+        except OSError:
+            pass
+        if not name:
+            base = Path(p).name
+            name = base[: -len(".dck")] if base.endswith(".dck") else base
+        out[f"ref{i}"] = name
+    return out
+
+
+def ref_names(state, epoch_id: int) -> dict:
+    """ref{i} -> real deck name for one epoch's pool (replay/feed display)."""
+    with state._lock:
+        row = state.conn.execute(
+            "SELECT pool_json FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()
+    try:
+        paths = json.loads(row[0]) if row and row[0] else []
+    except (ValueError, TypeError):
+        paths = []
+    return _ref_name_map(paths if isinstance(paths, list) else [])
+
+
 def recent_feed(state, limit: int = 100) -> dict:
     """Live feed of recently completed games — epoch work units and user
     match games, newest first — plus the current-generation progress of
@@ -670,6 +711,18 @@ def recent_feed(state, limit: int = 100) -> dict:
             "ORDER BY completed_at DESC LIMIT ?", (limit,))
         rows.sort(key=lambda r: r["completed_at"] or "", reverse=True)
 
+        # Resolve ref{i} seat labels to the pool decks' real names once per
+        # distinct epoch in the window (user-match games have no epoch).
+        refmaps: dict[int, dict[str, str]] = {}
+        for eid in {r["epoch_id"] for r in rows if r["epoch_id"] is not None}:
+            prow = state.conn.execute(
+                "SELECT pool_json FROM epochs WHERE epoch_id=?", (eid,)).fetchone()
+            try:
+                paths = json.loads(prow[0]) if prow and prow[0] else []
+            except (ValueError, TypeError):
+                paths = []
+            refmaps[eid] = _ref_name_map(paths if isinstance(paths, list) else [])
+
         games = []
         for r in rows[:limit]:
             res = _parse_result_row(r["row_text"])
@@ -690,11 +743,15 @@ def recent_feed(state, limit: int = 100) -> dict:
             won = None
             if cand_seat is not None and res["winner_seat"] is not None:
                 won = res["winner_seat"] == cand_seat
+            rm = refmaps.get(r["epoch_id"]) or {}
             games.append({
                 "source": r["source"], "game_id": r["game_id"],
                 "epoch_id": r["epoch_id"], "match_id": r["match_id"],
                 "generation": r["generation"],
                 "candidate": r["candidate"], "opponent": r["opp_name"],
+                "seat0_name": rm.get(res["seat0"], res["seat0"]),
+                "seat1_name": rm.get(res["seat1"], res["seat1"]),
+                "opponent_name": rm.get(r["opp_name"], r["opp_name"]) if r["opp_name"] else None,
                 "completed_at": r["completed_at"], "assigned_at": r["assigned_at"],
                 "client": md.get("client"), "engine_commit": md.get("engine_commit"),
                 "wall_ms": md.get("wall_ms"),

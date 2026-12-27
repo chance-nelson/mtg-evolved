@@ -1095,7 +1095,8 @@ function feedOppSummary(games) {
   const opps = {}, cands = {};
   for (const g of games) {
     if (g.source !== "epoch") continue;
-    if (g.opponent) opps[g.opponent] = (opps[g.opponent] || 0) + 1;
+    const on = g.opponent_name || g.opponent;
+    if (on) opps[on] = (opps[on] || 0) + 1;
     if (g.candidate) cands[g.candidate] = (cands[g.candidate] || 0) + 1;
   }
   const top = (o) => {
@@ -1120,7 +1121,7 @@ function feedRow(g) {
     : `<span class="muted">#${g.epoch_id} gen ${g.generation}</span>`;
   return `<div class="feedrow">
     <span class="reschip ${res}">${resLabel}</span>
-    <span class="clickable" onclick="openGame('${esc(g.game_id)}')" title="play-by-play replay">${esc(g.seat0)} <span class="muted">vs</span> ${esc(g.seat1)}</span>${bad}
+    <span class="clickable" onclick="openGame('${esc(g.game_id)}')" title="play-by-play replay">${esc(g.seat0_name || g.seat0)} <span class="muted">vs</span> ${esc(g.seat1_name || g.seat1)}</span>${bad}
     ${src}
     <span class="feedmeta">${g.turns ?? "?"} turns · ${g.actions ?? "?"} actions · ${fmtMs(g.duration_ms)}</span>
     ${g.client ? `<span class="feedmeta">@${esc(g.client)}${g.engine_commit ? " · " + esc(String(g.engine_commit).slice(0, 9)) : ""}</span>` : ""}
@@ -2785,12 +2786,14 @@ async function openGame(gameId) {
   }
   GAME = { gameId, g, i: 0, playing: false, speed: 1, timer: null,
            prevLife: [20, 20], prevIds: new Set() };
-  renderGameShell();
-  // Resolve card types before the first render so the battlefield lands
-  // straight into its split zones (one small local request; cached across
-  // games). A failure degrades gracefully to the catch-all zone.
-  await prefetchCardTypes(Object.values(g.names));
+  // Resolve card types + ref deck names before the first render: the
+  // battlefield lands straight into its split zones and the players show
+  // real deck names (both small local requests; both caches persist across
+  // games; failures degrade to the raw labels / catch-all zone).
+  await Promise.all([prefetchCardTypes(Object.values(g.names)),
+                     resolveRefNames(g)]);
   if (gen !== NAV_GEN) return;
+  renderGameShell();
   renderStep(0);
 }
 
@@ -2959,6 +2962,23 @@ async function prefetchCardTypes(names) {
   } catch (e) {
     // Leave the cache cold — the split degrades to one "other" zone.
   }
+}
+
+// The engine labels pool opponents ref{i} in the stream metadata; resolve
+// them to the pool deck's real name (the .dck Name= line) via the C2 so a
+// replay shows "[Modern] Dimir Murktide" instead of "ref2". The epoch id
+// comes from the game-id prefix (eNN-...); user-match games have none.
+async function resolveRefNames(g) {
+  const m = /^e(\d+)-/.exec((GAME && GAME.gameId) || "");
+  if (!m) return;
+  try {
+    const r = await api(`/admin/api/ref_names?epoch=${m[1]}`);
+    const map = r.names || {};
+    for (const side of ["e0", "e1"]) {
+      const seat = g.seats && g.seats[side];
+      if (seat && seat.bot && map[seat.bot]) seat.bot = map[seat.bot];
+    }
+  } catch (e) { /* keep the raw ref labels */ }
 }
 
 function bfClass(name) {
@@ -3198,7 +3218,7 @@ function renderCandidateFull(d) {
       <div class="cfstack">
         ${(d.per_opp || []).length ? `<div class="card" style="padding:12px">
           <h3>By opponent</h3>
-          ${d.per_opp.map((o) => `<span class="chip static" title="${esc(d.pool_names[o.opp] || "")}">vs ${esc(o.opp)}${d.pool_names[o.opp] ? " → " + esc(d.pool_names[o.opp]) : ""}:
+          ${d.per_opp.map((o) => `<span class="chip static" title="pool ref ${esc(o.opp)}">vs ${esc(d.pool_names[o.opp] || o.opp)}:
             <b class="win">${o.wins}</b>-<b class="loss">${o.losses}</b>${o.draws ? "-" + o.draws : ""}</span>`).join("")}
         </div>` : ""}
         <div class="card" style="padding:12px">
@@ -3232,7 +3252,7 @@ function renderCandidateFull(d) {
         <tr><th></th><th>opp</th><th>seed</th><th>seat</th><th>result</th><th>turns</th><th>actions</th><th>time</th><th>illegal</th><th>note</th></tr>
         ${d.games.map((g) => `
         <tr${g.unit_game_id ? ` data-game="${esc(g.unit_game_id)}" class="clickable" title="▶ watch this game"` : ""}><td>${g.unit_game_id ? "▶" : ""}</td>
-            <td title="${esc(d.pool_names[g.opp_name] || "")}">${esc(g.opp_name)}</td>
+            <td title="pool ref ${esc(g.opp_name)}">${esc(d.pool_names[g.opp_name] || g.opp_name)}</td>
             <td class="muted">${g.seed}</td><td>${g.seat}</td>
             <td class="${outcomes[g.outcome] || ""}">${esc(g.outcome || "?")}</td>
             <td class="muted">${g.turns ?? "?"}</td>
@@ -3283,7 +3303,7 @@ async function openCandidate(candId) {
       </div>
       ${(d.per_opp || []).length ? `<div class="card" style="padding:10px">
         <h3>By opponent</h3>
-        ${d.per_opp.map((o) => `<span class="chip static" title="${esc(d.pool_names[o.opp] || "")}">vs ${esc(o.opp)}${d.pool_names[o.opp] ? " → " + esc(d.pool_names[o.opp]) : ""}:
+        ${d.per_opp.map((o) => `<span class="chip static" title="pool ref ${esc(o.opp)}">vs ${esc(d.pool_names[o.opp] || o.opp)}:
           <b class="win">${o.wins}</b>-<b class="loss">${o.losses}</b>${o.draws ? "-" + o.draws : ""}</span>`).join("")}
       </div>` : ""}
       <div class="card" style="padding:10px">
@@ -3318,7 +3338,7 @@ async function openCandidate(candId) {
           <tr><th></th><th>opp</th><th>seed</th><th>seat</th><th>result</th><th>turns</th><th>actions</th><th>time</th><th>illegal</th><th>note</th></tr>
           ${d.games.map((g) => `
           <tr${g.unit_game_id ? ` data-game="${esc(g.unit_game_id)}" class="clickable" title="▶ watch this game"` : ""}><td>${g.unit_game_id ? "▶" : ""}</td>
-              <td title="${esc(d.pool_names[g.opp_name] || "")}">${esc(g.opp_name)}</td>
+              <td title="pool ref ${esc(g.opp_name)}">${esc(d.pool_names[g.opp_name] || g.opp_name)}</td>
               <td class="muted">${g.seed}</td><td>${g.seat}</td>
               <td class="${outcomes[g.outcome] || ""}">${esc(g.outcome || "?")}</td>
               <td class="muted">${g.turns ?? "?"}</td>

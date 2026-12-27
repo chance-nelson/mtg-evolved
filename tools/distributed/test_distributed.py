@@ -1002,6 +1002,56 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         finally:
             srv._card_meta = None
 
+    def test_ref_names_endpoint_and_feed_resolution(self):
+        # The engine labels pool opponents ref{i} everywhere; every view
+        # should show the pool deck's real Name= line instead.
+        from deck_ga import read_dck
+        pool2 = []
+        for i, p in enumerate(self.pool):
+            _, counts = read_dck(Path(p), IMPLEMENTED)
+            q = self.tmp / f"named{i}.dck"
+            write_dck(q, f"[Test] Named Deck {i}", counts)
+            pool2.append(str(q))
+        # A pool file without a Name= line falls back to its filename.
+        _, counts = read_dck(Path(self.pool[0]), IMPLEMENTED)
+        bare = self.tmp / "bare_pool.dck"
+        bare.write_text("[metadata]\n[Main]\n"
+                        + "\n".join(f"{n} {c}" for c, n in sorted(counts.items()))
+                        + "\n")
+        pool2.append(str(bare))
+
+        status, body = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": pool2,
+            "population": 3, "games_per_matchup": 2, "max_generations": 1,
+            "elites": 1, "name": "refnames-epoch"})
+        self.assertEqual(status, 200)
+        epoch_id = body["epoch_id"]
+        self._post("/api/register", {"client_id": "refnames-test", "capacity": 2,
+                                     "engine_commit": "refnames1"})
+        drain_epoch(self.state, client="refnames-test")
+
+        # Endpoint: real names + filename fallback.
+        status, rn = self._get(f"/admin/api/ref_names?epoch={epoch_id}")
+        self.assertEqual(status, 200)
+        self.assertEqual(rn["names"]["ref0"], "[Test] Named Deck 0")
+        self.assertEqual(rn["names"][f"ref{len(pool2) - 1}"], "bare_pool")
+
+        # Feed: seats + opponent resolve to the same names.
+        status, feed = self._get("/admin/api/feed?limit=500")
+        self.assertEqual(status, 200)
+        games = [g for g in feed["games"] if g.get("epoch_id") == epoch_id]
+        self.assertTrue(games)
+        g0 = games[0]
+        self.assertTrue(
+            g0["opponent_name"].startswith(("[Test] Named Deck", "bare_pool")),
+            g0["opponent_name"])
+        self.assertIn(g0["seat0_name"], (g0["candidate"], g0["opponent_name"]))
+        self.assertIn(g0["seat1_name"], (g0["candidate"], g0["opponent_name"]))
+
+        # Cleanup: stop the epoch so pending units don't leak.
+        status, _ = self._post(f"/api/epochs/{epoch_id}/stop")
+        self.assertEqual(status, 200)
+
     def test_full_admin_flow(self):
         # An epoch through two generations, drained deterministically: the
         # first seed candidate wins everything it plays.
