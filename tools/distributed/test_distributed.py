@@ -1002,6 +1002,38 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         finally:
             srv._card_meta = None
 
+    def test_pool_deck_endpoint(self):
+        # The game view's deck panel reads one pool deck straight from its
+        # .dck file — by ref label or by resolved name; unknown refs 404.
+        import urllib.parse
+        status, body = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "population": 1, "games_per_matchup": 1, "max_generations": 1,
+            "elites": 0, "name": "pooldeck-epoch"})
+        self.assertEqual(status, 200)
+        epoch_id = body["epoch_id"]
+
+        status, d = self._get(f"/admin/api/pool_deck?epoch={epoch_id}&ref=ref0")
+        self.assertEqual(status, 200)
+        self.assertEqual(d["ref"], "ref0")
+        self.assertEqual(d["epoch_id"], epoch_id)
+        self.assertTrue(d["name"])
+        self.assertTrue(d["cards"])
+        self.assertTrue(all(c["count"] >= 1 for c in d["cards"]))
+        self.assertGreaterEqual(sum(c["count"] for c in d["cards"]), 40)
+
+        # Lookup by the deck's resolved name returns the same decklist.
+        q = urllib.parse.quote(d["name"])
+        status, d2 = self._get(f"/admin/api/pool_deck?epoch={epoch_id}&ref={q}")
+        self.assertEqual(status, 200)
+        self.assertEqual(d2["ref"], "ref0")
+        self.assertEqual(d2["cards"], d["cards"])
+
+        status, _ = self._get(f"/admin/api/pool_deck?epoch={epoch_id}&ref=ref99")
+        self.assertEqual(status, 404)
+        status, _ = self._get("/admin/api/pool_deck?epoch=x&ref=ref0")
+        self.assertEqual(status, 400)
+
     def test_feed_series_window_aggregation(self):
         # Series endpoint: SQL-bucketed throughput over a selectable window,
         # client stats, and a parsed rolling win-rate series — including the

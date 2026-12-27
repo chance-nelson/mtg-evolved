@@ -303,6 +303,17 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(lambda h=hours:
                           self._send(200, admin_api.feed_series(self.state, h)))
             return
+        if path == "/admin/api/pool_deck":
+            qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+            try:
+                epoch_id = int((qs.get("epoch") or [""])[0])
+            except ValueError:
+                self._send(400, {"error": "epoch must be an integer"})
+                return
+            ref = (qs.get("ref") or [""])[0]
+            self._guarded(lambda e=epoch_id, r=ref:
+                          self._send(200, admin_api.pool_deck(self.state, e, r)))
+            return
         if path == "/admin/api/card_types":
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
             names = parse_qs(qs).get("names", [])[:2000]

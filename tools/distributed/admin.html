@@ -3314,7 +3314,7 @@ function playerPanel(side) {
   const isCand = DRAWER_CTX && DRAWER_CTX.cand && s.bot === DRAWER_CTX.cand;
   return `<div class="playerpanel ${isCand ? "cand" : ""}">
     <div class="pphead">
-      <span class="ppname">${esc(s.bot || side)}${isCand ? ' <span class="chip static">candidate</span>' : ""}</span>
+      <span class="ppname clickable" onclick="openDeckForSeat('${side}')" title="view this deck">${esc(s.bot || side)}${isCand ? ' <span class="chip static">candidate</span>' : ""}</span>
       <span class="pplife" id="life-${side}">20</span>
     </div>
     <div class="ppzone"><span class="zlabel">hand · <b id="handn-${side}">0</b></span>
@@ -3360,7 +3360,7 @@ function renderGameShell() {
         <button style="float:right" onclick="gameSeek(0)">↺ replay</button>
       </h3>
       <div class="kv">
-        <span class="k">matchup</span><span>${esc(s0.bot || "?")} (${s0.size ?? "?"}) vs ${esc(s1.bot || "?")} (${s1.size ?? "?"})</span>
+        <span class="k">matchup</span><span><span class="clickable" onclick="openDeckForSeat('e0')" title="view this deck">${esc(s0.bot || "?")}</span> (${s0.size ?? "?"}) vs <span class="clickable" onclick="openDeckForSeat('e1')" title="view this deck">${esc(s1.bot || "?")}</span> (${s1.size ?? "?"})</span>
         <span class="k">result</span><span>${badge}</span>
         <span class="k">seed · agent</span><span class="muted">${g.meta.seed ?? "?"} · ${esc(g.meta.agent || "?")} · maxTurns ${g.meta.maxTurns ?? "?"} · timeout ${g.meta.gameTimeoutSec ?? "?"}s</span>
         <span class="k">end record</span><span class="muted">${end ? `${end.turns} turns · ${end.actions} actions · life ${Array.isArray(end.life) ? end.life.join("–") : "?"} · hash ${esc(end.actionStreamHash || "?")}` : "—"}</span>
@@ -3488,9 +3488,207 @@ async function resolveRefNames(g) {
     const map = r.names || {};
     for (const side of ["e0", "e1"]) {
       const seat = g.seats && g.seats[side];
-      if (seat && seat.bot && map[seat.bot]) seat.bot = map[seat.bot];
+      if (seat && seat.bot && map[seat.bot]) { seat.rawBot = seat.bot; seat.bot = map[seat.bot]; }
     }
   } catch (e) { /* keep the raw ref labels */ }
+}
+
+// ---------- deck panels + downloads ----------
+// DECK_DL backs the download buttons of whichever deck panel is open; the
+// candidate drawer, the full-screen view, and the pool/match deck panel all
+// set it before rendering.
+let DECK_DL = null;  // {name, entries: [{card, count}]}
+
+function slugify(name) {
+  return String(name).replace(/[^\w.-]+/g, "_").slice(0, 80);
+}
+
+function triggerDownload(filename, text, type) {
+  const blob = new Blob([text], { type });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function downloadDeck(name, entries, fmt) {
+  if (fmt === "json") {
+    const cards = {};
+    for (const e of entries) cards[e.card] = (cards[e.card] || 0) + e.count;
+    triggerDownload(slugify(name) + ".json",
+                    JSON.stringify({ name, cards }, null, 2) + "\n",
+                    "application/json");
+  } else {
+    // Mirror write_dck: metadata block, then counts sorted by card name.
+    const lines = ["[metadata]", `Name=${name}`, "[Main]"];
+    for (const e of [...entries].sort((a, b) => a.card.localeCompare(b.card)))
+      lines.push(`${e.count} ${e.card}`);
+    triggerDownload(slugify(name) + ".dck", lines.join("\n") + "\n", "text/plain");
+  }
+}
+
+// Game-history export for the deck whose drawer/full-screen view is open.
+let HIST_DL = null;  // {name, games}
+
+async function exportGameHistory(fmt) {
+  if (!HIST_DL) return;
+  const games = HIST_DL.games || [];
+  if (fmt === "json" || fmt === "jsonpbp") {
+    let outGames = games;
+    if (fmt === "jsonpbp") {
+      const streams = await Promise.all(games.map(async (g) => {
+        if (!g.unit_game_id) return null;
+        try {
+          const text = await apiText(`/admin/api/game/${encodeURIComponent(g.unit_game_id)}/stream`);
+          return text.split("\n").filter((l) => l.trim()).map((l) => {
+            try { return JSON.parse(l); } catch (e) { return null; }
+          }).filter(Boolean);
+        } catch (e) { return null; }  // old games predate streams
+      }));
+      outGames = games.map((g, i) => ({ ...g, stream: streams[i] }));
+    }
+    triggerDownload(slugify(HIST_DL.name) + (fmt === "jsonpbp" ? "_games_pbp.json" : "_games.json"),
+                    JSON.stringify({ deck: HIST_DL.name, games: outGames }, null, 2) + "\n",
+                    "application/json");
+    return;
+  }
+  const cols = ["game_id", "opponent", "seed", "seat", "outcome", "turns",
+                "actions", "duration_ms", "illegal_count", "draw_reason"];
+  const q = (v) => {
+    const str = v == null ? "" : String(v);
+    return /[",\n]/.test(str) ? '"' + str.replace(/"/g, '""') + '"' : str;
+  };
+  const lines = [cols.join(",")];
+  for (const g of games) {
+    lines.push([g.unit_game_id, g.opp_name, g.seed, g.seat, g.outcome,
+                g.turns, g.actions, g.duration_ms, g.illegal_count,
+                g.draw_reason || g.exception || ""].map(q).join(","));
+  }
+  triggerDownload(slugify(HIST_DL.name) + "_games.csv",
+                  lines.join("\n") + "\n", "text/csv");
+}
+
+function histExportRow() {
+  return `<span style="float:right;font-weight:normal">
+    <button onclick="exportGameHistory('csv')" title="download this deck's game history as CSV">\u2b07 .csv</button>
+    <button onclick="exportGameHistory('json')" title="download this deck's game history as JSON">\u2b07 .json</button>
+    <button onclick="exportGameHistory('jsonpbp')" title="download the deck's game history with the full play-by-play of every game">\u2b07 .json + replays</button>
+  </span>`;
+}
+
+function downloadDeckCurrent(fmt) {
+  if (DECK_DL) downloadDeck(DECK_DL.name, DECK_DL.entries, fmt);
+}
+
+function deckDownloadRow() {
+  return `<div style="margin:8px 0">
+    <button onclick="downloadDeckCurrent('dck')" title="download the deck as a Forge .dck">\u2b07 .dck</button>
+    <button onclick="downloadDeckCurrent('json')" title="download the deck as JSON">\u2b07 .json</button>
+  </div>`;
+}
+
+// Simple deck panel for decks without a candidate drawer (pool decks,
+// user-match decks): decklist + downloads.
+function renderDeckDrawer(d) {
+  const entries = d.cards || [];
+  const lands = entries.filter((c) => c.is_land);
+  const nonlands = entries.filter((c) => !c.is_land);
+  const total = entries.reduce((acc, c) => acc + c.count, 0);
+  DECK_DL = { name: d.name, entries: entries.map((c) => ({ card: c.card, count: c.count })) };
+  $("drawer").innerHTML = `
+    <button class="close" onclick="closeDrawer()">\u2715</button>
+    <h3>${esc(d.name)}</h3>
+    <div class="muted">${d.file ? esc(String(d.file).split("/").pop()) + " \u00b7 " : ""}${total} cards \u00b7
+      ${lands.reduce((acc, c) => acc + c.count, 0)} lands</div>
+    ${deckDownloadRow()}
+    <div class="card" style="padding:10px">
+      <h3>Deck (${nonlands.length} nonland \u00b7 ${lands.length} land entries)</h3>
+      <div class="deckcols">${nonlands.map(deckRow).join("")}</div>
+      ${lands.length ? `<div class="muted" style="margin:6px 0 2px">lands</div>
+      <div class="deckcols">${lands.map(deckRow).join("")}</div>` : ""}
+    </div>`;
+  $("drawer").classList.add("open");
+  queueCardImages(entries.map((c) => c.card));
+}
+
+const _deckDrawerErr = (e) => `<button class="close" onclick="closeDrawer()">\u2715</button>
+      <div class="err">Could not load deck: ${esc(e.message)}</div>`;
+
+async function openPoolDeck(epochId, ref) {
+  const gen = ++DRAWER_GEN;
+  $("drawer").innerHTML = `<div class="loadingcard"><span class="spinner"></span>Loading deck\u2026</div>`;
+  $("drawer").classList.add("open");
+  try {
+    const d = await api(`/admin/api/pool_deck?epoch=${epochId}&ref=${encodeURIComponent(ref)}`);
+    if (gen !== DRAWER_GEN) return;
+    renderDeckDrawer(d);
+  } catch (e) {
+    if (gen !== DRAWER_GEN) return;
+    $("drawer").innerHTML = _deckDrawerErr(e);
+  }
+}
+
+async function openMatchDeck(matchId, name) {
+  const gen = ++DRAWER_GEN;
+  $("drawer").innerHTML = `<div class="loadingcard"><span class="spinner"></span>Loading deck\u2026</div>`;
+  $("drawer").classList.add("open");
+  try {
+    const d = await api(`/api/matches/${matchId}`);
+    if (gen !== DRAWER_GEN) return;
+    const m = d.match;
+    const deck = m.deck_a?.name === name ? m.deck_a
+               : m.deck_b?.name === name ? m.deck_b
+               : name === m.deck_a_name ? m.deck_a : m.deck_b;
+    const cards = Object.entries(deck?.cards || {});
+    await prefetchCardTypes(cards.map(([c]) => c));
+    if (gen !== DRAWER_GEN) return;
+    renderDeckDrawer({
+      name: deck?.name || name,
+      cards: cards.map(([card, count]) => ({
+        card, count,
+        is_land: (CARD_TYPES[card]?.types || []).includes("Land") ? 1 : 0,
+      })),
+    });
+  } catch (e) {
+    if (gen !== DRAWER_GEN) return;
+    $("drawer").innerHTML = _deckDrawerErr(e);
+  }
+}
+
+// Game-view deck names: candidate seats open the candidate drawer, pool
+// seats the pool-deck panel, user-match seats their match deck.
+const CAND_MAP_CACHE = {};  // epoch_id -> {candidate name: cand_id}
+async function candMap(epochId) {
+  if (!CAND_MAP_CACHE[epochId]) {
+    const r = await api(`/admin/api/candidate_list?epoch=${epochId}`);
+    const m = {};
+    for (const c of r.candidates) m[c.name] = c.cand_id;
+    CAND_MAP_CACHE[epochId] = m;
+  }
+  return CAND_MAP_CACHE[epochId];
+}
+
+async function openDeckForSeat(side) {
+  if (!GAME) return;
+  const s = GAME.g.seats[side];
+  if (!s || !s.bot) return;
+  const name = s.bot;
+  const em = /^e(\d+)-/.exec(GAME.gameId);
+  if (em) {
+    const epoch = +em[1];
+    try {
+      const m = await candMap(epoch);
+      if (m[name] != null) { openCandidate(m[name]); return; }
+    } catch (e) { /* fall through to the pool panel */ }
+    openPoolDeck(epoch, s.rawBot || name);
+    return;
+  }
+  const mm = /^m(\d+)-g\d+$/.exec(GAME.gameId);
+  if (mm) openMatchDeck(+mm[1], name);
 }
 
 function bfClass(name) {
@@ -3704,6 +3902,9 @@ function renderCandidateFull(d) {
   const lands = d.decklist.filter((x) => x.is_land);
   const outcomes = { win: "win", loss: "loss", draw: "draw" };
   const sum = (xs) => xs.reduce((s, x) => s + x.count, 0);
+  DECK_DL = { name: c.name,
+              entries: d.decklist.map((x) => ({ card: x.card, count: x.count })) };
+  HIST_DL = { name: c.name, games: d.games };
   $("candfull").innerHTML = `
     <button class="close cfclose" onclick="closeFull()" title="close (Esc)">✕</button>
     <div class="cfbar">
@@ -3711,6 +3912,7 @@ function renderCandidateFull(d) {
       <span class="fit" style="color:${fitColor(c.fitness)}">${fitText(c.fitness)}</span>
       <span>${markers(c)}</span>
       <span class="notebar" id="notebar-full">${candNoteBar(c.cand_id, true)}</span>
+      <span style="margin-left:auto"><button onclick="downloadDeckCurrent('dck')" title="download the deck as a Forge .dck">\u2b07 .dck</button> <button onclick="downloadDeckCurrent('json')" title="download the deck as JSON">\u2b07 .json</button></span>
       <span class="muted">agent ${esc(c.agent || "?")} · run ${c.run_id} · gen ${c.gen} ·
         ${c.wins}-${c.losses}${c.draws ? "-" + c.draws : ""} in ${c.games} games
         ${d.gen_rank ? `· rank ${d.gen_rank}/${d.gen_size} this generation` : ""}
@@ -3759,7 +3961,7 @@ function renderCandidateFull(d) {
       </div>
     </div>
     <div class="card" style="padding:12px;margin-top:14px">
-      <h3>Games (${d.games.length})</h3>
+      <h3>Games (${d.games.length})${histExportRow()}</h3>
       <table>
         <tr><th></th><th>opp</th><th>seed</th><th>seat</th><th>result</th><th>turns</th><th>actions</th><th>time</th><th>illegal</th><th>note</th></tr>
         ${d.games.map((g) => `
@@ -3792,6 +3994,9 @@ async function openCandidate(candId) {
     const c = d.candidate;
     NOTE_CTX[c.cand_id] = d.note || { nickname: null, favorite: false };
     DRAWER_CTX = { candId: c.cand_id, cand: c.name };
+    DECK_DL = { name: c.name,
+                entries: d.decklist.map((x) => ({ card: x.card, count: x.count })) };
+    HIST_DL = { name: c.name, games: d.games };
     const nonlands = d.decklist.filter((x) => !x.is_land);
     const lands = d.decklist.filter((x) => x.is_land);
     const outcomes = { win: "win", loss: "loss", draw: "draw" };
@@ -3807,6 +4012,7 @@ async function openCandidate(candId) {
         ${d.gen_rank ? `· rank ${d.gen_rank}/${d.gen_size} this generation` : ""}
         ${c.incomplete ? '<span class="draw"> (incomplete)</span>' : ""}</div>
       ${c.epoch_id ? `<button style="margin:6px 0" onclick="location.hash='#compare/${c.epoch_id}/${c.cand_id}'" title="compare this deck with another candidate of the epoch">Compare decks…</button>` : ""}
+      ${deckDownloadRow()}
       <div style="margin:8px 0">
         parents:
         ${c.parent_a || c.parent_b
@@ -3846,7 +4052,7 @@ async function openCandidate(candId) {
           ${esc(ch.name)} <b style="color:${fitColor(ch.fitness)}">${fitText(ch.fitness)}</b></span>`).join("")}
       </div>` : ""}
       <div class="card" style="padding:10px">
-        <h3>Games (${d.games.length})</h3>
+        <h3>Games (${d.games.length})${histExportRow()}</h3>
         <div class="scroll"><table>
           <tr><th></th><th>opp</th><th>seed</th><th>seat</th><th>result</th><th>turns</th><th>actions</th><th>time</th><th>illegal</th><th>note</th></tr>
           ${d.games.map((g) => `

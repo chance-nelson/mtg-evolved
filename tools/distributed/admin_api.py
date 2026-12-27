@@ -978,6 +978,38 @@ def feed_series(state, hours: int = 1) -> dict:
     return payload
 
 
+def pool_deck(state, epoch_id: int, ref: str) -> dict:
+    """One pool deck's real name + mainboard — the game view's deck panel.
+
+    `ref` is either the engine's ref{i} label (what stream metadata carries)
+    or the deck's resolved name; both views resolve through _ref_name_map."""
+    with state._lock:
+        prow = state.conn.execute(
+            "SELECT pool_json FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()
+    try:
+        paths = json.loads(prow[0]) if prow and prow[0] else []
+    except (ValueError, TypeError):
+        paths = []
+    if not isinstance(paths, list):
+        paths = []
+    names = _ref_name_map(paths)
+    target, target_ref = None, None
+    for i, p in enumerate(paths):
+        r = f"ref{i}"
+        if ref == r or ref == names.get(r):
+            target, target_ref = p, r
+            break
+    if target is None:
+        raise C2Error(f"unknown pool deck {ref!r} for epoch {epoch_id}", 404)
+    # Raw names (no engine resolution): the panel shows and downloads the
+    # deck exactly as the .dck file stores it.
+    name, counts = deck_ga.read_dck(Path(target))
+    cards = [{"card": c, "count": n, "is_land": int(_is_basic_land(c))}
+             for c, n in sorted(counts.items(), key=lambda x: (-x[1], x[0]))]
+    return {"epoch_id": epoch_id, "ref": target_ref, "name": name,
+            "file": str(target), "cards": cards}
+
+
 def card_types(state, names: list[str]) -> dict:
     """name -> {types, subtypes} for the names the replay panel asks about.
 
