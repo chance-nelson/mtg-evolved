@@ -16,14 +16,14 @@ C2 server. You need an API key (`c2k_…`): ask the operator, or create one in
 the panel under *API keys*.
 
 ```bash
-docker pull ghcr.io/chance-nelson/mtg-worker:latest
+docker pull ghcr.io/chance-nelson/mtg-evolved-worker:latest
 docker run -d --name mtg-worker \
     -e C2_URL=https://mtg-evolved.chancen.xyz \
     -e C2_TOKEN=YOUR_API_KEY \
     -e CLIENT_CONCURRENCY=4 \
     --cpus=4 \
     -v mtg-worker-work:/work \
-    ghcr.io/chance-nelson/mtg-worker:latest
+    ghcr.io/chance-nelson/mtg-evolved-worker:latest
 ```
 
 `CLIENT_CONCURRENCY` is the number of parallel game slots (~1 core each);

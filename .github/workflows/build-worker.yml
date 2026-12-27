@@ -3,7 +3,7 @@ name: build-worker-image
 # Builds the self-contained worker image (engine + client baked in) and
 # publishes it to the GitHub Container Registry so donors can just pull it:
 #
-#   docker pull ghcr.io/<owner>/mtg-worker:latest
+#   docker pull ghcr.io/<owner>/mtg-evolved-worker:latest
 #
 # Triggers: pushes to master (and version tags) that touch the image's
 # inputs, pull requests touching the same (build-only, no push), and manual
@@ -28,7 +28,7 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository_owner }}/mtg-worker
+  IMAGE_NAME: ${{ github.repository_owner }}/mtg-evolved-worker
 
 permissions:
   contents: read

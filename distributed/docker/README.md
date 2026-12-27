@@ -105,7 +105,7 @@ Actions (`.github/workflows/build-worker.yml`) and publishes it to the
 GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/chance-nelson/mtg-worker:latest
+docker pull ghcr.io/chance-nelson/mtg-evolved-worker:latest
 ```
 
 Tags: `latest` (master), `sha-<short>` (the exact commit),
@@ -124,12 +124,12 @@ docker run -d --name donor-worker \
   -e CLIENT_CONCURRENCY=8 \
   -e CLIENT_ID=alice-laptop \
   -v donor-work:/work \
-  ghcr.io/chance-nelson/mtg-worker:latest python3 /client/client.py
+  ghcr.io/chance-nelson/mtg-evolved-worker:latest python3 /client/client.py
 ```
 
 (Building locally instead — `docker compose build client` — produces the
-same `mtg-worker:latest` image; the CI build differs only in registry and
-layer cache.)
+same image under the local tag `mtg-worker:latest`; the CI build differs
+only in registry name and layer cache.)
 
 The image's `CMD` runs `python3 /client/client.py` (client code is baked in,
 config via environment). Fleet workers instead get client *code* from the
