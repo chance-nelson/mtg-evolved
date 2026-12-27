@@ -97,6 +97,26 @@ Prefer a per-donor **API key** (create one in the panel under *API keys*)
 over the shared server token: keys authenticate worker endpoints only, show
 up per-key on the leaderboard, and can be revoked individually.
 
+### Prebuilt image (no local build)
+
+Every push to `master` that touches the image's inputs (engine submodule,
+`tools/distributed/`, the Dockerfile) builds it automatically via GitHub
+Actions (`.github/workflows/build-worker.yml`) and publishes it to the
+GitHub Container Registry:
+
+```bash
+docker pull ghcr.io/chance-nelson/mtg-worker:latest
+```
+
+Tags: `latest` (master), `sha-<short>` (the exact commit),
+`engine-<sha>` (the engine submodule state baked into the image — pin this
+to reproduce a fleet run exactly), and `v<version>` on release tags.
+
+> **One-time setup (repo owner):** the first published package is private
+> by default — make it public once via the package's page on GitHub
+> (*Package settings → Change visibility → Public*) so donors can pull
+> without authentication.
+
 ```bash
 docker run -d --name donor-worker \
   -e C2_URL=http://c2.example.com:8080 \
@@ -104,8 +124,12 @@ docker run -d --name donor-worker \
   -e CLIENT_CONCURRENCY=8 \
   -e CLIENT_ID=alice-laptop \
   -v donor-work:/work \
-  mtg-worker:latest python3 /client/client.py
+  ghcr.io/chance-nelson/mtg-worker:latest python3 /client/client.py
 ```
+
+(Building locally instead — `docker compose build client` — produces the
+same `mtg-worker:latest` image; the CI build differs only in registry and
+layer cache.)
 
 The image's `CMD` runs `python3 /client/client.py` (client code is baked in,
 config via environment). Fleet workers instead get client *code* from the

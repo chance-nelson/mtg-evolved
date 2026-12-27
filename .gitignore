@@ -28,3 +28,6 @@ distributed/docker/.env.c2
 *.db
 *.db-wal
 *.db-shm
+
+# ── handoff notes (contain credentials — never commit) ─────────────────────
+/SPEC_BUILD_PROGRESS.md
