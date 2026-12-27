@@ -311,6 +311,11 @@
   .splitviz canvas { width: 100%; height: auto; display: block; }
   .vizlabel { font-size: 11px; color: var(--muted); text-transform: uppercase;
               letter-spacing: .4px; margin-top: 4px; text-align: center; }
+  #charttip { position: fixed; display: none; z-index: 60; pointer-events: none;
+              background: #1c2128; border: 1px solid var(--border);
+              border-radius: 6px; padding: 5px 9px; font: 11.5px monospace;
+              color: #c9d1d9; box-shadow: 0 4px 14px rgba(0,0,0,.5);
+              max-width: 260px; }
   .genprog { margin-top: 10px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .genprog .bar { width: auto; flex: 1 1 120px; }
   .feedrow { display: flex; gap: 10px; align-items: baseline; padding: 6px 4px;
@@ -1010,25 +1015,134 @@ function feedStats(games) {
   };
 }
 
+// ---------- chart hover / tooltip / entry animation ----------
+// Every overview canvas chart registers its datapoint geometry in CHART_GEO;
+// pointer handlers find the nearest point, highlight it, and show the shared
+// tooltip. Charts redraw through their saved closure, so a highlight never
+// re-renders the page. Entry animations grow the chart from its baseline
+// (~350ms, ease-out); hovering jumps straight to the final frame.
+const CHART_GEO = {};   // canvas id -> { pts, hit, hover, redraw }
+const CHART_ANIM = {};  // canvas id -> cancel fn
+const CHART_ATTACHED = new WeakSet();  // canvases that already have handlers
+let CHART_TIP_EL = null;
+
+const chartEase = (t) => 1 - Math.pow(1 - t, 3);
+
+function chartTipEl() {
+  if (!CHART_TIP_EL) {
+    CHART_TIP_EL = document.createElement("div");
+    CHART_TIP_EL.id = "charttip";
+    document.body.appendChild(CHART_TIP_EL);
+  }
+  return CHART_TIP_EL;
+}
+
+function showChartTip(clientX, clientY, html) {
+  const el = chartTipEl();
+  el.innerHTML = html;
+  el.style.display = "block";
+  const w = el.offsetWidth || 160, h = el.offsetHeight || 40;
+  let x = clientX + 14, y = clientY - h - 10;
+  if (x + w > (window.innerWidth || 800) - 8) x = clientX - w - 14;
+  if (y < 8) y = clientY + 18;
+  el.style.left = x + "px";
+  el.style.top = y + "px";
+}
+
+function hideChartTip() {
+  if (CHART_TIP_EL) CHART_TIP_EL.style.display = "none";
+}
+
+function stopChartAnim(id) {
+  if (CHART_ANIM[id]) CHART_ANIM[id]();
+}
+
+function animateChart(id, dur, frame) {
+  stopChartAnim(id);
+  let raf = 0, t0 = null, cancelled = false;
+  const step = (ts) => {
+    if (cancelled) return;
+    if (t0 === null) t0 = ts;
+    const p = Math.min(1, (ts - t0) / dur);
+    frame(chartEase(p));
+    if (p < 1) raf = requestAnimationFrame(step);
+    else delete CHART_ANIM[id];
+  };
+  CHART_ANIM[id] = () => {
+    cancelled = true;
+    cancelAnimationFrame(raf);
+    delete CHART_ANIM[id];
+  };
+  raf = requestAnimationFrame(step);
+}
+
+function attachChartHover(id) {
+  const cv = $(id);
+  const geo = CHART_GEO[id];
+  if (!cv || !geo || CHART_ATTACHED.has(cv)) return;
+  CHART_ATTACHED.add(cv);
+  const locate = (ev) => {
+    const rect = cv.getBoundingClientRect();
+    const x = (ev.clientX - rect.left) * (cv.width / rect.width);
+    const y = (ev.clientY - rect.top) * (cv.height / rect.height);
+    let best = -1, bd = geo.hit * geo.hit;
+    for (let i = 0; i < geo.pts.length; i++) {
+      const p = geo.pts[i];
+      const dx = p.x - x, dy = p.y - y, d = dx * dx + dy * dy;
+      if (d < bd) { bd = d; best = i; }
+    }
+    return best;
+  };
+  cv.addEventListener("pointermove", (ev) => {
+    const i = locate(ev);
+    if (i !== geo.hover) {
+      geo.hover = i;
+      stopChartAnim(id);  // hovering shows the final frame
+      geo.redraw(i);
+    }
+    if (i >= 0) showChartTip(ev.clientX, ev.clientY, geo.pts[i].tip);
+    else hideChartTip();
+  });
+  cv.addEventListener("pointerleave", () => {
+    if (geo.hover !== -1) { geo.hover = -1; geo.redraw(-1); }
+    hideChartTip();
+  });
+  cv.addEventListener("pointerdown", (ev) => {  // touch tap
+    const i = locate(ev);
+    geo.hover = i;
+    stopChartAnim(id);
+    geo.redraw(i);
+    if (i >= 0) showChartTip(ev.clientX, ev.clientY, geo.pts[i].tip);
+    else hideChartTip();
+  });
+}
+
+function chartEmpty(cv, msg) {
+  const ctx = cv.getContext("2d");
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  ctx.fillStyle = "#8b949e"; ctx.font = "11px monospace";
+  ctx.fillText(msg, 12, cv.height / 2);
+}
+
 // Live throughput: games completed per time bucket across the feed window
 // (epoch + match games — the fleet's raw output). Buckets adapt to the
 // window span; the right-hand label carries the overall rate.
 function drawThroughput(games) {
   const cv = $("cvThroughput");
   if (!cv || !cv.getContext) return;
-  const ctx = cv.getContext("2d");
   const W = cv.width, H = cv.height, padL = 36, padR = 8, padT = 8, padB = 20;
-  ctx.clearRect(0, 0, W, H);
-  ctx.fillStyle = "#8b949e"; ctx.font = "11px monospace";
   const times = [];
   for (const g of games) {
     const t = Date.parse(g.completed_at);
     if (!isNaN(t)) times.push(t);
   }
   if (times.length < 2) {
-    ctx.fillText(times.length ? "1 game" : "no games yet", padL + 6, H / 2);
+    CHART_GEO.cvThroughput = { pts: [], hit: 16, hover: -1, redraw: () => {} };
+    chartEmpty(cv, times.length ? "1 game" : "no games yet");
+    attachChartHover("cvThroughput");
     return;
   }
+  const ctx = cv.getContext("2d");
   const t0 = Math.min(...times), t1 = Math.max(...times);
   const span = Math.max(1, t1 - t0);
   // ~5-minute buckets, between 4 and 24 of them across the window.
@@ -1042,57 +1156,87 @@ function drawThroughput(games) {
   }
   const max = Math.max(...counts, 1);
   const perHour = times.length / (span / 3600000);
-  ctx.strokeStyle = "#30363d"; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
-  ctx.beginPath(); ctx.moveTo(padL, H - padB); ctx.lineTo(W - padR, H - padB); ctx.stroke();
-  ctx.beginPath(); ctx.moveTo(padL, padT); ctx.lineTo(W - padR, padT); ctx.stroke();
-  ctx.setLineDash([]);
-  ctx.fillText(String(max), 2, padT + 9);
-  ctx.fillText("0", 2, H - padB - 1);
   const fmt = (t) => {
     const d = new Date(t);
     return d.getHours() + ":" + String(d.getMinutes()).padStart(2, "0");
   };
-  ctx.fillText(fmt(t0), padL, H - 6);
-  const endLabel = fmt(t1) + " \u00b7 " + perHour.toFixed(1) + "/h";
-  ctx.fillText(endLabel, W - padR - ctx.measureText(endLabel).width, H - 6);
-  const pts = counts.map((c, i) => [
-    padL + (W - padL - padR) * (nb > 1 ? i / (nb - 1) : 0.5),
-    padT + (H - padT - padB) * (1 - c / max)]);
-  const grad = ctx.createLinearGradient(0, 0, 0, H);
-  grad.addColorStop(0, "rgba(63,185,80,.35)");
-  grad.addColorStop(1, "rgba(63,185,80,.03)");
-  ctx.beginPath();
-  ctx.moveTo(pts[0][0], H - padB);
-  for (const pt of pts) ctx.lineTo(pt[0], pt[1]);
-  ctx.lineTo(pts[pts.length - 1][0], H - padB);
-  ctx.closePath();
-  ctx.fillStyle = grad; ctx.fill();
-  ctx.beginPath();
-  ctx.moveTo(pts[0][0], pts[0][1]);
-  for (const pt of pts) ctx.lineTo(pt[0], pt[1]);
-  ctx.strokeStyle = "#3fb950"; ctx.lineWidth = 2; ctx.stroke();
+  const pts = counts.map((c, i) => ({
+    x: padL + (W - padL - padR) * (nb > 1 ? i / (nb - 1) : 0.5),
+    y: padT + (H - padT - padB) * (1 - c / max),
+    tip: `<b>${c} games</b> \u00b7 ${fmt(t0 + i * width)}\u2013${fmt(t0 + (i + 1) * width)}`,
+  }));
+  const geo = { pts, hit: 16, hover: -1 };
+  const base = H - padB;
+  const stag = 0.6 / pts.length;
+  const frame = (p, hover) => {
+    ctx.clearRect(0, 0, W, H);
+    ctx.fillStyle = "#8b949e"; ctx.font = "11px monospace";
+    ctx.strokeStyle = "#30363d"; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(padL, base); ctx.lineTo(W - padR, base); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(padL, padT); ctx.lineTo(W - padR, padT); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillText(String(max), 2, padT + 9);
+    ctx.fillText("0", 2, base - 1);
+    ctx.fillText(fmt(t0), padL, H - 6);
+    const endLabel = fmt(t1) + " \u00b7 " + perHour.toFixed(1) + "/h";
+    ctx.fillText(endLabel, W - padR - ctx.measureText(endLabel).width, H - 6);
+    // Line grows from the baseline; each point follows with a slight stagger.
+    const ys = pts.map((pt, i) => {
+      const pi = Math.max(0, Math.min(1, (p - i * stag) / (1 - stag)));
+      return base + (pt.y - base) * pi;
+    });
+    const grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, "rgba(63,185,80,.35)");
+    grad.addColorStop(1, "rgba(63,185,80,.03)");
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, base);
+    pts.forEach((pt, i) => ctx.lineTo(pt.x, ys[i]));
+    ctx.lineTo(pts[pts.length - 1].x, base);
+    ctx.closePath();
+    ctx.fillStyle = grad; ctx.fill();
+    ctx.beginPath();
+    pts.forEach((pt, i) => i ? ctx.lineTo(pt.x, ys[i]) : ctx.moveTo(pt.x, ys[i]));
+    ctx.strokeStyle = "#3fb950"; ctx.lineWidth = 2; ctx.stroke();
+    if (hover >= 0 && p >= 1) {
+      ctx.strokeStyle = "rgba(201,209,217,.35)"; ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(pts[hover].x, base);
+      ctx.lineTo(pts[hover].x, pts[hover].y - 10);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    pts.forEach((pt, i) => {
+      if (p < 1 && ys[i] >= base - 0.5) return;  // not grown yet
+      const hot = i === hover;
+      if (hot) {
+        ctx.beginPath(); ctx.arc(pt.x, pt.y, 9, 0, 7);
+        ctx.fillStyle = "rgba(63,185,80,.25)"; ctx.fill();
+      }
+      ctx.beginPath(); ctx.arc(pt.x, pt.y, hot ? 4.5 : 2.5, 0, 7);
+      ctx.fillStyle = hot ? "#fff" : "#3fb950"; ctx.fill();
+    });
+  };
+  geo.redraw = (hover) => { geo.hover = hover; frame(1, hover); };
+  CHART_GEO.cvThroughput = geo;
+  attachChartHover("cvThroughput");
+  frame(0, -1);  // paint the baseline immediately — no flash
+  animateChart("cvThroughput", 350, (p) => frame(p, geo.hover));
 }
 
+// Rolling-10 win-rate line over the chronological decided epoch games.
 function drawWinrate(games) {
   const cv = $("cvWinrate");
   if (!cv || !cv.getContext) return;
-  const ctx = cv.getContext("2d");
   const W = cv.width, H = cv.height, padL = 36, padR = 8, padT = 8, padB = 8;
-  ctx.clearRect(0, 0, W, H);
-  ctx.strokeStyle = "#30363d"; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
-  ctx.beginPath(); ctx.moveTo(padL, H / 2); ctx.lineTo(W - padR, H / 2); ctx.stroke();
-  ctx.setLineDash([]);
-  ctx.fillStyle = "#8b949e"; ctx.font = "11px monospace";
-  ctx.fillText("100%", 2, padT + 9);
-  ctx.fillText("0%", 2, H - padB - 1);
-  // Chronological decided epoch games; rolling window of 10.
   const seq = games.filter((g) => g.source === "epoch" && g.candidate_won !== null)
                    .reverse();
   if (seq.length < 2) {
-    ctx.fillText(seq.length ? "1 decided game" : "no decided games yet",
-                 padL + 6, H / 2 - 8);
+    CHART_GEO.cvWinrate = { pts: [], hit: 16, hover: -1, redraw: () => {} };
+    chartEmpty(cv, seq.length ? "1 decided game" : "no decided games yet");
+    attachChartHover("cvWinrate");
     return;
   }
+  const ctx = cv.getContext("2d");
   const win = Math.min(10, seq.length);
   const pts = [];
   let sum = 0;
@@ -1100,84 +1244,169 @@ function drawWinrate(games) {
     sum += seq[i].candidate_won ? 1 : 0;
     if (i >= win) sum -= seq[i - win].candidate_won ? 1 : 0;
     const n = Math.min(i + 1, win);
-    pts.push([padL + (W - padL - padR) * (i / (seq.length - 1)),
-              padT + (H - padT - padB) * (1 - sum / n)]);
+    pts.push({
+      x: padL + (W - padL - padR) * (i / (seq.length - 1)),
+      y: padT + (H - padT - padB) * (1 - sum / n),
+      tip: `<b>${Math.round(100 * sum / n)}%</b> rolling win rate (${sum}/${n})`,
+    });
   }
-  const grad = ctx.createLinearGradient(0, 0, 0, H);
-  grad.addColorStop(0, "rgba(88,166,255,.35)");
-  grad.addColorStop(1, "rgba(88,166,255,.03)");
-  ctx.beginPath();
-  ctx.moveTo(pts[0][0], H - padB);
-  for (const pt of pts) ctx.lineTo(pt[0], pt[1]);
-  ctx.lineTo(pts[pts.length - 1][0], H - padB);
-  ctx.closePath();
-  ctx.fillStyle = grad; ctx.fill();
-  ctx.beginPath();
-  ctx.moveTo(pts[0][0], pts[0][1]);
-  for (const pt of pts) ctx.lineTo(pt[0], pt[1]);
-  ctx.strokeStyle = "#58a6ff"; ctx.lineWidth = 2; ctx.stroke();
+  const geo = { pts, hit: 14, hover: -1 };
+  const base = H - padB;
+  const stag = 0.6 / pts.length;
+  const frame = (p, hover) => {
+    ctx.clearRect(0, 0, W, H);
+    ctx.strokeStyle = "#30363d"; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(padL, H / 2); ctx.lineTo(W - padR, H / 2); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#8b949e"; ctx.font = "11px monospace";
+    ctx.fillText("100%", 2, padT + 9);
+    ctx.fillText("0%", 2, H - padB - 1);
+    const ys = pts.map((pt, i) => {
+      const pi = Math.max(0, Math.min(1, (p - i * stag) / (1 - stag)));
+      return base + (pt.y - base) * pi;
+    });
+    const grad = ctx.createLinearGradient(0, 0, 0, H);
+    grad.addColorStop(0, "rgba(88,166,255,.35)");
+    grad.addColorStop(1, "rgba(88,166,255,.03)");
+    ctx.beginPath();
+    ctx.moveTo(pts[0].x, base);
+    pts.forEach((pt, i) => ctx.lineTo(pt.x, ys[i]));
+    ctx.lineTo(pts[pts.length - 1].x, base);
+    ctx.closePath();
+    ctx.fillStyle = grad; ctx.fill();
+    ctx.beginPath();
+    pts.forEach((pt, i) => i ? ctx.lineTo(pt.x, ys[i]) : ctx.moveTo(pt.x, ys[i]));
+    ctx.strokeStyle = "#58a6ff"; ctx.lineWidth = 2; ctx.stroke();
+    if (hover >= 0 && p >= 1) {
+      ctx.strokeStyle = "rgba(201,209,217,.35)"; ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(pts[hover].x, base);
+      ctx.lineTo(pts[hover].x, pts[hover].y - 8);
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+    pts.forEach((pt, i) => {
+      if (p < 1 && ys[i] >= base - 0.5) return;
+      const hot = i === hover;
+      if (hot) {
+        ctx.beginPath(); ctx.arc(pt.x, pt.y, 9, 0, 7);
+        ctx.fillStyle = "rgba(88,166,255,.25)"; ctx.fill();
+      }
+      ctx.beginPath(); ctx.arc(pt.x, pt.y, hot ? 4.5 : 2.5, 0, 7);
+      ctx.fillStyle = hot ? "#fff" : "#58a6ff"; ctx.fill();
+    });
+  };
+  geo.redraw = (hover) => { geo.hover = hover; frame(1, hover); };
+  CHART_GEO.cvWinrate = geo;
+  attachChartHover("cvWinrate");
+  frame(0, -1);
+  animateChart("cvWinrate", 350, (p) => frame(p, geo.hover));
 }
 
+// W/L/D stacked bar; segments grow out from the left on entry.
 function drawWLD(st) {
   const cv = $("cvWld");
   if (!cv || !cv.getContext) return;
   const ctx = cv.getContext("2d");
   const W = cv.width, H = cv.height;
-  ctx.clearRect(0, 0, W, H);
   const total = st.wins + st.losses + st.draws;
   if (!total) {
-    ctx.fillStyle = "#8b949e"; ctx.font = "12px monospace";
-    ctx.fillText("no games yet", 8, H / 2);
+    CHART_GEO.cvWld = { pts: [], hit: 16, hover: -1, redraw: () => {} };
+    chartEmpty(cv, "no games yet");
+    attachChartHover("cvWld");
     return;
   }
+  const segs = [
+    { n: st.wins, color: "#2ea043", hot: "#56d364", label: "wins" },
+    { n: st.losses, color: "#f85149", hot: "#ff7b72", label: "losses" },
+    { n: st.draws, color: "#8b949e", hot: "#c9d1d9", label: "draws" },
+  ].filter((s) => s.n > 0);
   const y = 10, h = H - 44;
-  let x = 0;
-  const seg = (n, color) => {
-    const w = (W * n) / total;
-    ctx.fillStyle = color;
-    ctx.fillRect(x, y, w, h);
-    if (w > 30) {
-      ctx.fillStyle = "#0d1117"; ctx.font = "bold 13px monospace";
-      const label = String(n);
-      ctx.fillText(label, x + w / 2 - ctx.measureText(label).width / 2, y + h / 2 + 5);
+  const geo = { pts: [], hit: 18, hover: -1 };
+  const frame = (p, hover) => {
+    ctx.clearRect(0, 0, W, H);
+    let x = 0;
+    geo.pts = [];
+    segs.forEach((s, i) => {
+      const w = (W * s.n) / total * p;
+      const hot = i === hover;
+      ctx.fillStyle = hot ? s.hot : s.color;
+      ctx.fillRect(x, y, w, h);
+      if (hot) {
+        ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5;
+        ctx.strokeRect(x + 0.75, y + 0.75, Math.max(1, w - 1.5), h - 1.5);
+      }
+      if (w > 30) {
+        ctx.fillStyle = "#0d1117"; ctx.font = "bold 13px monospace";
+        const label = String(s.n);
+        ctx.fillText(label, x + w / 2 - ctx.measureText(label).width / 2, y + h / 2 + 5);
+      }
+      geo.pts.push({
+        x: x + w / 2, y: y + h / 2,
+        tip: `<b>${s.label}</b> \u00b7 ${s.n} (${(100 * s.n / total).toFixed(1)}%)`,
+      });
+      x += w;
+    });
+    ctx.font = "12px monospace";
+    let lx = 0;
+    for (const s of segs) {
+      ctx.fillStyle = s.color;
+      ctx.fillText(s.label + " " + s.n, lx, H - 8);
+      lx += ctx.measureText(s.label + " " + s.n).width + 18;
     }
-    x += w;
   };
-  seg(st.wins, "#2ea043");
-  seg(st.losses, "#f85149");
-  seg(st.draws, "#8b949e");
-  ctx.font = "12px monospace";
-  ctx.fillStyle = "#2ea043"; ctx.fillText("wins " + st.wins, 0, H - 8);
-  ctx.fillStyle = "#f85149"; ctx.fillText("losses " + st.losses, W / 2 - 28, H - 8);
-  ctx.fillStyle = "#8b949e";
-  const dl = "draws " + st.draws;
-  ctx.fillText(dl, W - ctx.measureText(dl).width, H - 8);
+  geo.redraw = (hover) => { geo.hover = hover; frame(1, hover); };
+  CHART_GEO.cvWld = geo;
+  attachChartHover("cvWld");
+  frame(0, -1);
+  animateChart("cvWld", 350, (p) => frame(p, geo.hover));
 }
 
+// Per-client game counts; bars grow out from the left on entry.
 function drawFleet(st) {
   const cv = $("cvFleet");
   if (!cv || !cv.getContext) return;
   const ctx = cv.getContext("2d");
   const W = cv.width;
   const entries = Object.entries(st.clients).sort((a, b) => b[1] - a[1]).slice(0, 9);
-  const rowH = 24, padL = 120, padR = 44;
-  ctx.clearRect(0, 0, W, cv.height);
   if (!entries.length) {
-    ctx.fillStyle = "#8b949e"; ctx.font = "12px monospace";
-    ctx.fillText("no client attribution yet", 8, 20);
+    CHART_GEO.cvFleet = { pts: [], hit: 16, hover: -1, redraw: () => {} };
+    chartEmpty(cv, "no client attribution yet");
+    attachChartHover("cvFleet");
     return;
   }
+  const rowH = 24, padL = 120, padR = 44;
   const max = entries[0][1];
-  entries.forEach(([cid, n], i) => {
-    const y = 6 + i * rowH;
-    ctx.fillStyle = "#8b949e"; ctx.font = "11px monospace";
-    ctx.fillText(cid.length > 15 ? cid.slice(0, 14) + "…" : cid, 2, y + 13);
-    const w = ((W - padL - padR) * n) / max;
-    ctx.fillStyle = "#1f6feb";
-    ctx.fillRect(padL, y + 3, Math.max(2, w), 14);
-    ctx.fillStyle = "#c9d1d9";
-    ctx.fillText(String(n), padL + w + 6, y + 13);
-  });
+  const totalAll = entries.reduce((s, e) => s + e[1], 0);
+  const geo = { pts: [], hit: 14, hover: -1 };
+  const frame = (p, hover) => {
+    ctx.clearRect(0, 0, W, cv.height);
+    geo.pts = [];
+    entries.forEach(([cid, n], i) => {
+      const yy = 6 + i * rowH;
+      ctx.fillStyle = "#8b949e"; ctx.font = "11px monospace";
+      ctx.fillText(cid.length > 15 ? cid.slice(0, 14) + "\u2026" : cid, 2, yy + 13);
+      const w = ((W - padL - padR) * n) / max * p;
+      const hot = i === hover;
+      ctx.fillStyle = hot ? "#58a6ff" : "#1f6feb";
+      ctx.fillRect(padL, yy + 3, Math.max(2, w), 14);
+      if (hot) {
+        ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5;
+        ctx.strokeRect(padL + 0.75, yy + 3.75, Math.max(1, w - 1.5), 12.5);
+      }
+      ctx.fillStyle = "#c9d1d9";
+      ctx.fillText(String(n), padL + w + 6, yy + 13);
+      geo.pts.push({
+        x: padL + w / 2, y: yy + 10,
+        tip: `<b>${esc(cid)}</b> \u00b7 ${n} games (${(100 * n / totalAll).toFixed(1)}%)`,
+      });
+    });
+  };
+  geo.redraw = (hover) => { geo.hover = hover; frame(1, hover); };
+  CHART_GEO.cvFleet = geo;
+  attachChartHover("cvFleet");
+  frame(0, -1);
+  animateChart("cvFleet", 350, (p) => frame(p, geo.hover));
 }
 
 function feedOppSummary(games) {
@@ -1260,6 +1489,7 @@ function renderFeed() {
       <h3>Games</h3>
       ${games.length ? games.map(feedRow).join("") : `<div class="muted">No completed games yet.</div>`}
     </div>`;
+  hideChartTip();
   drawThroughput(games);
   drawWLD(st);
   drawWinrate(games);
