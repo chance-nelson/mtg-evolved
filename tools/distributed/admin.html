@@ -32,6 +32,8 @@
   button { background: #21262d; color: var(--text); border: 1px solid var(--border);
            padding: 5px 12px; border-radius: 6px; cursor: pointer; font: inherit; }
   button:hover { border-color: var(--accent); color: var(--accent); }
+  /* Tap targets: drop the 300ms double-tap-zoom delay on interactive bits. */
+  button, .sideitem, summary, .turnseg, .clickable { touch-action: manipulation; }
   button.primary { background: #1f6feb; border-color: #1f6feb; color: #fff; }
   button.primary:hover { background: #388bfd; color: #fff; }
   #autolabel { display: flex; gap: 5px; align-items: center; color: var(--muted);
@@ -83,7 +85,8 @@
   .chip:hover { border-color: var(--accent); }
   .chip.static { cursor: default; }
   .win { color: var(--green); } .loss { color: var(--red); } .draw { color: var(--amber); }
-  #drawer { position: fixed; top: 0; right: 0; width: 460px; max-width: 92vw; height: 100vh;
+  #drawer { position: fixed; top: 0; right: 0; width: 460px; max-width: 92vw;
+            height: 100vh; height: 100dvh;
             background: var(--panel); border-left: 1px solid var(--border); z-index: 20;
             overflow-y: auto; padding: 16px; display: none; box-shadow: -8px 0 24px #0008; }
   #drawer.open { display: block; }
@@ -156,18 +159,18 @@
   .err { color: var(--red); }
   .kv { display: grid; grid-template-columns: 170px 1fr; gap: 3px 12px; font-size: 13px; }
   .kv .k { color: var(--muted); }
-  .scroll { max-height: 260px; overflow-y: auto; }
+  .scroll { max-height: 260px; overflow: auto; }
   details { margin: 8px 0; }
   summary { cursor: pointer; color: var(--accent); }
   details[open] summary { margin-bottom: 6px; }
   /* -- individual match view -- */
-  #gamestage { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 10px 0; }
+  #gamestage { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; margin: 10px 0; }
   .playerpanel { background: var(--panel); border: 1px solid var(--border);
                  border-radius: 8px; padding: 10px; }
   .playerpanel.cand { border-color: var(--accent); }
   .pphead { display: flex; justify-content: space-between; align-items: baseline;
             margin-bottom: 6px; }
-  .ppname { font-weight: bold; }
+  .ppname { font-weight: bold; overflow-wrap: anywhere; }
   .pplife { font-size: 26px; font-weight: bold; display: inline-block; }
   .pplife.changed { animation: lifeflash .5s ease; }
   .pplife.up { color: var(--green); } .pplife.down { color: var(--red); }
@@ -196,6 +199,9 @@
   .gcard:hover { z-index: 40; }
   .gcard:hover .cimgbox { transform: scale(1.6); transform-origin: center;
                           filter: drop-shadow(0 2px 8px rgba(0,0,0,.6)); }
+  .gcard.zoomed { z-index: 40; }
+  .gcard.zoomed .cimgbox { transform: scale(1.6); transform-origin: center;
+                           filter: drop-shadow(0 2px 8px rgba(0,0,0,.6)); }
   /* decklist thumbnails (drawer) */
   .deckrow { display: flex; align-items: center; gap: 5px; margin: 2px 0; }
   .dimg { width: 21px; height: 29px; object-fit: cover; border-radius: 2px;
@@ -219,14 +225,14 @@
   .eventfeed .enter { color: var(--green); }
   .eventfeed .loss { color: var(--red); }
   .eventfeed .gain { color: var(--green); }
-  .turnstrip { display: flex; gap: 2px; margin-bottom: 8px; height: 18px; }
+  .turnstrip { display: flex; gap: 2px; margin-bottom: 8px; height: 18px; overflow-x: auto; }
   .turnseg { background: #21262d; border: 1px solid var(--border); border-radius: 3px;
              min-width: 6px; cursor: pointer; position: relative; }
   .turnseg:hover { background: #30363d; }
   .turnseg.cur { background: var(--accent); border-color: var(--accent); }
   .turnseg .tnum { position: absolute; inset: 0; text-align: center; font-size: 10px;
                    line-height: 16px; color: var(--text); pointer-events: none; }
-  .controls { display: flex; align-items: center; gap: 6px; }
+  .controls { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .controls button { min-width: 34px; }
   .controls select { background: #21262d; color: var(--text); border: 1px solid var(--border);
                      border-radius: 5px; padding: 4px; }
@@ -246,7 +252,25 @@
     .card { overflow-x: auto; padding: 12px; }
     .nmside { width: 100%; margin-right: 0; margin-bottom: 8px; }
     input:not([type="checkbox"]):not([type="radio"]), select, textarea { font-size: 16px; }
-    button { min-height: 34px; }
+    button, select { min-height: 34px; }
+    /* Replay: the two player boards stack on narrow screens. */
+    #gamestage { grid-template-columns: 1fr; }
+    .turnseg { min-width: 10px; }
+    /* Key-value blocks stack instead of squeezing a 170px label column. */
+    .kv { grid-template-columns: 1fr; }
+    .kv .k { margin-top: 6px; }
+    /* Bigger touch targets for the deck-note star/rename and the tree zoom. */
+    .favstar { font-size: 20px; padding: 4px 8px; }
+    .favrename { font-size: 16px; padding: 4px 8px; }
+    #zoombar button { min-width: 34px; min-height: 34px; padding: 4px 10px; }
+    /* Long status/error strings must wrap, not stretch the header. */
+    #statusdot { white-space: normal; overflow-wrap: anywhere; }
+  }
+  /* Touch devices: iOS keeps :hover sticky after a tap — a stuck card zoom
+     is worse than no zoom, so disable the hover magnifier where hover
+     doesn't exist. */
+  @media (hover: none) {
+    .gcard:hover .cimgbox { transform: none; filter: none; }
   }
   /* ---------- collapsible sidebar (desktop) + live feed ---------- */
   @media (min-width: 769px) {
@@ -589,12 +613,39 @@ function mountArch3d() {
     return best;
   }
   let drag = null;
+  // Pinch zoom: track every active pointer; two fingers zoom, one orbits.
+  const activePtrs = new Map();
+  let pinchD0 = 0, pinchZ0 = 1;
+  function ptrDist() {
+    const p = [...activePtrs.values()];
+    return Math.hypot(p[0].x - p[1].x, p[0].y - p[1].y);
+  }
   cv.addEventListener("pointerdown", (ev) => {
+    activePtrs.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (activePtrs.size === 2) {
+      // Second finger landed: hand over from orbit to pinch.
+      drag = null;
+      pinchD0 = ptrDist();
+      pinchZ0 = _arch3dCam.zoom;
+      cv.style.cursor = "grabbing";
+      return;
+    }
     drag = { x: ev.clientX, y: ev.clientY, moved: 0 };
     cv.setPointerCapture(ev.pointerId);
     cv.style.cursor = "grabbing";
   });
   cv.addEventListener("pointermove", (ev) => {
+    if (activePtrs.has(ev.pointerId)) {
+      activePtrs.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    }
+    if (activePtrs.size === 2 && pinchD0 > 0) {
+      const d = ptrDist();
+      if (d > 8) {
+        _arch3dCam.zoom = Math.max(0.35, Math.min(3.5, pinchZ0 * (d / pinchD0)));
+        draw();
+      }
+      return;
+    }
     const rect = cv.getBoundingClientRect();
     if (drag) {
       const dx = ev.clientX - drag.x, dy = ev.clientY - drag.y;
@@ -612,6 +663,8 @@ function mountArch3d() {
     if (info) info.textContent = arch3dInfoText(hit ? hit.cell : null);
   });
   cv.addEventListener("pointerup", (ev) => {
+    activePtrs.delete(ev.pointerId);
+    if (activePtrs.size < 2) pinchD0 = 0;
     const wasClick = drag && drag.moved < 5;
     drag = null;
     cv.style.cursor = "grab";
@@ -619,6 +672,12 @@ function mountArch3d() {
     const rect = cv.getBoundingClientRect();
     const hit = pick(ev.clientX - rect.left, ev.clientY - rect.top);
     if (hit && hit.cell.cand_id != null) openCandidate(hit.cell.cand_id);
+  });
+  cv.addEventListener("pointercancel", (ev) => {
+    activePtrs.delete(ev.pointerId);
+    if (activePtrs.size < 2) pinchD0 = 0;
+    drag = null;
+    cv.style.cursor = "grab";
   });
   cv.addEventListener("pointerleave", () => {
     const info = $("arch3dinfo");
@@ -724,7 +783,7 @@ function trajectorySvg(gens) {
     `<text x="${PL - 5}" y="${y(f) + 3}" font-size="9" text-anchor="end" fill="#8b949e">${f.toFixed(2)}</text>`).join("");
   const xlabels = gens.map((g) =>
     `<text x="${x(g.idx)}" y="${H - 5}" font-size="9" text-anchor="middle" fill="#8b949e">${g.idx}</text>`).join("");
-  return `<svg width="${W}" height="${H}" xmlns="http://www.w3.org/2000/svg">${grid}` +
+  return `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" style="width:100%;max-width:${W}px;height:auto" xmlns="http://www.w3.org/2000/svg">${grid}` +
     `${line("best", "#58a6ff")}${line("mean", "#3fb950")}${xlabels}` +
     `<text x="${W - PR}" y="${PT + 2}" font-size="9" text-anchor="end" fill="#58a6ff">— best</text>` +
     `<text x="${W - PR - 42}" y="${PT + 2}" font-size="9" text-anchor="end" fill="#3fb950">— mean</text></svg>`;
@@ -1087,7 +1146,7 @@ function renderKeysView() {
         <button class="primary" onclick="createKey()">Create key</button>
       </div>
       ${KEY_CREATED ? `<div class="muted" style="margin:4px 0">Key &ldquo;${esc(KEY_CREATED.name)}&rdquo; created — give this token to the worker:</div>
-        <div style="font-family:monospace;margin-bottom:8px">${esc(KEY_CREATED.token)}</div>` : ""}
+        <div style="font-family:monospace;margin-bottom:8px;overflow-wrap:anywhere">${esc(KEY_CREATED.token)}</div>` : ""}
       ${KEYS.length ? `<table>
         <tr><th>id</th><th>name</th><th>token</th><th>created</th><th>last used</th>
             <th>last client</th><th>uses</th><th>status</th><th></th></tr>
@@ -2736,11 +2795,21 @@ function renderCards(el, cards, prevIds, showTap) {
     } else {
       img = "";  // definitive miss — name-only chip
     }
-    return `<span class="${cls.join(" ")}" title="${esc(c.name)}">`
+    return `<span class="${cls.join(" ")}" title="${esc(c.name)}" onclick="gameCardZoom(this)">`
       + `<span class="cimgbox">${img}${tap}${ctr}</span>`
       + `<span class="cname">${esc(c.name)}</span></span>`;
   }).join("");
   if (pending.length) queueCardImages(pending);
+}
+
+// Tap-to-zoom for replay cards: hover magnifiers don't exist on touch, so a
+// tap pins the card enlarged (one at a time; tapping again or another card
+// releases it). Cards re-render each step, so the zoom naturally resets.
+function gameCardZoom(el) {
+  const was = el.classList.contains("zoomed");
+  document.querySelectorAll(".gcard.zoomed").forEach((x) => x.classList.remove("zoomed"));
+  el.classList.remove("zoomed");  // explicit: works even if el is detached
+  if (!was) el.classList.add("zoomed");
 }
 
 function renderStep(i) {
