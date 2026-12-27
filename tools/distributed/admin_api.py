@@ -24,6 +24,7 @@ if str(TOOLS) not in sys.path:
     sys.path.insert(0, str(TOOLS))
 
 import deck_ga
+from mana_solver import ManaBaseSolver, SpellGenome, parse_mana_cost
 from c2_core import C2Error
 
 
@@ -1008,6 +1009,157 @@ def pool_deck(state, epoch_id: int, ref: str) -> dict:
              for c, n in sorted(counts.items(), key=lambda x: (-x[1], x[0]))]
     return {"epoch_id": epoch_id, "ref": target_ref, "name": name,
             "file": str(target), "cards": cards}
+
+
+def deck_analytics(state, epoch_id: int, cand_id: int) -> dict:
+    """Composition analytics for one candidate's deck — mana curve, colour
+    pips/identity, type mix, land analysis (recommended vs actual), spell
+    budget — plus the deck's archive cell and colour-entropy axis value.
+
+    Everything is derived from the cards table + the card metadata the mana
+    solver already loads; nothing here mutates state."""
+    with state._lock:
+        erow = state.conn.execute(
+            "SELECT config_json FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()
+        crows = _rows(state.conn,
+            "SELECT card_name, count, is_land FROM cards WHERE cand_id=?", (cand_id,))
+        crow = state.conn.execute(
+            "SELECT gen_id, fitness, run_id FROM candidates WHERE cand_id=?",
+            (cand_id,)).fetchone()
+        if crow is None:
+            raise C2Error(f"unknown candidate {cand_id}", 404)
+        am = state.conn.execute(
+            "SELECT cell_x, cell_y, cell_z, behavior_z FROM archive_members "
+            "WHERE epoch_id=? AND cand_id=?", (epoch_id, cand_id)).fetchone()
+        mean_size = state.conn.execute(
+            "SELECT AVG(t) FROM (SELECT SUM(count) AS t FROM cards "
+            "WHERE cand_id IN (SELECT cand_id FROM candidates WHERE run_id=?) "
+            "GROUP BY cand_id)", (crow[2],)).fetchone()[0]
+    try:
+        cfg = json.loads(erow[0]) if erow and erow[0] else {}
+    except (ValueError, TypeError):
+        cfg = {}
+    k = float(cfg.get("size_penalty_k") or 0.0)
+    target_size = int(cfg.get("size_penalty_target") or 70)
+
+    card_meta = state.card_meta
+    counts = {r["card_name"]: r["count"] for r in crows}
+    total = sum(counts.values())
+    lands = sum(r["count"] for r in crows if r["is_land"])
+    spells_total = total - lands
+
+    curve = {i: 0 for i in range(8)}  # 7 = 7+
+    colors = {c: 0 for c in "WUBRG"}
+    types: dict[str, int] = {}
+    subtypes: dict[str, int] = {}
+    spell_counts: dict[str, int] = {}
+    for r in crows:
+        name, count = r["card_name"], r["count"]
+        meta = card_meta.get(name) or {}
+        for t in meta.get("types") or []:
+            types[t] = types.get(t, 0) + count
+        for st in meta.get("subtypes") or []:
+            subtypes[st] = subtypes.get(st, 0) + count
+        if r["is_land"]:
+            continue
+        spell_counts[name] = spell_counts.get(name, 0) + count
+        mv = meta.get("manaValue")
+        curve[min(int(mv) if mv is not None else 0, 7)] += count
+        pips = parse_mana_cost(meta.get("manaCost"))
+        for c in "WUBRG":
+            colors[c] += pips.get(c, 0) * count
+
+    solver = ManaBaseSolver(lands=set())
+    genome = SpellGenome(spell_counts)
+    recommended = solver.land_count(genome, card_meta)
+    # build_60's allocation formula, mirrored for display: the deck grows to
+    # spells + target when that exceeds 60, lands scale with the projection.
+    projected = spells_total + recommended
+    scale = projected / 60.0 if projected > 60 else 1.0
+    engine_lands = max(60 - spells_total, round(recommended * scale), 0)
+    identity = sorted(solver.color_identity(genome, card_meta))
+
+    return {
+        "epoch_id": epoch_id, "cand_id": cand_id,
+        "total": total, "spells": spells_total, "lands": lands,
+        "curve": curve, "colors": colors, "identity": identity,
+        "types": dict(sorted(types.items(), key=lambda x: -x[1])),
+        "subtypes_top": [[st, n] for st, n in
+                         sorted(subtypes.items(), key=lambda x: -x[1])[:8]],
+        "recommended_lands": recommended, "engine_lands": engine_lands,
+        "color_entropy": deck_ga.color_entropy(counts, card_meta),
+        "archive_cell": ({"x": am[0], "y": am[1], "z": am[2], "entropy": am[3]}
+                         if am else None),
+        "size_penalty_k": k, "size_penalty_target": target_size,
+        "size_penalty": round(k * max(0, total - target_size), 4) if k else 0.0,
+        "epoch_mean_size": round(mean_size, 1) if mean_size else None,
+        "fitness": crow[1],
+    }
+
+
+def nearest_decks(state, epoch_id: int, cand_id: int, k: int = 5) -> dict:
+    """The k most similar decks in the epoch by mean card-embedding cosine
+    (the .mtgvec corpus). Candidates are immutable, so results cache per
+    (epoch, candidate) until restart; the cache is capped."""
+    k = max(1, min(int(k), 20))
+    cache = getattr(state, "_nearest_cache", None)
+    if cache is None:
+        cache = state._nearest_cache = {}
+    key = (epoch_id, cand_id, k)
+    if key in cache:
+        return cache[key]
+    with state._lock:
+        run_id = _epoch_run_id(state, epoch_id)
+        target = [r["card_name"] for r in _rows(state.conn,
+            "SELECT card_name FROM cards WHERE cand_id=?", (cand_id,))]
+        others = _rows(state.conn,
+            "SELECT c.cand_id, c.name, c.fitness, g.idx AS gen, cc.card_name "
+            "FROM candidates c JOIN generations g ON g.gen_id=c.gen_id "
+            "JOIN cards cc ON cc.cand_id=c.cand_id "
+            "WHERE c.run_id=? AND c.cand_id<>? ORDER BY c.cand_id",
+            (run_id, cand_id))
+    g = state.graph
+    if not hasattr(g, "unit") or g.unit is None or not target:
+        payload = {"decks": [], "total": 0,
+                   "note": "no vector graph available for this server"}
+        cache[key] = payload
+        return payload
+
+    def mean_vec(names):
+        idxs = [g.stem_index.get(deck_ga.norm_name(n)) for n in names]
+        idxs = [i for i in idxs if i is not None]
+        if not idxs:
+            return None
+        v = g.unit[idxs].mean(axis=0)
+        nrm = float(np.linalg.norm(v))
+        return v / nrm if nrm else None
+
+    va = mean_vec(target)
+    if va is None:
+        payload = {"decks": [], "total": 0,
+                   "note": "this deck has no vectorised cards"}
+        cache[key] = payload
+        return payload
+    by_cand: dict[int, dict] = {}
+    for r in others:
+        e = by_cand.setdefault(r["cand_id"], {
+            "cand_id": r["cand_id"], "name": r["name"],
+            "fitness": r["fitness"], "gen": r["gen"], "names": []})
+        e["names"].append(r["card_name"])
+    sims = []
+    for e in by_cand.values():
+        vb = mean_vec(e.pop("names"))
+        if vb is None:
+            continue
+        sims.append({"cand_id": e["cand_id"], "name": e["name"],
+                     "fitness": e["fitness"], "gen": e["gen"],
+                     "sim": round(float(np.dot(va, vb)), 4)})
+    sims.sort(key=lambda x: -x["sim"])
+    payload = {"decks": sims[:k], "total": len(by_cand)}
+    if len(cache) > 64:
+        cache.clear()
+    cache[key] = payload
+    return payload
 
 
 def card_types(state, names: list[str]) -> dict:

@@ -105,6 +105,15 @@
                       gap: 14px; align-items: start; }
   #candfull .cfstack > .card { margin-bottom: 14px; }
   @media (max-width: 980px) { #candfull .cfgrid { grid-template-columns: 1fr; } }
+  #candfull .cfrow { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+                     gap: 14px; margin-top: 14px; align-items: start; }
+  .curvebars { display: flex; gap: 4px; align-items: flex-end; height: 70px; margin-top: 4px; }
+  .curvebars .barcol { flex: 1; display: flex; flex-direction: column; align-items: center;
+                       justify-content: flex-end; height: 100%; }
+  .curvebars .barfill { width: 100%; background: var(--accent); border-radius: 2px 2px 0 0; min-height: 1px; }
+  .curvebars .barcol span { font-size: 10px; color: var(--muted); margin-top: 2px; }
+  .mrow { display: flex; align-items: center; gap: 6px; margin: 3px 0; font-size: 12px; }
+  .mrow .mname { width: 130px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .deckgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); gap: 10px; }
   .dcell { position: relative; text-align: center; }
   .dcell img { width: 100%; aspect-ratio: 146 / 204; object-fit: cover; display: block;
@@ -3881,6 +3890,21 @@ async function openCandidateFull(candId) {
     if (gen !== FULL_GEN) return;
     renderCandidateFull(d);
     queueCardImages(d.decklist.map((x) => x.card));
+    const eid = d.candidate.epoch_id;
+    if (eid != null) {
+      api(`/admin/api/deck_analytics?epoch=${eid}&cand=${candId}`)
+        .then((a) => {
+          if (gen !== FULL_GEN) return;
+          const el = $("cf-analytics");
+          if (el) el.innerHTML = `<h3>Deck composition</h3>${analyticsHtml(a)}`;
+        }).catch(() => {});
+      api(`/admin/api/nearest_decks?epoch=${eid}&cand=${candId}`)
+        .then((nd) => {
+          if (gen !== FULL_GEN) return;
+          const el = $("cf-nearest");
+          if (el) el.innerHTML = `<h3>Nearest decks</h3>${nearestHtml(nd)}`;
+        }).catch(() => {});
+    }
   } catch (e) {
     if (gen !== FULL_GEN) return;
     $("candfull").innerHTML = `<button class="close" onclick="closeFull()">✕</button>
@@ -3893,6 +3917,114 @@ function deckCell(x) {
     + `<img data-card="${esc(x.card)}" alt="" loading="lazy">`
     + `<span class="dcnt">×${x.count}</span>`
     + `<div class="dname">${esc(x.card)}</div></div>`;
+}
+
+// Full-screen analytics: game shape is computed client-side from the
+// candidate payload; composition and nearest-decks arrive from their
+// endpoints and patch their placeholder cards.
+function gameShapeHtml(d) {
+  const games = d.games || [];
+  if (!games.length) return `<div class="muted">No games yet.</div>`;
+  const decided = games.filter((g) => g.outcome === "win" || g.outcome === "loss");
+  const seats = { 0: { w: 0, l: 0 }, 1: { w: 0, l: 0 } };
+  for (const g of decided) {
+    const seat = String(g.seat) === "1" ? 1 : 0;
+    if (g.outcome === "win") seats[seat].w++; else seats[seat].l++;
+  }
+  const seatHtml = [0, 1].map((i) => {
+    const st = seats[i];
+    const tot = st.w + st.l;
+    return `<div class="muted" style="margin:2px 0">seat ${i}: <b>${st.w}-${st.l}</b>` +
+      ` <span class="bar" style="width:90px;display:inline-block;vertical-align:middle">` +
+      `<div style="width:${tot ? (100 * st.w / tot).toFixed(1) : 0}%"></div></span>` +
+      `${tot ? " " + (100 * st.w / tot).toFixed(0) + "%" : ""}</div>`;
+  }).join("");
+  const labels = ["\u226410", "11-20", "21-30", "31-40", "41+"];
+  const edges = [0, 10, 20, 30, 40, 999];
+  const hist = labels.map(() => 0);
+  for (const g of decided) {
+    const t = g.turns ?? 0;
+    for (let i = 0; i < labels.length; i++)
+      if (t >= edges[i] && t <= edges[i + 1]) { hist[i]++; break; }
+  }
+  const hmax = Math.max(...hist, 1);
+  const histHtml = `<div class="muted" style="margin-top:8px">game length (decided games)</div>` +
+    `<div class="curvebars">${labels.map((lb, i) =>
+      `<div class="barcol" title="${hist[i]} games"><div class="barfill" style="height:${(100 * hist[i] / hmax).toFixed(1)}%"></div><span>${lb}</span></div>`).join("")}</div>`;
+  const draws = games.filter((g) => g.outcome !== "win" && g.outcome !== "loss");
+  const reasons = {};
+  for (const g of draws) {
+    const r = g.draw_reason || g.exception || "undecided";
+    reasons[r] = (reasons[r] || 0) + 1;
+  }
+  const drawHtml = draws.length
+    ? `<div class="muted" style="margin-top:6px">draws: ${Object.entries(reasons)
+        .map(([r, cnt]) => `<span class="chip static">${esc(r)} \u00d7${cnt}</span>`).join(" ")}</div>`
+    : "";
+  const names = d.pool_names || {};
+  const opps = (d.per_opp || []).map((o) => {
+    const tot = o.wins + o.losses + o.draws;
+    return { name: names[o.opp] || o.opp, w: o.wins, l: o.losses, d: o.draws, tot,
+             wr: tot ? (o.wins + 0.5 * o.draws) / tot : 0 };
+  }).sort((a, b) => b.wr - a.wr);
+  const oppHtml = opps.length
+    ? `<div class="muted" style="margin-top:8px">matchups (win rate, draws count half)</div>` +
+      opps.map((o) => `<div class="mrow"><span class="mname" title="${esc(o.name)}">${esc(o.name)}</span>
+        <span class="bar" style="flex:1"><div style="width:${(100 * o.wr).toFixed(1)}%"></div></span>
+        <span class="muted">${o.w}-${o.l}${o.d ? "-" + o.d : ""}</span></div>`).join("") +
+      (opps.length > 1
+        ? `<div class="muted" style="margin-top:4px">best: <b>${esc(opps[0].name)}</b> \u00b7 worst: <b class="err">${esc(opps[opps.length - 1].name)}</b></div>`
+        : "")
+    : "";
+  const ill = games.filter((g) => (g.illegal_count ?? 0) > 0).length;
+  const sal = games.filter((g) => g.salvaged).length;
+  return seatHtml + histHtml + drawHtml + oppHtml +
+    `<div class="muted" style="margin-top:6px">illegal-action games: ${ill}/${games.length} \u00b7 salvaged: ${sal}</div>`;
+}
+
+function analyticsHtml(a) {
+  const curve = a.curve || {};
+  const keys = Object.keys(curve).sort((x, y) => Number(x) - Number(y));
+  const cmax = Math.max(...keys.map((k) => curve[k]), 1);
+  const curveHtml = `<div class="curvebars">${keys.map((k) =>
+    `<div class="barcol" title="${curve[k]} spells at mv ${k === "7" ? "7+" : k}">` +
+    `<div class="barfill" style="height:${(100 * curve[k] / cmax).toFixed(1)}%"></div>` +
+    `<span>${k === "7" ? "7+" : k}</span></div>`).join("")}</div>`;
+  const colors = a.colors || {};
+  const colMax = Math.max(...Object.values(colors), 1);
+  const colHex = { W: "#d0cdc8", U: "#4a9eda", B: "#9a8fa0", R: "#e0645c", G: "#5cb85c" };
+  const colHtml = Object.keys(colors).filter((c) => colors[c] > 0).map((c) =>
+    `<div class="mrow"><span style="width:14px;color:${colHex[c]}">\u25cf</span>
+      <span class="bar" style="flex:1"><div style="width:${(100 * colors[c] / colMax).toFixed(1)}%;background:${colHex[c]}"></div></span>
+      <span class="muted">${colors[c]}</span></div>`).join("");
+  const arch = a.archive_cell
+    ? ` \u00b7 archive cell (${a.archive_cell.x},${a.archive_cell.y},${a.archive_cell.z})`
+    : "";
+  const types = Object.entries(a.types || {}).map(([t, cnt]) =>
+    `<span class="chip static">${esc(t)} ${cnt}</span>`).join(" ");
+  const subs = (a.subtypes_top || []).map(([st, cnt]) =>
+    `<span class="chip static">${esc(st)} ${cnt}</span>`).join(" ");
+  return `
+    <div class="muted">${a.total} cards \u00b7 ${a.spells} spells \u00b7 ${a.lands} lands
+      ${a.epoch_mean_size != null ? `\u00b7 epoch mean ${a.epoch_mean_size}` : ""}
+      ${a.size_penalty ? `\u00b7 size penalty \u2212${a.size_penalty} (k=${a.size_penalty_k}, target ${a.size_penalty_target})` : ""}</div>
+    <div class="muted" style="margin-top:8px">mana curve (spells)</div>
+    ${curveHtml}
+    <div class="muted" style="margin-top:8px">lands: ${a.lands} actual \u00b7 ${a.recommended_lands} for this curve \u00b7 engine allocates ${a.engine_lands}</div>
+    <div class="muted" style="margin-top:8px">colour pips${a.identity && a.identity.length ? ` \u00b7 identity ${a.identity.join("")}` : ""} \u00b7 entropy ${a.color_entropy != null ? a.color_entropy.toFixed(2) : "?"} bits${arch}</div>
+    ${colHtml}
+    <div style="margin-top:8px">${types}</div>
+    ${subs ? `<div style="margin-top:4px">${subs}</div>` : ""}`;
+}
+
+function nearestHtml(nd) {
+  if (nd.note) return `<div class="muted">${esc(nd.note)}</div>`;
+  if (!(nd.decks || []).length) return `<div class="muted">No comparable decks.</div>`;
+  return nd.decks.map((x) => `<div class="mrow clickable" onclick="openCandidateFull(${x.cand_id})" title="open full-screen">
+      <span class="mname"><b>${esc(x.name)}</b> <span class="muted">g${x.gen ?? "?"}</span></span>
+      <span class="bar" style="flex:1"><div style="width:${(100 * Math.max(0, x.sim)).toFixed(1)}%"></div></span>
+      <span>${(100 * x.sim).toFixed(1)}%</span>
+      <b style="color:${fitColor(x.fitness)}">${fitText(x.fitness)}</b></div>`).join("");
 }
 
 function renderCandidateFull(d) {
@@ -3958,6 +4090,20 @@ function renderCandidateFull(d) {
           ${d.children.map((ch) => `<span class="chip" onclick="openCandidate(${ch.cand_id})">
             ${esc(ch.name)} <b style="color:${fitColor(ch.fitness)}">${fitText(ch.fitness)}</b></span>`).join("")}
         </div>` : ""}
+      </div>
+    </div>
+    <div class="cfrow">
+      <div class="card" style="padding:12px" id="cf-analytics">
+        <h3>Deck composition</h3>
+        <div class="muted">Loading\u2026</div>
+      </div>
+      <div class="card" style="padding:12px" id="cf-game-shape">
+        <h3>Game shape</h3>
+        ${gameShapeHtml(d)}
+      </div>
+      <div class="card" style="padding:12px" id="cf-nearest">
+        <h3>Nearest decks</h3>
+        <div class="muted">Loading\u2026</div>
       </div>
     </div>
     <div class="card" style="padding:12px;margin-top:14px">

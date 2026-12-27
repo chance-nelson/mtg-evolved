@@ -1000,7 +1000,76 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
                 ["Planeswalker"])
             self.assertNotIn("Unknown Token", t)
         finally:
-            srv._card_meta = None
+            # Restore the fixture meta (setUpClass), not None: with None the
+            # server silently falls back to the real card database, which
+            # breaks any later test that reads card metadata over HTTP.
+            srv._card_meta = CARD_META
+
+    def test_deck_analytics_and_nearest_decks(self):
+        # deck_analytics: exact composition numbers for the aggro seed deck
+        # (deterministic fixture), plus the graceful no-vector path of
+        # nearest_decks on the test server.
+        status, body = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "population": 3, "games_per_matchup": 2, "max_generations": 2,
+            "elites": 1, "name": "analytics-epoch"})
+        self.assertEqual(status, 200)
+        epoch_id = body["epoch_id"]
+        self._post("/api/register", {"client_id": "analytics-test", "capacity": 2,
+                                     "engine_commit": "analytics1"})
+        drain_epoch(self.state, client="analytics-test")
+
+        # Find the gen-0 candidate that is the aggro seed deck.
+        rows = self.state.conn.execute(
+            "SELECT c.cand_id, cc.card_name, cc.count FROM candidates c "
+            "JOIN cards cc ON cc.cand_id=c.cand_id "
+            "JOIN generations g ON g.gen_id=c.gen_id "
+            "WHERE c.run_id=(SELECT run_id FROM epochs WHERE epoch_id=?) "
+            "AND g.idx=0", (epoch_id,)).fetchall()
+        by_cand: dict = {}
+        for cid, name, count in rows:
+            by_cand.setdefault(cid, {})[name] = count
+        # Exact deck-set match: the synthetic third seed (random per run)
+        # can share Bolt/Mountain counts but never the whole list.
+        aggro_deck = {"Lightning Bolt": 4, "Lightning Strike": 4,
+                      "Giant Growth": 4, "Mountain": 20, "Forest": 28}
+        aggro = next(cid for cid, cards in by_cand.items()
+                     if cards == aggro_deck)
+
+        status, d = self._get(f"/admin/api/deck_analytics?epoch={epoch_id}&cand={aggro}")
+        self.assertEqual(status, 200)
+        self.assertEqual(d["total"], 60)
+        self.assertEqual(d["spells"], 12)
+        self.assertEqual(d["lands"], 48)
+        self.assertEqual(d["curve"]["1"], 8)  # Bolt x4 + Giant Growth x4
+        self.assertEqual(d["curve"]["2"], 4)  # Lightning Strike x4
+        self.assertEqual(sum(d["curve"].values()), 12)
+        self.assertEqual(d["colors"]["R"], 8)
+        self.assertEqual(d["colors"]["G"], 4)
+        self.assertEqual(d["identity"], ["G", "R"])
+        self.assertEqual(d["types"]["Land"], 48)
+        self.assertEqual(d["types"]["Instant"], 8)
+        self.assertEqual(d["types"]["Sorcery"], 4)
+        # 16 + 3.14*avg(1.33) - 0.5*cheap(12) = 14.2 -> clamped to 18;
+        # build_60 formula: projected 30 <= 60 -> max(60-12, 18) = 48.
+        self.assertEqual(d["recommended_lands"], 18)
+        self.assertEqual(d["engine_lands"], 48)
+        # -(2/3 log2 2/3 + 1/3 log2 1/3) for the R=8/G=4 pip split.
+        self.assertAlmostEqual(d["color_entropy"], 0.9183, places=3)
+        self.assertTrue(d["archive_cell"] is None or "x" in d["archive_cell"])
+        self.assertEqual(d["size_penalty"], 0.0)
+        # The fixture's synthetic third seed runs oversized, so the epoch
+        # mean is not 60 — the field just has to be a sane positive number.
+        self.assertGreater(d["epoch_mean_size"], 0)
+
+        status, _ = self._get(f"/admin/api/deck_analytics?epoch={epoch_id}&cand=999999")
+        self.assertEqual(status, 404)
+
+        # The test server's stub graph carries no vectors: graceful empty.
+        status, nd = self._get(f"/admin/api/nearest_decks?epoch={epoch_id}&cand={aggro}")
+        self.assertEqual(status, 200)
+        self.assertEqual(nd["decks"], [])
+        self.assertIn("note", nd)
 
     def test_pool_deck_endpoint(self):
         # The game view's deck panel reads one pool deck straight from its

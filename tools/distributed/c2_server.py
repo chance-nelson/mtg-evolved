@@ -314,6 +314,29 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(lambda e=epoch_id, r=ref:
                           self._send(200, admin_api.pool_deck(self.state, e, r)))
             return
+        if path == "/admin/api/deck_analytics":
+            qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+            try:
+                epoch_id = int((qs.get("epoch") or [""])[0])
+                cand_id = int((qs.get("cand") or [""])[0])
+            except ValueError:
+                self._send(400, {"error": "epoch and cand must be integers"})
+                return
+            self._guarded(lambda e=epoch_id, c=cand_id: self._send(
+                200, admin_api.deck_analytics(self.state, e, c)))
+            return
+        if path == "/admin/api/nearest_decks":
+            qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+            try:
+                epoch_id = int((qs.get("epoch") or [""])[0])
+                cand_id = int((qs.get("cand") or [""])[0])
+                k = int((qs.get("k") or ["5"])[0])
+            except ValueError:
+                self._send(400, {"error": "epoch/cand/k must be integers"})
+                return
+            self._guarded(lambda e=epoch_id, c=cand_id, kk=k: self._send(
+                200, admin_api.nearest_decks(self.state, e, c, kk)))
+            return
         if path == "/admin/api/card_types":
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
             names = parse_qs(qs).get("names", [])[:2000]
