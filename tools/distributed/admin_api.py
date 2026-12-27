@@ -698,3 +698,27 @@ def recent_feed(state, limit: int = 100) -> dict:
                              "assigned": row[1] or 0,
                              "total": row[2]})
         return {"games": games, "progress": progress}
+
+
+def card_types(state, names: list[str]) -> dict:
+    """name -> {types, subtypes} for the names the replay panel asks about.
+
+    Backed by the card database already loaded for the mana solver, so the
+    battlefield zone split costs one local lookup per name. Unknown names
+    (tokens, post-snapshot printings) are omitted — the panel files them
+    under the catch-all zone. Duplicate-face names ("A // B") fall back to
+    either face when the combined key is missing."""
+    with state._lock:
+        meta = state.card_meta
+    out: dict[str, dict] = {}
+    for n in names:
+        m = meta.get(n)
+        if m is None and "//" in n:
+            for part in (p.strip() for p in n.split("//")):
+                m = meta.get(part)
+                if m is not None:
+                    break
+        if m is not None:
+            out[n] = {"types": m.get("types") or [],
+                      "subtypes": m.get("subtypes") or []}
+    return out

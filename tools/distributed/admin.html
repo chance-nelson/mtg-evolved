@@ -194,6 +194,12 @@
   .gcard .ctr { position: absolute; bottom: 1px; right: 1px; font-style: normal;
                 color: #7ee787; background: rgba(13,17,23,.78); border-radius: 3px;
                 padding: 0 3px; font-size: 9px; }
+  .gcard .scount { position: absolute; bottom: 1px; left: 1px; font-style: normal;
+                   color: #0d1117; background: var(--accent); border-radius: 3px;
+                   padding: 0 4px; font-size: 10px; font-weight: bold; z-index: 2; }
+  /* battlefield sub-zones (lands / creatures / artifacts / other) */
+  .ppzone.bfsub { margin-left: 10px; }
+  .ppzone.bfsub .zlabel { opacity: .85; }
   .cname { font-size: 9.5px; color: var(--muted); max-width: 68px; overflow: hidden;
            text-overflow: ellipsis; white-space: nowrap; text-align: center; }
   .gcard:hover { z-index: 40; }
@@ -2676,6 +2682,11 @@ async function openGame(gameId) {
   GAME = { gameId, g, i: 0, playing: false, speed: 1, timer: null,
            prevLife: [20, 20], prevIds: new Set() };
   renderGameShell();
+  // Resolve card types before the first render so the battlefield lands
+  // straight into its split zones (one small local request; cached across
+  // games). A failure degrades gracefully to the catch-all zone.
+  await prefetchCardTypes(Object.values(g.names));
+  if (gen !== NAV_GEN) return;
   renderStep(0);
 }
 
@@ -2689,8 +2700,15 @@ function playerPanel(side) {
     </div>
     <div class="ppzone"><span class="zlabel">hand · <b id="handn-${side}">0</b></span>
       <div class="cards" id="hand-${side}"></div></div>
-    <div class="ppzone"><span class="zlabel">battlefield · <b id="bfn-${side}">0</b></span>
-      <div class="cards" id="bf-${side}"></div></div>
+    <div class="ppzone"><span class="zlabel">battlefield · <b id="bfn-${side}">0</b></span></div>
+    <div class="ppzone bfsub" id="bfzland-${side}" style="display:none"><span class="zlabel">lands · <b id="bfcntland-${side}">0</b></span>
+      <div class="cards" id="bfcardsland-${side}"></div></div>
+    <div class="ppzone bfsub" id="bfzcreature-${side}" style="display:none"><span class="zlabel">creatures · <b id="bfcntcreature-${side}">0</b></span>
+      <div class="cards" id="bfcardscreature-${side}"></div></div>
+    <div class="ppzone bfsub" id="bfzartifact-${side}" style="display:none"><span class="zlabel">artifacts · <b id="bfcntartifact-${side}">0</b></span>
+      <div class="cards" id="bfcardsartifact-${side}"></div></div>
+    <div class="ppzone bfsub" id="bfzother-${side}" style="display:none"><span class="zlabel">other · <b id="bfcntother-${side}">0</b></span>
+      <div class="cards" id="bfcardsother-${side}"></div></div>
     <div class="ppcounts muted">GY <b id="gy-${side}">0</b> · LIB <b id="lib-${side}">0</b> · EX <b id="ex-${side}">0</b></div>
   </div>`;
 }
@@ -2776,15 +2794,32 @@ function highlightTurn(turn) {
   });
 }
 
-function renderCards(el, cards, prevIds, showTap) {
+function renderCards(el, cards, prevIds, showTap, stack) {
+  // stack=true groups same-named, same-tap-state cards (lands) into one
+  // chip with a ×N badge; cards carrying counters never stack.
   const pending = [];
-  el.innerHTML = cards.map((c) => {
+  const items = [];
+  if (stack) {
+    const byKey = new Map();
+    for (const c of cards || []) {
+      const hasCtr = Object.keys(c.counters || {}).length > 0;
+      const key = hasCtr ? "solo:" + c.id : c.name + "|" + (c.tapped ? "T" : "U");
+      let it = byKey.get(key);
+      if (!it) { it = { rep: c, count: 0 }; byKey.set(key, it); items.push(it); }
+      it.count++;
+    }
+  } else {
+    for (const c of cards || []) items.push({ rep: c, count: 1 });
+  }
+  el.innerHTML = items.map((it) => {
+    const c = it.rep;
     const cls = ["gcard"];
     if (!prevIds.has(c.id)) cls.push("appear");
     if (showTap && c.tapped) cls.push("tapped");
     const ctr = Object.entries(c.counters || {})
       .map(([t, n]) => `<i class="ctr" title="${esc(t)}">+${n}</i>`).join("");
     const tap = showTap && c.tapped ? '<i class="tapmark">⟳</i>' : "";
+    const badge = it.count > 1 ? `<i class="scount">×${it.count}</i>` : "";
     const v = cardImgCached(c.name);
     let img;
     if (v === undefined) {
@@ -2795,11 +2830,57 @@ function renderCards(el, cards, prevIds, showTap) {
     } else {
       img = "";  // definitive miss — name-only chip
     }
-    return `<span class="${cls.join(" ")}" title="${esc(c.name)}" onclick="gameCardZoom(this)">`
-      + `<span class="cimgbox">${img}${tap}${ctr}</span>`
+    const title = it.count > 1 ? `${esc(c.name)} ×${it.count}` : esc(c.name);
+    return `<span class="${cls.join(" ")}" title="${title}" onclick="gameCardZoom(this)">`
+      + `<span class="cimgbox">${img}${tap}${ctr}${badge}</span>`
       + `<span class="cname">${esc(c.name)}</span></span>`;
   }).join("");
   if (pending.length) queueCardImages(pending);
+}
+
+// ---------- battlefield zone split (lands / creatures / artifacts) ----------
+// The stream is event-sourced and carries no card types, so the panel asks
+// the server for them (card database lookup) once per game and caches the
+// results across games. Unknown names fall into the catch-all zone.
+let CARD_TYPES = {};   // name -> {types, subtypes} | null (known-missing)
+
+async function prefetchCardTypes(names) {
+  const missing = [...new Set(names)].filter((n) => CARD_TYPES[n] === undefined);
+  if (!missing.length) return;
+  try {
+    const qs = missing.map((n) => "names=" + encodeURIComponent(n)).join("&");
+    const r = await api("/admin/api/card_types?" + qs);
+    const got = r.types || {};
+    for (const n of missing) CARD_TYPES[n] = got[n] || null;
+  } catch (e) {
+    // Leave the cache cold — the split degrades to one "other" zone.
+  }
+}
+
+function bfClass(name) {
+  const t = CARD_TYPES[name];
+  if (!t || !Array.isArray(t.types)) return "other";
+  if (t.types.includes("Land")) return "land";
+  if (t.types.includes("Creature")) return "creature";
+  if (t.types.includes("Artifact")) return "artifact";
+  return "other";
+}
+
+function renderBattlefield(side, cards) {
+  const groups = { land: [], creature: [], artifact: [], other: [] };
+  for (const c of cards || []) groups[bfClass(c.name)].push(c);
+  const bfn = $(`bfn-${side}`);
+  if (bfn) bfn.textContent = (cards || []).length;
+  for (const kind of ["land", "creature", "artifact", "other"]) {
+    const zone = $(`bfz${kind}-${side}`);
+    const el = $(`bfcards${kind}-${side}`);
+    const cnt = $(`bfcnt${kind}-${side}`);
+    if (!zone || !el) continue;
+    const list = groups[kind];
+    zone.style.display = list.length ? "" : "none";
+    if (cnt) cnt.textContent = list.length;
+    renderCards(el, list, GAME.prevIds, true, kind === "land");
+  }
 }
 
 // Tap-to-zoom for replay cards: hover magnifiers don't exist on touch, so a
@@ -2831,7 +2912,7 @@ function renderStep(i) {
       }
     }
     if ($(`hand-${side}`)) renderCards($(`hand-${side}`), s.hand[side], GAME.prevIds, false);
-    if ($(`bf-${side}`)) renderCards($(`bf-${side}`), s.bf[side], GAME.prevIds, true);
+    renderBattlefield(side, s.bf[side]);
     if ($(`handn-${side}`)) $(`handn-${side}`).textContent = s.hand[side].length;
     if ($(`bfn-${side}`)) $(`bfn-${side}`).textContent = s.bf[side].length;
     if ($(`gy-${side}`)) $(`gy-${side}`).textContent = s.gy[side];

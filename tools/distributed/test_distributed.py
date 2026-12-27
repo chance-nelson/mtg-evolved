@@ -867,6 +867,7 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         # the Clients sidebar section is gone.
         self.assertIn("navclosed", body)
         self.assertIn("/admin/api/feed", body)
+        self.assertIn("/admin/api/card_types", body)
         self.assertNotIn("clientlist", body)
         self.assertNotIn("<h2>Clients</h2>", body)
 
@@ -969,6 +970,36 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         # into other tests sharing the server fixture's queue.
         status, _ = self._post(f"/api/epochs/{running_id}/stop")
         self.assertEqual(status, 200)
+
+    def test_card_types_endpoint(self):
+        # The replay battlefield split needs card types; the C2 answers from
+        # the card database it already loads for the mana solver. Pre-seed
+        # the SERVER state's cache — the fixture has no card database on
+        # disk, and HTTP requests run against httpd.c2_state, not self.state.
+        srv = self.httpd.c2_state
+        srv._card_meta = {
+            "Mountain": {"types": ["Land"], "subtypes": ["Mountain"]},
+            "Grizzly Bears": {"types": ["Creature"], "subtypes": ["Bear"]},
+            "Wall of Stone": {"types": ["Artifact"], "subtypes": ["Wall"]},
+            "Ajani, Nacatl Pariah // Ajani, Nacatl Avenger":
+                {"types": ["Planeswalker"], "subtypes": []},
+        }
+        try:
+            status, body = self._get(
+                "/admin/api/card_types?names=Mountain&names=Grizzly%20Bears"
+                "&names=Wall%20of%20Stone&names=Ajani%2C%20Nacatl%20Pariah"
+                "%20%2F%2F%20Ajani%2C%20Nacatl%20Avenger&names=Unknown%20Token")
+            self.assertEqual(status, 200)
+            t = body["types"]
+            self.assertEqual(t["Mountain"]["types"], ["Land"])
+            self.assertEqual(t["Grizzly Bears"]["types"], ["Creature"])
+            self.assertEqual(t["Wall of Stone"]["types"], ["Artifact"])
+            self.assertEqual(
+                t["Ajani, Nacatl Pariah // Ajani, Nacatl Avenger"]["types"],
+                ["Planeswalker"])
+            self.assertNotIn("Unknown Token", t)
+        finally:
+            srv._card_meta = None
 
     def test_full_admin_flow(self):
         # An epoch through two generations, drained deterministically: the

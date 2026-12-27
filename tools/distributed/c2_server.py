@@ -86,6 +86,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs
 
 import admin_api
 from c2_core import C2Error, C2State, EpochConfig, parse_dck_text
@@ -287,6 +288,12 @@ class Handler(BaseHTTPRequestHandler):
                         pass
             self._guarded(lambda l=limit:
                           self._send(200, admin_api.recent_feed(self.state, l)))
+            return
+        if path == "/admin/api/card_types":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            names = parse_qs(qs).get("names", [])[:2000]
+            self._guarded(lambda ns=names:
+                          self._send(200, {"types": admin_api.card_types(self.state, ns)}))
             return
         if path.startswith("/admin/api/epoch/"):
             ident = path.rsplit("/", 1)[1]
