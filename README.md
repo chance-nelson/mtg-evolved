@@ -20,9 +20,16 @@ docker pull ghcr.io/chance-nelson/mtg-worker:latest
 docker run -d --name mtg-worker \
     -e C2_URL=https://mtg-evolved.chancen.xyz \
     -e C2_TOKEN=YOUR_API_KEY \
+    -e CLIENT_CONCURRENCY=4 \
+    --cpus=4 \
     -v mtg-worker-work:/work \
     ghcr.io/chance-nelson/mtg-worker:latest
 ```
+
+`CLIENT_CONCURRENCY` is the number of parallel game slots (~1 core each);
+`--cpus` caps the container's CPU. Keep them equal so every slot gets a
+core, or drop `--cpus` for no cap. Omitting `CLIENT_CONCURRENCY` defaults
+to 4.
 
 Building and running the whole stack from source instead:
 [Full stack](#full-stack-build-from-source).
