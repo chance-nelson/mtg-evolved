@@ -122,6 +122,11 @@ CREATE INDEX IF NOT EXISTS idx_wu_epoch_gen ON work_units(epoch_id, generation, 
 CREATE INDEX IF NOT EXISTS idx_wu_done_recent
     ON work_units(completed_at DESC)
     WHERE state='done' AND row_text IS NOT NULL;
+-- Covering indexes for admin reads that used to full-scan the ~200k-row
+-- work_units table: overview's per-epoch unit counts (epoch_id, state) and
+-- the epoch-scoped client-work-stats watermark scan (epoch_id, completed_at).
+CREATE INDEX IF NOT EXISTS idx_wu_epoch_state ON work_units(epoch_id, state);
+CREATE INDEX IF NOT EXISTS idx_wu_epoch_done ON work_units(epoch_id, completed_at);
 
 CREATE TABLE IF NOT EXISTS api_keys (
   key_id         INTEGER PRIMARY KEY AUTOINCREMENT,

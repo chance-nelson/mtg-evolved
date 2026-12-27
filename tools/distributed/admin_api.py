@@ -11,6 +11,7 @@ import json
 import sqlite3
 import sys
 import time
+from datetime import datetime, timedelta
 from itertools import combinations
 from pathlib import Path
 
@@ -87,39 +88,99 @@ def _client_work_stats(state, where: str = "", args=()) -> dict[str, dict]:
 
     Scanning every done work unit is the most expensive admin read — it grows
     with the whole run history — so the result is cached on the state for
-    _WORKSTATS_TTL seconds. The cached dict is shared between callers, which
-    must not mutate it. Runs under state._lock, which serialises access."""
+    _WORKSTATS_TTL seconds, and rebuilds are INCREMENTAL: only units whose
+    completed_at is at or after the previous build's watermark are scanned
+    (completed_at is an ISO string, so the comparison is lexicographic;
+    idx_wu_done_recent / idx_wu_epoch_done serve the range). Finalised
+    seconds fold into per-client totals that carry across builds; the last
+    5 seconds are re-scanned and rebuilt from scratch every time, so a game
+    that lands in an already-seen second is counted exactly once. Only the
+    first build is a full scan. The cached result dict is shared between callers,
+    which must not mutate it — merges copy the accumulators. Runs under
+    state._lock, which serialises access.
+
+    Caveat: rows removed out-of-band (the purge_epochs CLI) leave their
+    aggregates over-counted until the process restarts — the watermark only
+    moves forward."""
     cache = _cache(state)["workstats"]
     key = (where, tuple(args))
     now = time.time()
     entry = cache.get(key)
-    if entry is not None and entry[0] > now:
-        return entry[1]
+    if entry is not None and entry["expires"] > now:
+        return entry["data"]
+    prev = entry or {}
+    watermark = prev.get("watermark", "")
+    # Finalised per-client totals (seconds below the watermark) carry across
+    # builds; the scan window is rebuilt from scratch every time, which is
+    # what makes same-second stragglers correct without a seen-set.
+    totals: dict[str, dict] = {
+        cid: {"games": v["games"], "ms_sum": v["ms_sum"],
+              "engines": set(v["engines"]), "hosts": set(v["hosts"])}
+        for cid, v in (prev.get("totals") or {}).items()}
     rows = _rows(state.conn,
-                 "SELECT client_id, row_text, metadata_json FROM work_units "
-                 "WHERE state='done' AND client_id IS NOT NULL " + where, args)
-    out: dict[str, dict] = {}
+                 "SELECT client_id, row_text, metadata_json, completed_at "
+                 "FROM work_units "
+                 "WHERE state='done' AND client_id IS NOT NULL "
+                 "AND completed_at >= ?" + where, (watermark,) + tuple(args))
+    buckets: dict[str, dict[str, dict]] = {}
+    max_seen = ""
     for r in rows:
-        s = out.setdefault(r["client_id"],
-                           {"games": 0, "ms_sum": 0, "engines": set(), "hosts": set()})
-        s["games"] += 1
+        sec = (r["completed_at"] or "")[:19]
+        if sec > max_seen:
+            max_seen = sec
+        b = buckets.setdefault(r["client_id"], {}).setdefault(
+            sec, {"games": 0, "ms_sum": 0, "engines": set(), "hosts": set()})
+        b["games"] += 1
         try:
-            s["ms_sum"] += int(r["row_text"].split(",")[9])
+            b["ms_sum"] += int(r["row_text"].split(",")[9])
         except (IndexError, ValueError, TypeError):
             pass
         try:
             md = json.loads(r["metadata_json"] or "{}")
             if md.get("engine_commit"):
-                s["engines"].add(str(md["engine_commit"]))
+                b["engines"].add(str(md["engine_commit"]))
             if md.get("hostname"):
-                s["hosts"].add(str(md["hostname"]))
+                b["hosts"].add(str(md["hostname"]))
         except (ValueError, TypeError):
             pass
-    result = {cid: {"games": v["games"],
-                    "avg_game_ms": round(v["ms_sum"] / v["games"]) if v["games"] else None,
-                    "engines": sorted(v["engines"]), "hosts": sorted(v["hosts"])}
-              for cid, v in out.items()}
-    cache[key] = (now + _WORKSTATS_TTL, result)
+    # Advance the watermark, keeping a 5s re-scan margin: completed_at is
+    # stamped server-side at submit time and never backdated, so a row
+    # submitted after this build always lands in a second >= max_seen - 1s
+    # and is caught by the next scan.
+    if rows and max_seen:
+        try:
+            cut = (datetime.fromisoformat(max_seen)
+                   - timedelta(seconds=5)).isoformat()
+        except ValueError:
+            cut = max_seen
+        if cut > watermark:
+            watermark = cut
+    for cid, secs in buckets.items():
+        tb = totals.setdefault(cid, {"games": 0, "ms_sum": 0,
+                                     "engines": set(), "hosts": set()})
+        for sec, b in secs.items():
+            if sec < watermark:  # finalised — fold into the totals
+                tb["games"] += b["games"]
+                tb["ms_sum"] += b["ms_sum"]
+                tb["engines"] |= b["engines"]
+                tb["hosts"] |= b["hosts"]
+    result: dict[str, dict] = {}
+    for cid in set(totals) | set(buckets):
+        t = totals.get(cid, {"games": 0, "ms_sum": 0,
+                             "engines": set(), "hosts": set()})
+        games, ms = t["games"], t["ms_sum"]
+        engines, hosts = set(t["engines"]), set(t["hosts"])
+        for sec, b in (buckets.get(cid) or {}).items():
+            if sec >= watermark:  # still in the re-scan window
+                games += b["games"]
+                ms += b["ms_sum"]
+                engines |= b["engines"]
+                hosts |= b["hosts"]
+        result[cid] = {"games": games,
+                       "avg_game_ms": round(ms / games) if games else None,
+                       "engines": sorted(engines), "hosts": sorted(hosts)}
+    cache[key] = {"expires": now + _WORKSTATS_TTL, "data": result,
+                  "watermark": watermark, "totals": totals}
     return result
 
 

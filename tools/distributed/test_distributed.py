@@ -2025,13 +2025,59 @@ class TestAdminCache(CoreFixture):
         self.assertTrue(ws1, "expected at least one client with done games")
         # A second call is served from the cache (the identical object).
         self.assertIs(admin_api._client_work_stats(self.state), ws1)
-        # Expire the entry; the next call recomputes to the same values.
+        # Expire the entry; the next call rebuilds — with no new completions
+        # the incremental scan finds nothing and the values are identical.
         store = self.state._admin_cache["workstats"]
-        for key, (_exp, val) in list(store.items()):
-            store[key] = (0.0, val)
+        for entry in store.values():
+            entry["expires"] = 0.0
         ws2 = admin_api._client_work_stats(self.state)
         self.assertEqual(ws2, ws1)
         self.assertIsNot(ws2, ws1)
+
+    def test_workstats_incremental_merge(self):
+        """A rebuild after new games scans only the new completions and merges
+        them into the cached aggregates — no double counting, nothing missed.
+        The covering indexes the rebuilds rely on exist."""
+        import admin_api
+        idx = {r[1] for r in self.state.conn.execute(
+            "PRAGMA index_list(work_units)")}
+        self.assertIn("idx_wu_epoch_state", idx)
+        self.assertIn("idx_wu_epoch_done", idx)
+
+        epoch_id = self.state.create_epoch(self.small_config())["epoch_id"]
+        drain_epoch(self.state, client="w1")
+        ws1 = admin_api._client_work_stats(self.state)
+        g1 = ws1["w1"]["games"]
+        self.assertGreater(g1, 0)
+
+        # A second epoch's worth of games under a different client.
+        self.state.create_epoch(self.small_config())["epoch_id"]
+        drain_epoch(self.state, client="w2")
+        store = self.state._admin_cache["workstats"]
+        for entry in store.values():
+            entry["expires"] = 0.0
+        ws2 = admin_api._client_work_stats(self.state)
+        self.assertEqual(ws2["w1"]["games"], g1)  # kept, not doubled
+        w2_done = self.state.conn.execute(
+            "SELECT COUNT(*) FROM work_units WHERE client_id='w2' "
+            "AND state='done'").fetchone()[0]
+        self.assertEqual(ws2["w2"]["games"], w2_done)
+
+        # Another expiry with no new games changes nothing.
+        for entry in store.values():
+            entry["expires"] = 0.0
+        ws3 = admin_api._client_work_stats(self.state)
+        self.assertEqual(ws3, ws2)
+
+        # The epoch-scoped variant counts only that epoch's done units.
+        scoped = admin_api._client_work_stats(self.state, " AND epoch_id=?",
+                                              (epoch_id,))
+        total = sum(v["games"] for v in scoped.values())
+        all_done = self.state.conn.execute(
+            "SELECT COUNT(*) FROM work_units WHERE state='done' "
+            "AND epoch_id=?", (epoch_id,)).fetchone()[0]
+        self.assertEqual(total, all_done)
+        self.assertLess(total, g1 + w2_done)  # scoped, not global
 
 
 if __name__ == "__main__":

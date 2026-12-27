@@ -764,6 +764,20 @@ def main() -> None:
     args = ap.parse_args()
 
     httpd = build_server(args)
+    # Warm the admin work-stats caches before the first request lands: the
+    # first build of each cache key is a full scan of the done units (seconds
+    # under the server lock), and the epoch view is what users open first.
+    # Best effort — a failure here only makes the first load slow.
+    try:
+        with httpd.c2_state._lock:
+            admin_api._client_work_stats(httpd.c2_state)
+            for (eid,) in httpd.c2_state.conn.execute(
+                    "SELECT epoch_id FROM epochs WHERE status='running'"
+                    ).fetchall():
+                admin_api._client_work_stats(httpd.c2_state,
+                                             " AND epoch_id=?", (eid,))
+    except Exception:
+        pass
     print(f"[c2] listening on {args.host}:{args.port}  db={args.db}  "
           f"token={'set' if args.token else 'NONE'}", flush=True)
     try:
