@@ -170,6 +170,7 @@ CREATE TABLE IF NOT EXISTS user_matches (
   max_turns   INTEGER NOT NULL,
   timeout_sec INTEGER NOT NULL,
   cancelled_at TEXT,
+  kind        TEXT NOT NULL DEFAULT 'user',
   created_at  TEXT NOT NULL
 );
 
@@ -181,6 +182,29 @@ CREATE TABLE IF NOT EXISTS deck_evals (
   eval_epoch_id     INTEGER NOT NULL REFERENCES epochs(epoch_id),
   games_per_matchup INTEGER NOT NULL,
   created_at        TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tournaments (
+  tournament_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+  epoch_id         INTEGER NOT NULL REFERENCES epochs(epoch_id),
+  size             INTEGER NOT NULL,
+  games_per_match  INTEGER NOT NULL,
+  status           TEXT NOT NULL DEFAULT 'running',
+  champion_cand_id INTEGER,
+  created_at       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tournament_matches (
+  tournament_id  INTEGER NOT NULL REFERENCES tournaments(tournament_id),
+  round          INTEGER NOT NULL,
+  slot           INTEGER NOT NULL,
+  seed_a         INTEGER NOT NULL,
+  seed_b         INTEGER NOT NULL,
+  cand_a         INTEGER,
+  cand_b         INTEGER,
+  winner_cand_id INTEGER,
+  match_id       INTEGER REFERENCES user_matches(match_id),
+  PRIMARY KEY (tournament_id, round, slot)
 );
 
 CREATE TABLE IF NOT EXISTS match_games (
@@ -266,6 +290,17 @@ class C2Error(Exception):
     def __init__(self, message: str, status: int = 400):
         super().__init__(message)
         self.status = status
+
+
+def _bracket_seed_order(size: int) -> list[int]:
+    """Standard single-elimination seed order: order(2)=[1,2],
+    order(2n)=[s, 2n+1-s for s in order(n)] — top seeds meet late.
+    size must be a power of two >= 4."""
+    order = [1, 2]
+    while len(order) < size:
+        n = len(order) * 2
+        order = [x for sd in order for x in (sd, n + 1 - sd)]
+    return order
 
 
 @dataclass
@@ -498,6 +533,10 @@ class C2State:
                 "ALTER TABLE work_units ADD COLUMN stage INTEGER NOT NULL DEFAULT 1")
         if "key_id" not in wu_cols:
             self.conn.execute("ALTER TABLE work_units ADD COLUMN key_id INTEGER")
+        um_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(user_matches)")}
+        if "kind" not in um_cols:
+            self.conn.execute(
+                "ALTER TABLE user_matches ADD COLUMN kind TEXT NOT NULL DEFAULT 'user'")
         cand_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(candidates)")}
         for col, decl in (("behavior_x", "REAL"), ("behavior_y", "REAL"),
                           ("behavior_z", "REAL"),
@@ -1040,6 +1079,12 @@ class C2State:
             n += self._release_expired_in("match_games", "game_id", now)
             if n:
                 self.conn.commit()
+            # A permanently failed game can be the last game of a tournament
+            # series; make sure those still advance.
+            for (mid,) in self.conn.execute(
+                    """SELECT DISTINCT match_id FROM match_games
+                       WHERE state='failed' AND match_id IS NOT NULL"""):
+                self._advance_tournaments_for_match(mid)
         return n
 
     def assign_work(self, client_id: str, capacity: int,
@@ -1132,16 +1177,18 @@ class C2State:
             ).fetchone()
             table, id_val = "work_units", None
             epoch_id = None
+            tourney_match_id = None
             if unit is None:
                 # User-match games live in match_games (no epoch machinery).
                 munit = self.conn.execute(
-                    "SELECT game_id, state, candidate, opp_name, seed, key_id "
+                    "SELECT game_id, state, candidate, opp_name, seed, key_id, match_id "
                     "FROM match_games WHERE game_id=?", (game_id,),
                 ).fetchone()
                 if munit is None:
                     raise C2Error(f"unknown game_id {game_id!r}", 404)
                 table, id_val = "match_games", munit[0]
                 unit = (munit[0], None, munit[1], munit[2], munit[3], munit[4], munit[5])
+                tourney_match_id = munit[6]
             id_col = "work_id" if table == "work_units" else "game_id"
             work_id, epoch_id, state, candidate, opp_name, seed, unit_key_id = unit
             if table == "work_units":
@@ -1170,6 +1217,9 @@ class C2State:
             self.conn.commit()
             if isinstance(stream, str) and stream:
                 self._store_stream(game_id, stream)
+            if table == "match_games":
+                # A finished series game may complete a tournament matchup.
+                self._advance_tournaments_for_match(tourney_match_id)
             if epoch_id is not None:
                 self._ingest_game(epoch_id, row)
                 self.check_generations(epoch_id)
@@ -2707,6 +2757,216 @@ class C2State:
             out.append(d)
         return out
 
+    # -- tournaments (single-elimination brackets over an epoch's top decks) --
+
+    def create_tournament(self, epoch_id: int, size: int = 16,
+                          games_per_match: int = 6) -> dict:
+        """Single-elimination bracket of the epoch's top `size` ranked decks.
+
+        Seeds are fitness ranks fixed at creation; the bracket pairs them in
+        standard order (see _bracket_seed_order). Every matchup is a normal
+        match-lane series (same lease/result vocabulary as user matches);
+        winners advance as series complete, and the last standing deck is the
+        champion. Series ties go to the better seed."""
+        if size not in (4, 8, 16, 32):
+            raise C2Error("tournament size must be 4, 8, 16 or 32")
+        if isinstance(games_per_match, bool) or not isinstance(games_per_match, int) \
+                or not (1 <= games_per_match <= MAX_MATCH_GAMES):
+            raise C2Error(f"games_per_match must be an integer 1..{MAX_MATCH_GAMES}")
+        with self._lock:
+            erow = self.conn.execute(
+                "SELECT run_id, config_json FROM epochs WHERE epoch_id=?",
+                (epoch_id,)).fetchone()
+            if erow is None:
+                raise C2Error(f"no such epoch {epoch_id}", 404)
+            run_id, cfg_json = erow
+            agent = json.loads(cfg_json).get("agent") or MATCH_AGENT
+            ranked = self.conn.execute(
+                """SELECT c.cand_id, c.name FROM candidates c
+                   WHERE c.run_id=? AND c.fitness IS NOT NULL
+                   ORDER BY c.fitness DESC, c.cand_id ASC LIMIT ?""",
+                (run_id, size)).fetchall()
+            if len(ranked) < size:
+                raise C2Error(f"epoch {epoch_id} has only {len(ranked)} ranked "
+                              f"decks (a size-{size} tournament needs {size})")
+            cur = self.conn.execute(
+                """INSERT INTO tournaments(epoch_id, size, games_per_match,
+                      status, created_at) VALUES(?,?,?,?,?)""",
+                (epoch_id, size, games_per_match, "running", deck_ga_db._now()))
+            tid = cur.lastrowid
+            order = _bracket_seed_order(size)
+            for slot in range(size // 2):
+                sa, sb = order[2 * slot], order[2 * slot + 1]
+                m = self.create_match(
+                    None,
+                    {"epoch_id": epoch_id, "candidate": ranked[sa - 1][1]},
+                    {"epoch_id": epoch_id, "candidate": ranked[sb - 1][1]},
+                    games_per_match, kind="tournament", agent=agent)
+                self.conn.execute(
+                    """INSERT INTO tournament_matches(tournament_id, round, slot,
+                          seed_a, seed_b, cand_a, cand_b, match_id)
+                       VALUES(?,?,?,?,?,?,?,?)""",
+                    (tid, 1, slot, sa, sb, ranked[sa - 1][0], ranked[sb - 1][0],
+                     m["match_id"]))
+            # Placeholder rows for later rounds — advancement seats winners
+            # into them and materialises a series once both sides are known.
+            for r in range(2, size.bit_length()):
+                for slot in range(size >> r):
+                    self.conn.execute(
+                        """INSERT INTO tournament_matches(tournament_id, round,
+                              slot, seed_a, seed_b, cand_a, cand_b)
+                           VALUES(?,?,?,?,?,?,?)""",
+                        (tid, r, slot, 0, 0, None, None))
+            self.conn.commit()
+        return self.tournaments(epoch_id=epoch_id)[0]
+
+    def _advance_tournaments_for_match(self, match_id) -> None:
+        """Seat a finished tournament series' winner in the next round — or
+        crown the champion. Idempotent; called when a series game is submitted
+        or permanently failed. Series ties advance the better seed."""
+        if match_id is None:
+            return
+        with self._lock:
+            tm = self.conn.execute(
+                """SELECT tournament_id, round, slot, seed_a, seed_b,
+                          cand_a, cand_b, winner_cand_id
+                   FROM tournament_matches WHERE match_id=?""",
+                (match_id,)).fetchone()
+            if tm is None or tm[7] is not None:
+                return  # not a tournament matchup, or already advanced
+            tid, rnd, slot, seed_a, seed_b, cand_a, cand_b = tm[:7]
+            open_games = self.conn.execute(
+                """SELECT COUNT(*) FROM match_games
+                   WHERE match_id=? AND state IN ('pending','assigned')""",
+                (match_id,)).fetchone()[0]
+            if open_games:
+                return  # series still playing
+            size = self.conn.execute(
+                "SELECT size FROM tournaments WHERE tournament_id=?",
+                (tid,)).fetchone()[0]
+
+            def cand_name(cid):
+                return self.conn.execute(
+                    "SELECT name FROM candidates WHERE cand_id=?", (cid,)).fetchone()[0]
+
+            name_a, name_b = cand_name(cand_a), cand_name(cand_b)
+            wins_a = wins_b = 0
+            for (row_text,) in self.conn.execute(
+                    """SELECT row_text FROM match_games
+                       WHERE match_id=? AND state='done'""", (match_id,)):
+                parsed = deck_ga_db.parse_result_row(row_text) if row_text else None
+                if parsed is None:
+                    continue
+                wb = parsed.get("winnerBot")
+                if wb == name_a:
+                    wins_a += 1
+                elif wb == name_b:
+                    wins_b += 1
+            if wins_a > wins_b:
+                winner, wseed = cand_a, seed_a
+            elif wins_b > wins_a:
+                winner, wseed = cand_b, seed_b
+            else:
+                winner, wseed = ((cand_a, seed_a) if seed_a <= seed_b
+                                 else (cand_b, seed_b))
+            self.conn.execute(
+                """UPDATE tournament_matches SET winner_cand_id=?
+                   WHERE tournament_id=? AND round=? AND slot=?""",
+                (winner, tid, rnd, slot))
+            total_rounds = size.bit_length() - 1  # size is a power of two
+            if rnd < total_rounds:
+                nslot = slot // 2
+                ccol, scols = ("cand_a", "seed_a") if slot % 2 == 0 else ("cand_b", "seed_b")
+                self.conn.execute(
+                    f"""UPDATE tournament_matches SET {ccol}=?, {scols}=?
+                       WHERE tournament_id=? AND round=? AND slot=?""",
+                    (winner, wseed, tid, rnd + 1, nslot))
+                nxt = self.conn.execute(
+                    """SELECT cand_a, cand_b FROM tournament_matches
+                       WHERE tournament_id=? AND round=? AND slot=?""",
+                    (tid, rnd + 1, nslot)).fetchone()
+                if nxt[0] is not None and nxt[1] is not None:
+                    tinfo = self.conn.execute(
+                        """SELECT t.epoch_id, t.games_per_match, e.config_json
+                           FROM tournaments t JOIN epochs e ON e.epoch_id = t.epoch_id
+                           WHERE t.tournament_id=?""", (tid,)).fetchone()
+                    agent = json.loads(tinfo[2]).get("agent") or MATCH_AGENT
+                    m = self.create_match(
+                        None,
+                        {"epoch_id": tinfo[0], "candidate": cand_name(nxt[0])},
+                        {"epoch_id": tinfo[0], "candidate": cand_name(nxt[1])},
+                        tinfo[1], kind="tournament", agent=agent)
+                    self.conn.execute(
+                        """UPDATE tournament_matches SET match_id=?
+                           WHERE tournament_id=? AND round=? AND slot=?""",
+                        (m["match_id"], tid, rnd + 1, nslot))
+            else:
+                self.conn.execute(
+                    """UPDATE tournaments SET status='complete',
+                      champion_cand_id=? WHERE tournament_id=?""",
+                    (winner, tid))
+            self.conn.commit()
+
+    def tournaments(self, epoch_id: int | None = None) -> list[dict]:
+        """Tournaments (newest first) with per-matchup seeds, winners and live
+        series progress — the bracket view's payload."""
+        with self._lock:
+            tcols = [d[0] for d in self.conn.execute(
+                "SELECT * FROM tournaments LIMIT 0").description]
+            if epoch_id is not None:
+                trows = self.conn.execute(
+                    """SELECT * FROM tournaments WHERE epoch_id=?
+                       ORDER BY tournament_id DESC""", (epoch_id,)).fetchall()
+            else:
+                trows = self.conn.execute(
+                    "SELECT * FROM tournaments ORDER BY tournament_id DESC").fetchall()
+            out = []
+            for tr in trows:
+                t = dict(zip(tcols, tr))
+                matches = []
+                for m in self.conn.execute(
+                        """SELECT round, slot, seed_a, seed_b, cand_a, cand_b,
+                                  winner_cand_id, match_id
+                           FROM tournament_matches WHERE tournament_id=?
+                           ORDER BY round, slot""", (t["tournament_id"],)):
+                    rnd, slot, sa, sb, ca, cb, wcid, mid = m
+
+                    def side(cid, seed):
+                        if cid is None:
+                            return {"cand_id": None, "seed": None,
+                                    "name": None, "fitness": None}
+                        row = self.conn.execute(
+                            "SELECT name, fitness FROM candidates WHERE cand_id=?",
+                            (cid,)).fetchone()
+                        return {"cand_id": cid, "seed": seed,
+                                "name": row[0] if row else None,
+                                "fitness": row[1] if row else None}
+
+                    done = failed = total = 0
+                    if mid is not None:
+                        done, failed, total = self.conn.execute(
+                            """SELECT COALESCE(SUM(state='done'),0),
+                                      COALESCE(SUM(state='failed'),0), COUNT(*)
+                               FROM match_games WHERE match_id=?""",
+                            (mid,)).fetchone()
+                    matches.append({"round": rnd, "slot": slot, "match_id": mid,
+                                    "winner_cand_id": wcid,
+                                    "a": side(ca, sa), "b": side(cb, sb),
+                                    "games_done": done, "games_failed": failed,
+                                    "games_total": total})
+                champ = None
+                if t["champion_cand_id"] is not None:
+                    crow = self.conn.execute(
+                        "SELECT name, fitness FROM candidates WHERE cand_id=?",
+                        (t["champion_cand_id"],)).fetchone()
+                    champ = {"cand_id": t["champion_cand_id"],
+                             "name": crow[0] if crow else None,
+                             "fitness": crow[1] if crow else None}
+                t["matches"] = matches
+                t["champion"] = champ
+                out.append(t)
+        return out
+
     def _resolve_match_deck(self, ref, side: str) -> tuple[str, dict]:
         """One side of a match from any of the three reference forms:
         {"upload_id": n} | {"epoch_id": n, "candidate": name} |
@@ -2739,7 +2999,8 @@ class C2State:
         raise C2Error(f"{side} must be one of: {{upload_id}} | "
                       "{{epoch_id, candidate}} | {{name, cards}}")
 
-    def create_match(self, key_id: int | None, deck_a_ref, deck_b_ref, games) -> dict:
+    def create_match(self, key_id: int | None, deck_a_ref, deck_b_ref, games,
+                     kind: str = "user", agent: str | None = None) -> dict:
         """Queue an on-demand deck-vs-deck series (1..MAX_MATCH_GAMES games).
 
         Games land in match_games with the same lease/result vocabulary the
@@ -2751,6 +3012,7 @@ class C2State:
             raise C2Error(f"games must be an integer 1..{MAX_MATCH_GAMES}")
         name_a, cards_a = self._resolve_match_deck(deck_a_ref, "deck_a")
         name_b, cards_b = self._resolve_match_deck(deck_b_ref, "deck_b")
+        agent = agent or MATCH_AGENT
         deck_a = {"name": name_a, "cards": cards_a}
         deck_b = {"name": name_b, "cards": cards_b}
         with self._lock:
@@ -2769,10 +3031,10 @@ class C2State:
             cur = self.conn.execute(
                 """INSERT INTO user_matches(key_id, deck_a_name, deck_a_json,
                       deck_b_name, deck_b_json, games, agent, max_turns,
-                      timeout_sec, created_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                      timeout_sec, kind, created_at)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
                 (key_id, name_a, json.dumps(deck_a), name_b, json.dumps(deck_b),
-                 games, MATCH_AGENT, MATCH_MAX_TURNS, MATCH_TIMEOUT_SEC, now),
+                 games, agent, MATCH_MAX_TURNS, MATCH_TIMEOUT_SEC, kind, now),
             )
             match_id = cur.lastrowid
             for i in range(games):
@@ -2786,14 +3048,14 @@ class C2State:
                     (f"m{match_id}-g{i}", match_id, i, name_a, name_b,
                      pool_seed_for(match_id, 0, i),
                      json.dumps(seat_a), json.dumps(seat_b),
-                     MATCH_AGENT, MATCH_MAX_TURNS, MATCH_TIMEOUT_SEC, now),
+                     agent, MATCH_MAX_TURNS, MATCH_TIMEOUT_SEC, now),
                 )
             self.conn.commit()
         return self.match_detail(match_id)
 
     _MATCH_COLS = ("match_id, key_id, deck_a_name, deck_a_json, deck_b_name,"
                    " deck_b_json, games, agent, max_turns, timeout_sec,"
-                   " cancelled_at, created_at")
+                   " cancelled_at, kind, created_at")
 
     def _match_status(self, m: dict) -> str:
         if m["cancelled_at"]:
@@ -2814,6 +3076,7 @@ class C2State:
                FROM user_matches m
                LEFT JOIN match_games g ON g.match_id = m.match_id
                LEFT JOIN api_keys k ON k.key_id = m.key_id
+               WHERE m.kind = 'user'
                GROUP BY m.match_id ORDER BY m.match_id DESC LIMIT 200""").fetchall()
         # COALESCE keeps a fully-cancelled match (all games deleted) at zeros
         # instead of NULL sums.

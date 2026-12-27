@@ -332,6 +332,13 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(lambda:
                           self._send(200, {"evaluations": self.state.evaluations()}))
             return
+        if path == "/admin/api/tournaments":
+            qs = self.path.split("?", 1)[1] if "?" in self.path else ""
+            vals = parse_qs(qs).get("epoch", [])
+            eid = int(vals[0]) if vals and vals[0].isdigit() else None
+            self._guarded(lambda e=eid:
+                          self._send(200, {"tournaments": self.state.tournaments(e)}))
+            return
         if path.startswith("/admin/api/epoch/"):
             ident = path.rsplit("/", 1)[1]
             if ident.isdigit():
@@ -394,6 +401,8 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(self._handle_create_epoch, admin=True)
         elif path == "/admin/api/evaluate_deck":
             self._guarded(self._handle_evaluate_deck, admin=True)
+        elif path == "/admin/api/tournaments":
+            self._guarded(self._handle_create_tournament, admin=True)
         elif path.startswith("/api/epochs/") and path.endswith("/stop"):
             self._guarded(self._handle_stop_epoch, admin=True)
         elif path == "/admin/api/keys":
@@ -521,6 +530,15 @@ class Handler(BaseHTTPRequestHandler):
         result = self.state.create_eval(
             name, cards, ref_epoch_id, body.get("games_per_matchup", 8), deck_id)
         self._send(200, {"eval": result})
+
+    def _handle_create_tournament(self):
+        body = self._read_json()
+        epoch_id = body.get("epoch_id")
+        if isinstance(epoch_id, bool) or not isinstance(epoch_id, int):
+            raise C2Error("epoch_id must be an integer")
+        result = self.state.create_tournament(
+            epoch_id, body.get("size", 16), body.get("games_per_match", 6))
+        self._send(200, {"tournament": result})
 
     def _handle_create_epoch(self):
         body = self._read_json()

@@ -1287,6 +1287,72 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         self.assertEqual(status, 400)
         self._post(f"/api/epochs/{ref_id}/stop")
 
+    def _drain_matches(self, client, capacity=64):
+        """Lease and submit every pending match-lane game (seat 0 wins)."""
+        while True:
+            units = self.state.assign_work(client, capacity)
+            if not units:
+                return
+            for u in units:
+                if u["epoch_id"] is not None:
+                    continue  # epoch unit, not a match game
+                self.state.submit_result(u["game_id"], client, fake_row(u, 0))
+
+    def test_tournament_bracket_flow(self):
+        """Tournament: fitness-seeded bracket, match-lane series, automatic
+        advancement, champion crown — and no pollution of the user-match list."""
+        status, body = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "population": 8, "games_per_matchup": 2, "max_generations": 2,
+            "elites": 1, "name": "tour-epoch"})
+        self.assertEqual(status, 200)
+        epoch_id = body["epoch_id"]
+        self._post("/api/register", {"client_id": "t-test", "capacity": 8,
+                                     "engine_commit": "t1"})
+        drain_epoch(self.state, client="t-test", winner=lambda c: c == "g0_c00")
+        ranked = self.state.conn.execute(
+            """SELECT cand_id, name FROM candidates
+               WHERE run_id = (SELECT run_id FROM epochs WHERE epoch_id=?)
+                 AND fitness IS NOT NULL
+               ORDER BY fitness DESC, cand_id ASC""", (epoch_id,)).fetchall()
+        self.assertGreaterEqual(len(ranked), 8)
+
+        t = self.state.create_tournament(epoch_id, size=8, games_per_match=2)
+        self.assertEqual(t["status"], "running")
+        r1 = [m for m in t["matches"] if m["round"] == 1]
+        self.assertEqual(len(r1), 4)
+        # Standard seed order [1,8,4,5,2,7,3,6] -> pairs (1,8),(4,5),(2,7),(3,6)
+        self.assertEqual([(m["a"]["seed"], m["b"]["seed"]) for m in r1],
+                         [(1, 8), (4, 5), (2, 7), (3, 6)])
+        self.assertEqual([(m["a"]["cand_id"], m["b"]["cand_id"]) for m in r1],
+                         [(ranked[s - 1][0], ranked[k - 1][0])
+                          for s, k in ((1, 8), (4, 5), (2, 7), (3, 6))])
+        # Tournament series stay out of the user-match list.
+        self.assertTrue(all(m["kind"] != "tournament"
+                            for m in self.state.list_matches()))
+
+        # Two-game series where seat 0 always wins end 1-1, so the better
+        # seed advances every round — the #1 seed must win the whole bracket.
+        self._drain_matches("t-test")
+        self._drain_matches("t-test")
+        t = self.state.tournaments(epoch_id)[0]
+        self.assertEqual(t["status"], "complete")
+        self.assertEqual(t["champion_cand_id"], ranked[0][0])
+        self.assertEqual(t["champion"]["name"], ranked[0][1])
+        # 8 -> 4 -> 2 -> 1: seven series, every one with a winner.
+        self.assertEqual(len(t["matches"]), 7)
+        self.assertTrue(all(m["winner_cand_id"] is not None for m in t["matches"]))
+        self.assertEqual([m["round"] for m in t["matches"]],
+                         [1, 1, 1, 1, 2, 2, 3])
+
+        # Validation.
+        with self.assertRaises(C2Error):
+            self.state.create_tournament(epoch_id, size=5)
+        with self.assertRaises(C2Error):
+            self.state.create_tournament(epoch_id, size=32)  # only 8 ranked
+        with self.assertRaises(C2Error):
+            self.state.create_tournament(99999)
+
 
 class TestNewPipeline(CoreFixture):
     """The PLAN.md pipeline through the C2: MESB archive, ε-lexicase breeding,

@@ -214,6 +214,15 @@
   @media (max-width: 768px) { .cmpgrid { grid-template-columns: 1fr; } }
   .cmpmiss { background: rgba(240, 98, 146, 0.16); border-radius: 3px; }
   .cmpdiff { background: rgba(255, 183, 77, 0.14); border-radius: 3px; }
+  .bracket { display: flex; gap: 16px; overflow-x: auto; padding-bottom: 6px; }
+  .bround { display: flex; flex-direction: column; justify-content: space-around;
+            gap: 12px; min-width: 215px; }
+  .bmatch { border: 1px solid var(--border); border-radius: 6px; padding: 6px 8px;
+            background: #161b22; }
+  .brow { display: flex; gap: 6px; align-items: baseline; font-size: 12.5px;
+          margin: 2px 0; }
+  .bwin { color: var(--green); }
+  .blose { color: var(--muted); }
   .dimg { width: 21px; height: 29px; object-fit: cover; border-radius: 2px;
           border: 1px solid var(--border); background: #21262d; flex: none; }
   /* loading feedback */
@@ -931,6 +940,8 @@ async function refreshOverview() {
     else if (VIEW.kind === "keys" && !RENAMING) loadKeys();
     else if (VIEW.kind === "leaderboard") loadLeaderboard();
     else if (VIEW.kind === "evaluate") refreshEvaluateTable();
+    else if (VIEW.kind === "tournaments") refreshTournaments();
+    else if (VIEW.kind === "tournament") refreshTournament(false);
   } catch (e) { $("statusdot").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
   finally { REFRESH_BUSY = false; }
 }
@@ -1455,6 +1466,7 @@ async function openEpoch(id, keepDrawer) {
       <div class="card">
         <h3>Epoch #${d.epoch_id} — ${esc(d.name || "")}
           <span class="badge ${d.status}">${d.status}</span>
+          <button style="float:right" onclick="location.hash='#tournaments/${d.epoch_id}'" title="single-elimination tournament over the top decks">Tournament ▸</button>
           <button style="float:right" onclick="location.hash='#compare/${d.epoch_id}'" title="compare two decks of this epoch">Compare ▸</button>
           <button style="float:right" onclick="openLineage(${d.run_id}, '${esc(d.name || "")}')">View lineage ▸</button>
         </h3>
@@ -3403,6 +3415,155 @@ function stopAuto() { if (AUTO_TIMER) clearInterval(AUTO_TIMER); }
 // route), #game/<gameId>, #keys, #leaderboard. View functions sync the hash;
 // a debounced hashchange handler applies it, so browser back/forward traverse
 // panel views and shared links land on the right view after login.
+// ---------- tournaments (single-elimination brackets) ----------
+async function openTournaments(epochId) {
+  const gen = ++NAV_GEN;
+  syncHash(`#tournaments/${epochId}`);
+  VIEW = { kind: "tournaments", epochId };
+  renderSidebar();
+  closeDrawer();
+  $("main").innerHTML = loadingCard(`tournaments \u00b7 epoch #${epochId}`);
+  try {
+    const d = await api(`/admin/api/tournaments?epoch=${epochId}`);
+    if (gen !== NAV_GEN) return;
+    $("main").innerHTML = `
+      <div class="card">
+        <h3>Tournaments \u2014 epoch #${epochId}
+          <button style="float:right" onclick="location.hash='#epoch/${epochId}'">\u25c2 Back to epoch</button></h3>
+        <div class="muted" style="font-size:12.5px;margin-bottom:8px">
+          Single elimination over the epoch's top decks (fitness-seeded; series
+          ties go to the better seed). Each matchup is a normal deck-vs-deck
+          series played on the worker fleet.</div>
+        <div style="display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap">
+          <label>size<br><select id="trsize"><option>8</option><option selected>16</option><option>32</option></select></label>
+          <label>games / matchup<br><input type="number" id="trgames" value="6" min="1" max="100" style="width:70px"></label>
+          <button class="primary" onclick="submitTournament(${epochId})">Create tournament \u25b8</button>
+        </div>
+        <div id="trmsg" style="margin-top:8px"></div>
+      </div>
+      <div id="tlist">${tournamentsListHtml(d.tournaments || [])}</div>`;
+  } catch (e) {
+    if (gen === NAV_GEN) $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`;
+  }
+}
+
+// The 5s auto-refresh patches only the bracket list; the create form is
+// never stomped.
+async function refreshTournaments() {
+  if (!VIEW || VIEW.kind !== "tournaments" || !$("tlist")) return;
+  try {
+    const d = await api(`/admin/api/tournaments?epoch=${VIEW.epochId}`);
+    if (!VIEW || VIEW.kind !== "tournaments") return;
+    const cur = $("tlist");
+    if (cur) cur.innerHTML = tournamentsListHtml(d.tournaments || []);
+  } catch (e) { /* keep the last list */ }
+}
+
+async function submitTournament(epochId) {
+  const size = +$("trsize").value, games = +$("trgames").value || 6;
+  $("trmsg").innerHTML = `<span class="muted">creating\u2026</span>`;
+  try {
+    const r = await keysFetch("/admin/api/tournaments",
+                              { epoch_id: epochId, size, games_per_match: games });
+    $("trmsg").innerHTML = `<span class="win">Tournament #${r.tournament.tournament_id} created \u2014 `
+      + `<a href="#tournament/${r.tournament.tournament_id}">open bracket \u25b8</a></span>`;
+    refreshTournaments();
+  } catch (e) {
+    $("trmsg").innerHTML = `<span class="err">${esc(e.message)}</span>`;
+  }
+}
+
+async function openTournament(id) {
+  const gen = ++NAV_GEN;
+  syncHash(`#tournament/${id}`);
+  VIEW = { kind: "tournament", id };
+  renderSidebar();
+  closeDrawer();
+  $("main").innerHTML = loadingCard(`tournament #${id}`);
+  await refreshTournament(true);
+}
+
+async function refreshTournament(first) {
+  if (!VIEW || VIEW.kind !== "tournament") return;
+  try {
+    const d = await api("/admin/api/tournaments");
+    if (!VIEW || VIEW.kind !== "tournament") return;
+    const t = (d.tournaments || []).find((x) => x.tournament_id === VIEW.id);
+    if (!t) {
+      if (first) $("main").innerHTML = `<div class="card err">no such tournament</div>`;
+      return;
+    }
+    if (first) {
+      $("main").innerHTML = `
+        <div class="card">
+          <h3>Tournament #${t.tournament_id} \u2014 epoch #${t.epoch_id}
+            <span class="badge ${t.status}">${t.status}</span>
+            <button style="float:right" onclick="location.hash='#tournaments/${t.epoch_id}'">\u25c2 All tournaments</button></h3>
+          <div class="muted" style="font-size:12.5px">size ${t.size} \u00b7 ${t.games_per_match} games/matchup \u00b7 created ${esc((t.created_at || "").replace("T", " ").slice(0, 16))}</div>
+        </div>
+        <div id="tbody">${bracketHtml(t)}</div>`;
+    } else {
+      const el = $("tbody");
+      if (el) el.innerHTML = bracketHtml(t);
+    }
+  } catch (e) { /* keep the last bracket */ }
+}
+
+function tournamentsListHtml(list) {
+  if (!list.length) {
+    return `<div class="card muted">No tournaments yet for this epoch.</div>`;
+  }
+  return list.map((t) => `
+    <div class="card">
+      <h3>Tournament #${t.tournament_id}
+        <span class="badge ${t.status}">${t.status}</span>
+        <span class="muted" style="font-weight:normal;font-size:12px">size ${t.size} \u00b7 ${t.games_per_match} games/matchup \u00b7 ${esc((t.created_at || "").replace("T", " ").slice(0, 16))}</span>
+        <a style="float:right" href="#tournament/${t.tournament_id}">open \u25b8</a></h3>
+      ${bracketHtml(t)}
+    </div>`).join("");
+}
+
+function bracketHtml(t) {
+  const totalRounds = Math.log2(t.size);
+  const roundName = (r) =>
+    r === totalRounds ? "Final"
+      : r === totalRounds - 1 ? "Semifinal"
+      : `Round of ${t.size >> (r - 1)}`;
+  const byRound = {};
+  for (const m of t.matches) (byRound[m.round] = byRound[m.round] || []).push(m);
+  const side = (m, k) => {
+    const sd = m[k];
+    if (sd.cand_id == null) {
+      return `<div class="brow blose">\u2014 <span class="muted">TBD</span></div>`;
+    }
+    const win = m.winner_cand_id != null && m.winner_cand_id === sd.cand_id;
+    const lose = m.winner_cand_id != null && !win;
+    return `<div class="brow ${win ? "bwin" : lose ? "blose" : ""}">
+      <span class="muted">#${sd.seed}</span>
+      <span class="chip static clickable" onclick="openCandidate(${sd.cand_id})" title="open candidate">${esc(sd.name || "?")}</span>
+      <b style="color:${fitColor(sd.fitness)}">${fitText(sd.fitness)}</b>${win ? " \u25b8" : ""}</div>`;
+  };
+  const box = (m) => {
+    const prog = m.match_id != null
+      ? `<span class="muted" style="font-size:11px">${m.games_done}/${m.games_total}${m.games_failed ? ` (\u2717${m.games_failed})` : ""} \u00b7 <a href="#match/${m.match_id}" title="open the series">series \u25b8</a></span>`
+      : `<span class="muted" style="font-size:11px">not started</span>`;
+    return `<div class="bmatch">${side(m, "a")}${side(m, "b")}
+      <div style="margin-top:3px">${prog}</div></div>`;
+  };
+  let cols = "";
+  for (let r = 1; r <= totalRounds; r++) {
+    const ms = (byRound[r] || []).slice().sort((a, b) => a.slot - b.slot);
+    cols += `<div class="bround"><div class="muted" style="font-size:12px;text-align:center">${roundName(r)}</div>
+      ${ms.map(box).join("")}</div>`;
+  }
+  const champ = t.champion
+    ? `<div style="margin-top:10px">\ud83c\udf6f Champion:
+        <span class="chip static clickable" onclick="openCandidate(${t.champion.cand_id})">${esc(t.champion.name)}</span>
+        <b style="color:${fitColor(t.champion.fitness)}">${fitText(t.champion.fitness)}</b></div>`
+    : "";
+  return `<div class="bracket">${cols}</div>${champ}`;
+}
+
 // ---------- evaluate my deck ----------
 async function openEvaluate() {
   const gen = ++NAV_GEN;
@@ -3693,7 +3854,7 @@ function usageTrendSvg(t) {
 }
 
 const ROUTE_RE =
-  /^#(overview|matches|match\/\d+|keys|leaderboard|favorites|epoch\/\d+|lineage\/\d+|candidate\/\d+(\/full)?|game\/[A-Za-z0-9._-]+|compare\/\d+(\/\d+)?(\/\d+)?|evaluate)$/;
+  /^#(overview|matches|match\/\d+|keys|leaderboard|favorites|epoch\/\d+|lineage\/\d+|candidate\/\d+(\/full)?|game\/[A-Za-z0-9._-]+|compare\/\d+(\/\d+)?(\/\d+)?|evaluate|tournaments\/\d+|tournament\/\d+)$/;
 
 function routeOfVIEW(v) {
   if (!v) return "#overview";
@@ -3708,6 +3869,8 @@ function routeOfVIEW(v) {
     case "favorites": return "#favorites";
     case "compare": return `#compare/${v.id}${v.a ? "/" + v.a : ""}${v.b ? "/" + v.b : ""}`;
     case "evaluate": return "#evaluate";
+    case "tournaments": return `#tournaments/${v.epochId}`;
+    case "tournament": return `#tournament/${v.id}`;
     default: return "#overview";
   }
 }
@@ -3762,6 +3925,8 @@ function applyRoute(hash) {
     else if (name === "favorites") openFavorites();
     else if (name === "compare") openCompare(+arg, parts[2] ? +parts[2] : 0, parts[3] ? +parts[3] : 0);
     else if (name === "evaluate") openEvaluate();
+    else if (name === "tournaments") openTournaments(+arg);
+    else if (name === "tournament") openTournament(+arg);
   } finally { ROUTE_SUPPRESS = false; }
 }
 
