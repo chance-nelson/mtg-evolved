@@ -8,6 +8,25 @@ any number of clients, collects results, breeds the next generation, and tracks
 everything — lineages, fitness, champions — in one SQLite database with a web
 admin panel.
 
+## Quick start
+
+Contribute compute: any machine with Docker can join the fleet as a game
+worker. The image is prebuilt (engine baked in) — pull it and point it at a
+C2 server. You need an API key (`c2k_…`): ask the operator, or create one in
+the panel under *API keys*.
+
+```bash
+docker pull ghcr.io/chance-nelson/mtg-worker:latest
+docker run -d --name mtg-worker \
+    -e C2_URL=https://mtg-evolved.chancen.xyz \
+    -e C2_TOKEN=YOUR_API_KEY \
+    -v mtg-worker-work:/work \
+    ghcr.io/chance-nelson/mtg-worker:latest
+```
+
+Building and running the whole stack from source instead:
+[Full stack](#full-stack-build-from-source).
+
 The project grew in three layers:
 
 1. **Card representation** — every card becomes a 1056-d float32 vector
@@ -29,7 +48,7 @@ The project grew in three layers:
   as patches in `engine-patches/`.
 - Full test suites pass: GA driver + tracking DB, and the distributed core /
   server / client / admin panel — 53 tests, runnable bare-metal or inside the
-  C2 image (see Quick start).
+  C2 image (see Full stack).
 - A 1536-game, four-way breeding-strategy comparison ran on a 24-core machine;
   results and analysis in `docs/experiments.md`.
 
@@ -79,7 +98,7 @@ edge-list pipeline, the Forge simulation half, deck ingestion, and the
 367-card audit tooling — are archived in `mtg-bot/_archive/` (see
 § Data assets).
 
-## Quick start
+## Full stack (build from source)
 
 Docker is the supported way to build and run the stack: one compose file
 builds the C2 server image and the game-worker image, then starts them.
