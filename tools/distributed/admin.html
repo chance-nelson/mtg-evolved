@@ -223,6 +223,7 @@
           margin: 2px 0; }
   .bwin { color: var(--green); }
   .blose { color: var(--muted); }
+  button.danger { border-color: var(--red); color: var(--red); }
   .dimg { width: 21px; height: 29px; object-fit: cover; border-radius: 2px;
           border: 1px solid var(--border); background: #21262d; flex: none; }
   /* loading feedback */
@@ -1467,6 +1468,9 @@ async function openEpoch(id, keepDrawer) {
       <div class="card">
         <h3>Epoch #${d.epoch_id} — ${esc(d.name || "")}
           <span class="badge ${d.status}">${d.status}</span>
+          ${d.status === "running"
+            ? `<button class="danger" style="float:right" onclick="stopEpoch(${d.epoch_id})" title="stop this epoch (final — it cannot be resumed)">Stop</button>`
+            : `<button class="danger" style="float:right" onclick="deleteEpoch(${d.epoch_id}, '${esc(d.name || "")}')" title="delete this epoch and all of its data">Delete</button>`}
           <button style="float:right" onclick="location.hash='#holdout/${d.epoch_id}'" title="generalization eval: top decks vs non-pool decks">Generalization ▸</button>
           <button style="float:right" onclick="location.hash='#tournaments/${d.epoch_id}'" title="single-elimination tournament over the top decks">Tournament ▸</button>
           <button style="float:right" onclick="location.hash='#compare/${d.epoch_id}'" title="compare two decks of this epoch">Compare ▸</button>
@@ -1560,6 +1564,28 @@ async function openEpoch(id, keepDrawer) {
   } catch (e) {
     if (gen === NAV_GEN) $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`;
   }
+}
+
+// Epoch lifecycle from the panel: stop is final, delete is permanent.
+// Delete confirms against a live preview of the row counts it will remove.
+async function stopEpoch(id) {
+  if (!confirm(`Stop epoch #${id}? Stopping is final — the epoch cannot be resumed.`)) return;
+  try {
+    await keysFetch(`/api/epochs/${id}/stop`, {});
+  } catch (e) { alert("stop failed: " + e.message); }
+}
+
+async function deleteEpoch(id, name) {
+  try {
+    const p = await api(`/admin/api/epochs/${id}/delete?preview=1`);
+    const c = p.counts || {};
+    const summary = Object.entries(c)
+      .filter(([, v]) => v)
+      .map(([k, v]) => `${k}=${v}`).join(", ") || "nothing";
+    if (!confirm(`Delete epoch #${id} "${name}"?\n\nRemoves permanently: ${summary}\n\nThis cannot be undone.`)) return;
+    await keysFetch(`/admin/api/epochs/${id}/delete`, {});
+    location.hash = "#overview";
+  } catch (e) { alert("delete failed: " + e.message); }
 }
 
 // Stable identity for a <details> block across re-renders (its summary text).

@@ -4,6 +4,9 @@
 One-off maintenance tool (first use: 2026-12-28 — epochs 5-8 and 10-14).
 Removes, in FK-safe order, every row owned by the named epochs:
 
+    deck_evals                                          (by ref/eval epoch)
+    holdout_runs, tournament_matches, tournaments       (by epoch id)
+    match_games, user_matches                           (series of the above)
     work_units, generation_funnel, archive_members,
     gauntlet_state                                      (by epoch_id)
     cards, candidate_notes, champion_events, games,
@@ -11,7 +14,7 @@ Removes, in FK-safe order, every row owned by the named epochs:
     generations, epochs, runs                           (by run/epoch id)
     spec_* meta keys naming a purged epoch              (by key)
 
-Guards:
+Guards raise ValueError (the CLI turns them into SystemExit):
   * refuses to touch an epoch whose status is 'running';
   * refuses when a target epoch shares a run_id with a kept epoch;
   * writes a sqlite backup of the DB first (unless --no-backup);
@@ -43,17 +46,17 @@ def _target_runs(conn: sqlite3.Connection, epoch_ids: list[int]) -> list[int]:
     found = {r[0] for r in rows}
     missing = sorted(set(epoch_ids) - found)
     if missing:
-        raise SystemExit(f"no such epochs: {missing}")
+        raise ValueError(f"no such epochs: {missing}")
     running = [(r[0], r[2]) for r in rows if r[3] == "running"]
     if running:
-        raise SystemExit(f"refusing to purge running epochs: {running}")
+        raise ValueError(f"refusing to purge running epochs: {running}")
     run_ids = [r[1] for r in rows]
     rq = ",".join("?" * len(run_ids))
     shared = conn.execute(
         f"SELECT epoch_id, run_id FROM epochs WHERE run_id IN ({rq}) "
         f"AND epoch_id NOT IN ({q})", run_ids + epoch_ids).fetchall()
     if shared:
-        raise SystemExit(f"run shared with a kept epoch: {shared}")
+        raise ValueError(f"run shared with a kept epoch: {shared}")
     return run_ids
 
 
@@ -72,6 +75,10 @@ def _doomed_meta_keys(conn: sqlite3.Connection, epoch_ids: set[int]) -> list[str
 def purge(conn: sqlite3.Connection, epoch_ids: list[int], *,
           backup: str | None = None, dry_run: bool = False,
           log=print) -> dict[str, int]:
+    """Delete the named epochs and everything they own. Raises ValueError on
+    a guard violation. Callers sharing a live connection (the C2 server) must
+    serialise around this call — the transaction control here assumes
+    exclusive access to `conn`."""
     epoch_ids = list(dict.fromkeys(epoch_ids))  # dedupe, keep order
     epoch_set = set(epoch_ids)
     run_ids = _target_runs(conn, epoch_ids)
@@ -79,7 +86,28 @@ def purge(conn: sqlite3.Connection, epoch_ids: list[int], *,
 
     eq = ",".join("?" * len(epoch_ids))
     rq = ",".join("?" * len(run_ids))
+    # Match-lane series belonging to this epoch's tournaments / holdout runs.
+    # holdout_runs and tournament_matches reference match_id, so collect the
+    # doomed match ids BEFORE those rows are deleted.
+    doomed_match_ids = [r[0] for r in conn.execute(
+        f"""SELECT match_id FROM holdout_runs WHERE epoch_id IN ({eq})
+            UNION
+            SELECT tm.match_id FROM tournament_matches tm
+              JOIN tournaments t ON t.tournament_id = tm.tournament_id
+            WHERE t.epoch_id IN ({eq}) AND tm.match_id IS NOT NULL""",
+        epoch_ids * 2)]
+    mq = ",".join("?" * len(doomed_match_ids)) if doomed_match_ids else "NULL"
     steps = [
+        # feature rows that reference epochs (or their match-lane series)
+        ("deck_evals",
+         f"eval_epoch_id IN ({eq}) OR ref_epoch_id IN ({eq})", epoch_ids * 2),
+        ("holdout_runs", f"epoch_id IN ({eq})", epoch_ids),
+        ("tournament_matches",
+         f"tournament_id IN (SELECT tournament_id FROM tournaments"
+         f" WHERE epoch_id IN ({eq}))", epoch_ids),
+        ("tournaments", f"epoch_id IN ({eq})", epoch_ids),
+        ("match_games", f"match_id IN ({mq})", doomed_match_ids),
+        ("user_matches", f"match_id IN ({mq})", doomed_match_ids),
         # epoch-owned rows first (FK -> epochs)
         ("work_units", f"epoch_id IN ({eq})", epoch_ids),
         ("generation_funnel", f"epoch_id IN ({eq})", epoch_ids),
@@ -125,19 +153,25 @@ def purge(conn: sqlite3.Connection, epoch_ids: list[int], *,
             dest.close()
         log(f"backup written: {backup}")
 
-    conn.isolation_level = None  # manual transaction control
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("BEGIN")
+    # Manual transaction control; restore the caller's isolation level so a
+    # live shared connection (the C2 server) keeps its normal behaviour.
+    prev_iso = conn.isolation_level
+    conn.isolation_level = None
     try:
-        for table, where, args in steps:
-            conn.execute(f"DELETE FROM {table} WHERE {where}", args)
-        if doomed_keys:
-            conn.executemany("DELETE FROM meta WHERE key=?",
-                             [(k,) for k in doomed_keys])
-        conn.execute("COMMIT")
-    except BaseException:
-        conn.execute("ROLLBACK")
-        raise
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("BEGIN")
+        try:
+            for table, where, args in steps:
+                conn.execute(f"DELETE FROM {table} WHERE {where}", args)
+            if doomed_keys:
+                conn.executemany("DELETE FROM meta WHERE key=?",
+                                 [(k,) for k in doomed_keys])
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.isolation_level = prev_iso
     log("purged epochs " + str(epoch_ids) + ": "
         + ", ".join(f"{t}={n}" for t, n in counts.items()))
     return counts
@@ -169,7 +203,10 @@ def main(argv: list[str] | None = None) -> int:
             db.name + ".pre-purge-" + time.strftime("%Y%m%dT%H%M%S")))
     conn = sqlite3.connect(str(db))
     try:
-        purge(conn, args.epochs, backup=backup, dry_run=args.dry_run)
+        try:
+            purge(conn, args.epochs, backup=backup, dry_run=args.dry_run)
+        except ValueError as exc:
+            raise SystemExit(str(exc))
     finally:
         conn.close()
     return 0

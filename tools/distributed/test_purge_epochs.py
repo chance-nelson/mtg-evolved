@@ -155,7 +155,7 @@ class PurgeEpochsTest(unittest.TestCase):
 
     def test_refuses_running_epoch(self):
         conn = self._conn()
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(ValueError):
             purge_epochs.purge(conn, [3], log=SILENT)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM epochs").fetchone()[0], 3)
         conn.close()
@@ -165,7 +165,7 @@ class PurgeEpochsTest(unittest.TestCase):
         # Point the kept epoch (2) at the target's run (1): refuse.
         conn.execute("UPDATE epochs SET run_id=1 WHERE epoch_id=2")
         conn.commit()
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(ValueError):
             purge_epochs.purge(conn, [1], log=SILENT)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM epochs").fetchone()[0], 3)
         conn.close()
@@ -173,8 +173,78 @@ class PurgeEpochsTest(unittest.TestCase):
     def test_second_purge_is_safe_failure(self):
         conn = self._conn()
         purge_epochs.purge(conn, [1], log=SILENT)
-        with self.assertRaises(SystemExit):
+        with self.assertRaises(ValueError):
             purge_epochs.purge(conn, [1], log=SILENT)
+        conn.close()
+
+    def test_purge_cleans_feature_rows(self):
+        """Tournament/holdout/deck-eval rows referencing the target epoch go
+        with it (including their match-lane series); unrelated user matches
+        survive."""
+        conn = self._conn()
+        # a tournament on epoch 1 with one series (user_match 1 + game)
+        conn.execute(
+            "INSERT INTO tournaments(tournament_id, epoch_id, size,"
+            " games_per_match, status, created_at)"
+            " VALUES(1, 1, 4, 2, 'running', '2026-12-01T00:00:00Z')")
+        conn.execute(
+            "INSERT INTO user_matches(match_id, deck_a_name, deck_a_json,"
+            " deck_b_name, deck_b_json, games, agent, max_turns, timeout_sec,"
+            " kind, created_at)"
+            " VALUES(1, 'a', '{}', 'b', '{}', 2, 'a', 50, 600, 'tournament',"
+            " '2026-12-01T00:00:00Z')")
+        conn.execute(
+            "INSERT INTO tournament_matches(tournament_id, round, slot, seed_a,"
+            " seed_b, cand_a, cand_b, match_id)"
+            " VALUES(1, 1, 0, 1, 2, 1, 2, 1)")
+        conn.execute(
+            "INSERT INTO match_games(game_id, match_id, game_index, candidate,"
+            " opp_name, seed, deck_a_json, deck_b_json, agent, max_turns,"
+            " timeout_sec, created_at)"
+            " VALUES('m1-g0', 1, 0, 'a', 'b', 7, '{}', '{}', 'a', 50, 600,"
+            " '2026-12-01T00:00:00Z')")
+        # a holdout run on epoch 1 with its own series (user_match 2)
+        conn.execute(
+            "INSERT INTO holdout_runs(run_row_id, epoch_id, cand_id,"
+            " holdout_name, match_id, games, created_at)"
+            " VALUES(1, 1, 1, 'H', 2, 2, '2026-12-01T00:00:00Z')")
+        conn.execute(
+            "INSERT INTO user_matches(match_id, deck_a_name, deck_a_json,"
+            " deck_b_name, deck_b_json, games, agent, max_turns, timeout_sec,"
+            " kind, created_at)"
+            " VALUES(2, 'a', '{}', 'H', '{}', 2, 'a', 50, 600, 'holdout',"
+            " '2026-12-01T00:00:00Z')")
+        conn.execute(
+            "INSERT INTO match_games(game_id, match_id, game_index, candidate,"
+            " opp_name, seed, deck_a_json, deck_b_json, agent, max_turns,"
+            " timeout_sec, created_at)"
+            " VALUES('m2-g0', 2, 0, 'a', 'H', 7, '{}', '{}', 'a', 50, 600,"
+            " '2026-12-01T00:00:00Z')")
+        # a deck eval pointing at epoch 1 (as reference)
+        conn.execute(
+            "INSERT INTO deck_evals(eval_id, deck_name, ref_epoch_id,"
+            " eval_epoch_id, games_per_matchup, created_at)"
+            " VALUES(1, 'd', 1, 2, 4, '2026-12-01T00:00:00Z')")
+        # an unrelated user match that must survive
+        conn.execute(
+            "INSERT INTO user_matches(match_id, deck_a_name, deck_a_json,"
+            " deck_b_name, deck_b_json, games, agent, max_turns, timeout_sec,"
+            " kind, created_at)"
+            " VALUES(3, 'x', '{}', 'y', '{}', 2, 'a', 50, 600, 'user',"
+            " '2026-12-01T00:00:00Z')")
+        conn.commit()
+
+        counts = purge_epochs.purge(conn, [1], log=SILENT)
+        for table in ("deck_evals", "holdout_runs", "tournament_matches",
+                      "tournaments"):
+            self.assertEqual(conn.execute(
+                f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0, table)
+        self.assertEqual([r[0] for r in conn.execute(
+            "SELECT match_id FROM match_games")], [])
+        self.assertEqual([r[0] for r in conn.execute(
+            "SELECT match_id FROM user_matches")], [3])
+        # the dry-run count of user_matches must have included the two series
+        self.assertGreaterEqual(counts.get("user_matches", 0), 2)
         conn.close()
 
 

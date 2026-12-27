@@ -1404,6 +1404,68 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         with self.assertRaises(C2Error):
             self.state.create_holdout(99999)
 
+    def test_delete_epoch_flow(self):
+        """Admin epoch deletion: preview counts, FK-safe delete, stream +
+        run-dir cleanup, and the running-epoch refusal."""
+        status, body = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "population": 3, "games_per_matchup": 2, "max_generations": 1,
+            "elites": 1, "name": "delete-me"})
+        self.assertEqual(status, 200)
+        aid = body["epoch_id"]
+        self._post("/api/register", {"client_id": "d-test", "capacity": 2,
+                                     "engine_commit": "d1"})
+        drain_epoch(self.state, client="d-test", winner=lambda c: c == "g0_c00")
+        self._post(f"/api/epochs/{aid}/stop")
+        # Fake stream files for the epoch's units.
+        sdir = self.state.data_dir / "streams"
+        sdir.mkdir(parents=True, exist_ok=True)
+        gids = [r[0] for r in self.state.conn.execute(
+            "SELECT game_id FROM work_units WHERE epoch_id=?", (aid,))]
+        self.assertTrue(gids)
+        for gid in gids:
+            (sdir / f"{gid}.jsonl").write_text("{}\n")
+
+        # Preview: counts, writes nothing.
+        status, prev = self._get(f"/admin/api/epochs/{aid}/delete?preview=1")
+        self.assertEqual(status, 200)
+        self.assertTrue(prev["preview"])
+        self.assertEqual(prev["counts"]["epochs"], 1)
+        self.assertEqual(prev["counts"]["work_units"], len(gids))
+        self.assertIsNotNone(self.state.conn.execute(
+            "SELECT epoch_id FROM epochs WHERE epoch_id=?",
+            (aid,)).fetchone())
+
+        # Delete.
+        status, r = self._post(f"/admin/api/epochs/{aid}/delete", {})
+        self.assertEqual(status, 200)
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["streams_removed"], len(gids))
+        self.assertTrue(r["run_dir_removed"])
+        for gid in gids:
+            self.assertFalse((sdir / f"{gid}.jsonl").exists())
+        self.assertIsNone(self.state.conn.execute(
+            "SELECT epoch_id FROM epochs WHERE epoch_id=?",
+            (aid,)).fetchone())
+        self.assertIsNone(self.state.conn.execute(
+            "SELECT run_id FROM runs WHERE run_id=?",
+            (body["run_id"],)).fetchone())
+        self.assertEqual(self.state.conn.execute(
+            "SELECT COUNT(*) FROM work_units WHERE epoch_id=?",
+            (aid,)).fetchone()[0], 0)
+
+        # A running epoch is refused.
+        status, body2 = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "population": 3, "games_per_matchup": 2, "max_generations": 2,
+            "elites": 1, "name": "running-one"})
+        self.assertEqual(status, 200)
+        bid = body2["epoch_id"]
+        status, err = self._post(f"/admin/api/epochs/{bid}/delete", {})
+        self.assertEqual(status, 400)
+        self.assertIn("running", err["error"])
+        self._post(f"/api/epochs/{bid}/stop")
+
 
 class TestNewPipeline(CoreFixture):
     """The PLAN.md pipeline through the C2: MESB archive, ε-lexicase breeding,

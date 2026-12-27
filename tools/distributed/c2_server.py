@@ -82,6 +82,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -89,6 +90,7 @@ from pathlib import Path
 from urllib.parse import parse_qs
 
 import admin_api
+import purge_epochs
 from c2_core import C2Error, C2State, EpochConfig, parse_dck_text
 
 EPOCH_CONFIG_FIELDS = {
@@ -349,6 +351,10 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(lambda e=eid:
                           self._send(200, self.state.holdout_status(e)))
             return
+        if path.startswith("/admin/api/epochs/") and path.endswith("/delete"):
+            self._guarded(lambda: self._handle_delete_epoch(preview=True),
+                          admin=True)
+            return
         if path.startswith("/admin/api/epoch/"):
             ident = path.rsplit("/", 1)[1]
             if ident.isdigit():
@@ -417,6 +423,8 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(self._handle_create_holdout, admin=True)
         elif path.startswith("/api/epochs/") and path.endswith("/stop"):
             self._guarded(self._handle_stop_epoch, admin=True)
+        elif path.startswith("/admin/api/epochs/") and path.endswith("/delete"):
+            self._guarded(self._handle_delete_epoch, admin=True)
         elif path == "/admin/api/keys":
             self._guarded(self._handle_create_key, admin=True)
         elif path.startswith("/admin/api/keys/") and path.rsplit("/", 1)[1] in (
@@ -583,6 +591,59 @@ class Handler(BaseHTTPRequestHandler):
         epoch_id = int(self.path.split("/")[3])
         result = self.state.stop_epoch(epoch_id)
         self._send(200, result)
+
+    def _handle_delete_epoch(self, preview: bool = False):
+        """Delete one epoch and everything it owns; preview=True only counts.
+
+        Reuses purge_epochs.purge (FK-safe order; refuses running epochs and
+        runs shared with kept epochs). A real delete also removes the
+        epoch's stream files and its run directory, best effort."""
+        seg = self.path.split("?")[0].rstrip("/").split("/")
+        try:
+            epoch_id = int(seg[4])
+        except (ValueError, IndexError):
+            raise C2Error("bad epoch id", 404)
+        # Filesystem targets must be captured before the rows go away.
+        with self.state._lock:
+            run_row = self.state.conn.execute(
+                """SELECT r.run_dir FROM runs r
+                   JOIN epochs e ON e.run_id = r.run_id
+                   WHERE e.epoch_id=?""", (epoch_id,)).fetchone()
+            game_ids = [g[0] for g in self.state.conn.execute(
+                "SELECT game_id FROM work_units WHERE epoch_id=?",
+                (epoch_id,))]
+            try:
+                counts = purge_epochs.purge(self.state.conn, [epoch_id],
+                                            dry_run=preview,
+                                            log=lambda *a: None)
+            except ValueError as exc:
+                raise C2Error(str(exc))
+        if preview:
+            self._send(200, {"preview": True, "epoch_id": epoch_id,
+                             "counts": counts})
+            return
+        streams_removed = 0
+        streams_dir = self.state.data_dir / "streams"
+        if streams_dir.is_dir():
+            for gid in game_ids:
+                try:
+                    (streams_dir / f"{gid}.jsonl").unlink()
+                    streams_removed += 1
+                except OSError:
+                    pass
+        run_dir_removed = False
+        if run_row and run_row[0]:
+            rp = Path(run_row[0])
+            try:
+                if rp.is_dir() and rp.resolve().is_relative_to(
+                        self.state.data_dir.resolve()):
+                    shutil.rmtree(rp)
+                    run_dir_removed = True
+            except OSError:
+                pass
+        self._send(200, {"ok": True, "epoch_id": epoch_id, "counts": counts,
+                         "streams_removed": streams_removed,
+                         "run_dir_removed": run_dir_removed})
 
     def _handle_create_key(self):
         body = self._read_json()
