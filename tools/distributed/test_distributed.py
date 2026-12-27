@@ -1040,6 +1040,9 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         self.assertEqual(gen0["distinct"], 2)  # two distinct seed decks
         self.assertIsInstance(gen0["pairsim"], float)
         self.assertTrue(det["champions"])
+        # The champion track links every champion to its candidate.
+        for ch in det["champions"]:
+            self.assertIsInstance(ch["cand_id"], int)
         self.assertIsNotNone(det["run_info"])
         # Per-client work stats for this epoch.
         cs = next(c for c in det["client_stats"] if c["client_id"] == "admin-test")

@@ -1373,6 +1373,19 @@ function renderLeaderboard() {
 let EPOCH_CACHE_ID = null;
 let EPOCH_CACHE_JSON = null;
 
+// Champion-track chips: each champion deck opens its candidate when the
+// API carries a cand_id; a cand_id-less champion stays a plain chip.
+function championChipsHtml(champs) {
+  if (!champs || !champs.length) return `<div class="muted">No champion yet.</div>`;
+  return champs.map((c) => {
+    const inner = `gen ${c.gen}: ${esc(c.name)} —
+      <b style="color:${fitColor(c.fitness)}">${fitText(c.fitness)}</b>`;
+    return c.cand_id != null
+      ? `<span class="chip static clickable" onclick="openCandidate(${c.cand_id})" title="open candidate">${inner}</span>`
+      : `<span class="chip static" title="${esc(c.name)}">${inner}</span>`;
+  }).join("");
+}
+
 async function openEpoch(id, keepDrawer) {
   const gen = ++NAV_GEN;
   // A refresh re-render must not touch the URL: with the candidate drawer or
@@ -1445,10 +1458,7 @@ async function openEpoch(id, keepDrawer) {
       </div>
       <div class="card">
         <h3>Champion track</h3>
-        ${d.champions.length ? d.champions.map((c) =>
-          `<span class="chip static">gen ${c.gen}: ${esc(c.name)} —
-           <b style="color:${fitColor(c.fitness)}">${fitText(c.fitness)}</b></span>`).join("")
-          : `<div class="muted">No champion yet.</div>`}
+        ${championChipsHtml(d.champions)}
       </div>
       ${(d.archive && d.archive.size) ? `<div class="card">
         <h3>MESB archive <span class="muted" style="font-weight:normal">(${d.archive.size} incumbents · ${d.archive.grid_shape.join("×")} · X = mean turns → · Y = non-creature ratio ↑${archIs3d(d.archive) ? " · Z = color entropy" : ""})</span>${archIs3d(d.archive) ? ` <button id="arch3dbtn" style="float:right" onclick="toggleArch3d()" title="toggle a rotatable 3D scatter of all incumbents">${_arch3dOn ? "2D grid" : "3D view"}</button>` : ""}</h3>

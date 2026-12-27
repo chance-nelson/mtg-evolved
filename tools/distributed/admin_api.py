@@ -251,7 +251,8 @@ def epoch_detail(state, epoch_id: int) -> dict:
             cand_stats, game_counts = {}, {}
         pairsim = _gen_pairsim(state, gen_ids)
         champs = _rows(state.conn,
-                       "SELECT ce.gen_id, c.name, ce.fitness FROM champion_events ce "
+                       "SELECT ce.gen_id, ce.cand_id, c.name, ce.fitness "
+                       "FROM champion_events ce "
                        "JOIN candidates c ON c.cand_id=ce.cand_id "
                        "WHERE ce.run_id=? ORDER BY ce.gen_id", (e["run_id"],))
         work = _client_work_stats(state, " AND epoch_id=?", (epoch_id,))
@@ -370,7 +371,8 @@ def epoch_detail(state, epoch_id: int) -> dict:
         "generations": generations,
         "champions": [{"gen": next((g["idx"] for g in generations
                                     if g["gen_id"] == c["gen_id"]), -1),
-                       "name": c["name"], "fitness": c["fitness"]} for c in champs],
+                       "name": c["name"], "fitness": c["fitness"],
+                       "cand_id": c["cand_id"]} for c in champs],
         "client_stats": [{"client_id": cid, **stats}
                          for cid, stats in sorted(work.items())],
         "problem_units": problem,
