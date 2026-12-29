@@ -203,8 +203,20 @@ class GARunDB:
     """Write-side of the tracking database. One instance per run; commits per
     generation so a killed run keeps everything up to the last finished generation."""
 
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, conn: sqlite3.Connection | None = None):
         self.path = Path(path)
+        if conn is not None:
+            # Borrowed connection — the C2 server injects its single shared
+            # connection. The caller owns schema, commits and close(). Two
+            # connections to one WAL file deadlock when the borrower holds an
+            # open implicit write transaction: this side's DDL/INSERT waits on
+            # a lock only the same thread could release, and a transaction
+            # left open by a failed write turns every later write into an
+            # immediate SQLITE_BUSY upgrade conflict until process restart.
+            self.conn = conn
+            self._owns_conn = False
+            self.run_id: int | None = None
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.path, timeout=30)
         self.conn.execute("PRAGMA journal_mode=WAL")
@@ -215,8 +227,10 @@ class GARunDB:
             (SCHEMA_VERSION,),
         )
         # Commit immediately: an open write transaction here would block every
-        # other connection to this file (the distributed C2 server holds several).
+        # other connection to this file (the C2 server runs on one shared
+        # connection; CLI tools keep one per process).
         self.conn.commit()
+        self._owns_conn = True
         self.run_id: int | None = None
 
     # -- run lifecycle -------------------------------------------------------
@@ -276,7 +290,8 @@ class GARunDB:
         self.run_id = run_id
 
     def close(self) -> None:
-        self.conn.close()
+        if getattr(self, "_owns_conn", True):
+            self.conn.close()
 
     # -- generations ---------------------------------------------------------
 

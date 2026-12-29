@@ -15,6 +15,12 @@ everything stays open, local/test mode):
     read-only panel data; api-key management and epoch mutations reject them
     with 403.
 
+Backpressure (not faults): worker endpoints throttle each client_id's request
+rate with a token bucket (429 + Retry-After when exceeded — a misconfigured
+or abusive fleet must not be served into a DB stall), and a residual
+database-lock wait surfaces as 503 + Retry-After. Clients already treat both
+as transient and retry on their next poll.
+
 Endpoints (all JSON):
 
   Worker endpoints (server token or api key):
@@ -83,6 +89,7 @@ import argparse
 import json
 import os
 import shutil
+import sqlite3
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -101,6 +108,48 @@ _ADMIN_HTML: str | None = None
 
 #: Consecutive lock-failed ticks before the watchdog exits for a restart.
 LOCK_STALL_EXIT_AFTER = 20
+
+#: Per-client token bucket for the worker endpoints. Legit clients poll every
+#: few seconds and burst at most their capacity in results; anything far above
+#: that is a misconfigured or abusive client (seen 2026-12-29: an outside
+#: fleet of containers poll-hardened into a database-lock stall) and gets
+#: throttled instead of served into the DB. Generous enough that no sane
+#: configuration trips it.
+_WORKER_RATE_PER_SEC = 20.0
+_WORKER_RATE_BURST = 256
+
+
+class _TokenBucket:
+    """Keyed token bucket: `allow(key)` charges one token, refilling at a
+    constant rate up to a burst ceiling. Thread-safe; prunes idle keys."""
+
+    def __init__(self, rate: float, burst: int):
+        self.rate = rate
+        self.burst = float(burst)
+        self._lock = threading.Lock()
+        self._tokens: dict[str, float] = {}
+        self._last: dict[str, float] = {}
+
+    def allow(self, key: str, n: float = 1.0) -> bool:
+        now = time.monotonic()
+        with self._lock:
+            if len(self._last) > 1024:
+                cutoff = now - 3600.0
+                for k in [k for k, t in self._last.items() if t < cutoff]:
+                    self._last.pop(k, None)
+                    self._tokens.pop(k, None)
+            last = self._last.get(key, now)
+            tokens = min(self.burst, self._tokens.get(key, self.burst)
+                         + (now - last) * self.rate)
+            self._last[key] = now
+            if tokens >= n:
+                self._tokens[key] = tokens - n
+                return True
+            self._tokens[key] = tokens
+            return False
+
+
+WORKER_BUCKET = _TokenBucket(_WORKER_RATE_PER_SEC, _WORKER_RATE_BURST)
 
 
 def _admin_html() -> str:
@@ -133,11 +182,13 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):  # quieter, one line per request
         print(f"[c2] {self.address_string()} {fmt % args}", flush=True)
 
-    def _send(self, code: int, obj: dict) -> None:
+    def _send(self, code: int, obj: dict, headers: dict | None = None) -> None:
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
@@ -200,7 +251,17 @@ class Handler(BaseHTTPRequestHandler):
             self._authenticate(admin)
             fn()
         except C2Error as exc:
-            self._send(exc.status, {"error": str(exc)})
+            self._send(exc.status, {"error": str(exc)},
+                       headers={"Retry-After": "1"} if exc.status == 429 else None)
+        except sqlite3.OperationalError as exc:
+            # A residual lock wait (an external holder, or a future bug) is
+            # backpressure, not a server fault: tell the client to retry
+            # later instead of surfacing a 500 it may not retry.
+            if "database is locked" in str(exc):
+                self._send(503, {"error": "database busy — retry shortly"},
+                           headers={"Retry-After": "2"})
+            else:
+                self._send(500, {"error": f"internal: {exc}"})
         except Exception as exc:  # pragma: no cover - safety net
             self._send(500, {"error": f"internal: {exc}"})
 
@@ -490,6 +551,8 @@ class Handler(BaseHTTPRequestHandler):
         capacity = body.get("capacity")
         if not client_id or not isinstance(capacity, int) or capacity < 1:
             raise C2Error("client_id and a positive integer capacity are required")
+        if not WORKER_BUCKET.allow(str(client_id)):
+            raise C2Error("client rate limit exceeded", 429)
         self._note_use(client_id)
         result = self.state.heartbeat(client_id, capacity, body.get("engine_commit"),
                                       body.get("info"))
@@ -501,6 +564,8 @@ class Handler(BaseHTTPRequestHandler):
         capacity = body.get("capacity")
         if not client_id or not isinstance(capacity, int) or capacity < 1:
             raise C2Error("client_id and a positive integer capacity are required")
+        if not WORKER_BUCKET.allow(str(client_id)):
+            raise C2Error("client rate limit exceeded", 429)
         self._note_use(client_id)
         self.state.heartbeat(client_id, capacity, body.get("engine_commit"), body.get("info"))
         key_id = self.auth_key["key_id"] if self.auth_key else None
@@ -513,6 +578,8 @@ class Handler(BaseHTTPRequestHandler):
         game_ids = body.get("game_ids")
         if not client_id or not isinstance(game_ids, list):
             raise C2Error("client_id and a game_ids list are required")
+        if not WORKER_BUCKET.allow(str(client_id)):
+            raise C2Error("client rate limit exceeded", 429)
         self._note_use(client_id)
         renewed = self.state.renew_leases(client_id, [str(g) for g in game_ids])
         self._send(200, {"renewed": renewed})
@@ -523,6 +590,8 @@ class Handler(BaseHTTPRequestHandler):
         results = body.get("results")
         if not client_id or not isinstance(results, list):
             raise C2Error("client_id and a results list are required")
+        if not WORKER_BUCKET.allow(str(client_id)):
+            raise C2Error("client rate limit exceeded", 429)
         self._note_use(client_id)
         accepted, rejected = [], []
         for entry in results:

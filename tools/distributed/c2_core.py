@@ -424,7 +424,12 @@ class C2State:
             self.MAX_ATTEMPTS = max_attempts
 
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=30)
+        # One shared connection for the whole server (HTTP threads + tick).
+        # The busy timeout only matters for an external lock holder now — with
+        # a single connection no legitimate statement ever waits on another —
+        # so fail fast (5s) and let the tick watchdog restart on a true stall
+        # instead of pinning threads for 30s per request.
+        self.conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=5)
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(deck_ga_db.SCHEMA)
@@ -463,6 +468,8 @@ class C2State:
         self._land_table = None
         self._solver = None
         self._lock = __import__("threading").RLock()
+        # Cached tracking-DB writer bound to the shared connection — see _ga().
+        self._ga_db: "GARunDB | None" = None
 
     # -- GA machinery (lazy) -------------------------------------------------
 
@@ -1246,13 +1253,34 @@ class C2State:
                 self.check_generations(epoch_id)
         return {"accepted": True, "reason": "ok"}
 
+    def _ga(self) -> "GARunDB":
+        """Tracking-DB write side on the server's single shared connection.
+
+        Every GA write used to open its own GARunDB connection per call. With
+        WAL, a second connection deadlocks against this connection's open
+        implicit write transactions: the same thread holds both and can only
+        commit one at a time, so the second side's DDL/INSERT waits out the
+        busy timeout and fails with "database is locked" (seen 2026-12-13 as a
+        4.5h stall and again 2026-12-29 under fleet load). Worse, the failed
+        write leaves the first connection's transaction open with a stale read
+        snapshot, and every later write on it becomes an immediate SQLITE_BUSY
+        upgrade conflict — all writer endpoints 500 while reads stay fine,
+        until the tick watchdog restarts the process. One connection removes
+        both failure modes. The tracking tables are derived data, so the
+        per-call commits inside GARunDB methods are fine on the shared
+        connection (they also make each write crash-safe immediately).
+        """
+        if self._ga_db is None:
+            self._ga_db = GARunDB(self.db_path, conn=self.conn)
+        return self._ga_db
+
     def _ingest_game(self, epoch_id: int, row: str) -> None:
         """Feed one finished game into the tracking tables (candidates/games)."""
         epoch = self.conn.execute(
             "SELECT run_id, current_generation FROM epochs WHERE epoch_id=?", (epoch_id,)
         ).fetchone()
         run_id, generation = epoch
-        db = GARunDB(self.db_path)  # shares the file; schema is idempotent
+        db = self._ga()  # single shared connection — see _ga()
         try:
             db.bind(run_id)
             gen_row = db.conn.execute(
@@ -1340,7 +1368,7 @@ class C2State:
                 deck_size=config.deck_size, land_ratio=config.land_ratio, budget=config.budget,
                 elites=config.elites, mutations=config.mutations_per_child,
             )
-            db = GARunDB(self.db_path)
+            db = self._ga()
             run_id = db.open_run(
                 run_dir, args=args,
                 engine_root=self._engine_root or Path("."),
@@ -1444,7 +1472,7 @@ class C2State:
 
         population = self._population_for(epoch_id, run_id, config, current_gen, next_gen)
 
-        db = GARunDB(self.db_path)
+        db = self._ga()
         try:
             db.bind(run_id)
             gen_id = db.start_generation(next_gen,
@@ -1493,7 +1521,7 @@ class C2State:
             return population[: config.population]
 
         # Breed from the previous generation's recorded fitness.
-        db = GARunDB(self.db_path)
+        db = self._ga()
         try:
             gen_row = db.conn.execute(
                 "SELECT gen_id FROM generations WHERE run_id=? AND idx=?", (run_id, current_gen)
@@ -1509,7 +1537,7 @@ class C2State:
             raise C2Error(f"generation {current_gen} has no recorded candidates — cannot breed")
 
         # Rebuild the previous decks from their recorded card lists.
-        db = GARunDB(self.db_path)
+        db = self._ga()
         try:
             decks = {}
             ops_by_name: dict[str, list[str]] = {}
@@ -1648,7 +1676,7 @@ class C2State:
         now_iso = deck_ga_db._now()
         run_row = self.conn.execute(
             "SELECT run_id FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()
-        db = GARunDB(self.db_path)
+        db = self._ga()
         try:
             with self._lock:
                 for ci, cand_name in enumerate(names):
@@ -1861,7 +1889,7 @@ class C2State:
         now_iso = deck_ga_db._now()
         run_row = self.conn.execute(
             "SELECT run_id FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()
-        db = GARunDB(self.db_path)
+        db = self._ga()
         try:
             with self._lock:
                 for cand_name in names:
@@ -1917,7 +1945,7 @@ class C2State:
             population = self._spec_topk(population, int(profile["stage1_batch"]), config)
             self._spec_meta_put(epoch_id, next_gen, "stage0", {
                 "batch_target": batch, "raced": len(population)})
-        db = GARunDB(self.db_path)
+        db = self._ga()
         try:
             db.bind(run_id)
             gen_id = db.start_generation(next_gen, 0)
@@ -2085,7 +2113,7 @@ class C2State:
                                                    gen - 1, gen, rng)
         if not population:
             return []
-        db = GARunDB(self.db_path)
+        db = self._ga()
         try:
             db.bind(run_id)
             gen_id = db.conn.execute(
@@ -2465,7 +2493,7 @@ class C2State:
         else:
             stats = deck_ga.fitness_from_rows(rows, names, expected_per_candidate=expected)
 
-        db = GARunDB(self.db_path)
+        db = self._ga()
         try:
             db.bind(run_id)
             gen_row = db.conn.execute(
@@ -2571,7 +2599,7 @@ class C2State:
             (status, deck_ga_db._now(), epoch_id),
         )
         self.conn.commit()
-        db = GARunDB(self.db_path)
+        db = self._ga()
         try:
             db.bind(run_id)
             db.finish(status)
