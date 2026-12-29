@@ -31,7 +31,7 @@ also runs bare-metal for development.
 | Engine batch mode | engine `ai/src/test/.../MatchSeriesBenchmark.kt` | plays a JSON spec of unrelated games in one JVM, per-game logs, `results.csv`. See engine `docs/ai/match-series.md` § Batch mode |
 | C2 core | `tools/distributed/c2_core.py` | HTTP-free state: queue, leases, epochs, breeding, champions |
 | C2 server | `tools/distributed/c2_server.py` | thin HTTP shell over the core + a tick thread |
-| Client | `tools/distributed/client.py` | poll → batch spec → engine → map rows → submit; heartbeat/lease-renew thread; `--dry-run` fake engine |
+| Client | `tools/distributed/client.py` | pool mode: top up a long-lived engine JVM as slots free up; batch mode: poll → batch spec → engine → map rows → submit; heartbeat/lease-renew thread; `--dry-run` fake engine |
 | Docker | `distributed/docker/` | `Dockerfile.c2`, compose stack, `.env.example`, `create-epoch.sh` |
 | Worker image | `distributed/docker/Dockerfile.worker` (engine = `engine/` submodule, via additional build context) | pre-built engine (Gradle cache baked in) + python |
 
@@ -221,6 +221,41 @@ The panel is read-only. Its data comes from five token-guarded endpoints
 | `GET /admin/api/candidate/<cand_id>` | decklist, per-game record, ancestors, children |
 | `GET /admin/api/game/<game_id>/stream` | the game's raw jsonl action stream (ndjson) |
 
+## When a worker polls
+
+A worker with a feed-mode engine (`docs/ai/match-series.md` § Feed mode in the
+engine) keeps one JVM running and starts the next game from a local backlog the
+moment a slot is free. Every poll and every submitted result takes the C2's
+global lock, so polls are few and large:
+
+- The worker measures slot time per finished game, counting games still running,
+  and leases enough to keep all slots busy for `CLIENT_TARGET_POLL_SEC` (120s),
+  up to twice its capacity. It polls again just before the backlog runs out.
+- Results go out in groups of up to 8, within 30s of finishing. Undelivered
+  results beyond one group reduce the next lease one for one.
+- If the server gets slow, the period stretches (up to 300s) so that this worker
+  occupies it for about 5% of the time at most.
+- While the queue is empty, polls back off to one per 60s.
+- When a request fails (restart, 5xx such as `database is locked`), the worker
+  stops polling and submitting, waits 5s doubling up to 120s (randomised), and
+  then probes: a heartbeat, one result, then 2, 4 and 8 per request again.
+- Finished games stay in the work volume until confirmed (`out/delivered.txt`).
+  A restarted worker submits what an earlier one left behind in the last 24h.
+
+Games in the backlog are not available to other workers, so before each lease the
+worker asks the server what is left (`/api/health`) and holds back:
+
+- It never holds more than its share of all unfinished games, by its slots
+  against those of all live workers (looked up every 10 minutes).
+- It builds no backlog in the first minute after the queue refills, so workers
+  sleeping between polls get their turn.
+- Its backlog is at most 5% of the games still pending.
+
+`CLIENT_FAIR_SHARE=0` turns this off.
+
+With an older engine the worker falls back to batch mode: one JVM per batch, and
+no poll until the batch's slowest game is done.
+
 ## Reliability model
 
 - **Leases.** `POST /api/work` marks units `assigned` with a
@@ -233,8 +268,9 @@ The panel is read-only. Its data comes from five token-guarded endpoints
   3), then fail loudly with `error='lease expired after N attempts'` —
   failures are visible in the DB, never silently dropped.
 - **Partial engine death.** If the engine JVM is killed mid-batch (runaway
-  watchdog halt, OOM), the client submits the rows already in
-  `results.csv`; the rest requeue via lease expiry. The generation completes
+  watchdog halt, OOM), the client submits the games already finished. In pool
+  mode it replays the others itself, once, while it still holds their leases;
+  otherwise they requeue via lease expiry. The generation completes
   when every unit is `done` or `failed`; candidates with missing games get
   `incomplete=1` and their fitness reflects only completed games.
 - **Duplicate results.** Submitting a `done` unit is rejected
@@ -410,7 +446,8 @@ mode drives the same pipeline end-to-end without the engine.
 ## Known limitations
 
 - **One queue, FIFO.** Priority scheduling and work-unit prefetch limits are
-  not implemented; a client pulls exactly `capacity` units per poll.
+  not implemented; a client holds at most
+  three times its `capacity` (playing plus backlog).
 - **Breeding needs the vector corpus.** The C2 server loads the ~0.5 GB
   matrix at first breeding. Workers never touch it.
 - **No result cross-checking.** BOINC validates results against redundant
