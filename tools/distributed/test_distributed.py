@@ -1094,6 +1094,10 @@ while True:
 
         def play():
             runner.start_after, runner.session = 0.0, Dies()
+            # _engine_expired compares monotonic() against session_started; the
+            # test bypasses _start_engine (which sets it), and on a machine up
+            # longer than engine_max_age_sec the stale 0.0 reads as "expired".
+            runner.session_started = time.monotonic()
             runner._feed()
             fed = list(runner.running)
             runner._collect()
