@@ -63,6 +63,8 @@ services:
       C2_TOKEN: ${C2_TOKEN:?set C2_TOKEN in .env}
       CLIENT_CONCURRENCY: ${CLIENT_CONCURRENCY:-8}
       CLIENT_POLL_SEC: ${CLIENT_POLL_SEC:-5}
+      CLIENT_MODE: ${CLIENT_MODE:-auto}
+      CLIENT_TARGET_POLL_SEC: ${CLIENT_TARGET_POLL_SEC:-120}
       ENGINE_DIR: /engine
       CLIENT_WORK_DIR: /work
     command: ["python3", "/client/client.py"]

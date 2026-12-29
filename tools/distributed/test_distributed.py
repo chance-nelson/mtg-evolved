@@ -26,7 +26,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from c2_core import C2Error, C2State, EpochConfig, pool_seed_for
 from c2_server import build_server
-from client import GameClient
+from client import ClientError, FairShare, GameClient, PoolRunner, RefillPolicy, ServerPacer
 from mana_solver import build_land_table
 
 # A synthetic "implemented" set — small enough to reason about, realistic enough
@@ -649,6 +649,140 @@ class _ServerFixture:
             return exc.code, exc.read().decode(), exc.headers.get("Content-Type", "")
 
 
+class TestFairShare(unittest.TestCase):
+    def share(self, others=129, since=None):
+        f = FairShare(43)   # a quarter of 172 slots
+        f.other_slots, f._work_since = others, since
+        return f
+
+    @staticmethod
+    def status(pending, assigned=0, live=15):
+        return {"pending": pending, "assigned": assigned, "live_clients": live}
+
+    def test_no_backlog_while_others_are_still_waking_up(self):
+        f = self.share()
+        self.assertEqual(f.limit(0, 0, 36, self.status(1200), 0.0), 43)
+        self.assertEqual(f.limit(40, 0, 36, self.status(1000, 150), 59.0), 3)
+        self.assertEqual(f.limit(40, 0, 36, self.status(1000, 150), 60.0), 39)
+        # The next run starts over.
+        self.assertEqual(f.limit(0, 0, 36, self.status(0), 900.0), 0)
+        self.assertEqual(f.limit(0, 0, 36, self.status(1200), 960.0), 43)
+
+    def test_backlog_shrinks_with_the_queue(self):
+        f = self.share(since=0.0)
+        got = [f.limit(43, 0, 36, self.status(p, 170), 100.0) for p in (1000, 400, 100, 10, 0)]
+        self.assertEqual(got, [36, 20, 5, 0, 0])
+
+    def test_small_runs_are_split_by_slots(self):
+        f = self.share(since=0.0)
+        self.assertEqual(f.limit(0, 0, 36, self.status(40), 100.0), 10)
+        self.assertEqual(f.limit(10, 0, 36, self.status(20, 20), 100.0), 0)
+        self.assertEqual(f.limit(0, 0, 36, self.status(1, 0), 100.0), 1)
+
+    def test_alone_on_the_network_nothing_is_held_back(self):
+        self.assertEqual(self.share(others=0).limit(0, 0, 36, self.status(1000), 0.0), 79)
+        f = FairShare(43)
+        self.assertEqual(f.limit(0, 0, 36, self.status(1000, live=1), 0.0), 79)
+        self.assertEqual(f.limit(0, 0, 36, self.status(1000, live=2), 0.0), 43)
+
+
+class TestServerPacer(unittest.TestCase):
+    def test_groups_ramp_up_and_fall_back(self):
+        p, sizes = ServerPacer(), []
+        for _ in range(5):
+            sizes.append(p.group)
+            p.ok(0.1, 0.0, submitted=True)
+        self.assertEqual(sizes, [1, 2, 4, 8, 8])
+        p.failed(0.0)
+        self.assertEqual(p.group, 1)
+        p.ok(0.1, 0.0, submitted=False)  # a mere probe proves little
+        self.assertEqual(p.group, 1)
+
+    def test_waits_grow_and_slow_answers_earn_a_pause(self):
+        p = ServerPacer(5.0)
+        waits = [p.failed(0.0) for _ in range(8)]
+        for wait, base in zip(waits, [5, 10, 20, 40, 80, 120, 120, 120]):
+            self.assertTrue(base * 0.5 <= wait <= base * 1.5, waits)
+        p.ok(0.5, 100.0, submitted=True)
+        self.assertEqual(p.next_at, 100.0)
+        p.ok(4.0, 100.0, submitted=True)
+        self.assertEqual(p.next_at, 104.0)
+
+
+class TestRefillPolicy(unittest.TestCase):
+    def policy(self, capacity=40, mean=None, **kw):
+        p = RefillPolicy(capacity, **kw)
+        if mean:
+            p.observe(100 * mean, 100, 0)
+        return p
+
+    def test_without_measurements_it_only_fills_the_slots(self):
+        p = self.policy()
+        self.assertTrue(p.due(0, 0, 0.0))
+        self.assertEqual(p.want(0, 0), 40)
+        p.polled(40, 40, 0.0)
+        self.assertFalse(p.due(40, 0, 100.0))
+        self.assertFalse(p.due(38, 0, 100.0))
+        self.assertTrue(p.due(37, 0, 100.0))
+
+    def test_backlog_covers_one_period_at_the_measured_rate(self):
+        self.assertEqual(self.policy(mean=100).backlog, 48)   # 0.4 games/s x 120s
+        self.assertEqual(self.policy(mean=200).backlog, 24)
+        self.assertEqual(self.policy(mean=1).backlog, 80)     # capped at 2x capacity
+
+    def test_polls_only_when_the_backlog_runs_low(self):
+        p = self.policy(mean=100)
+        p.polled(48, 48, 0.0)
+        self.assertFalse(p.due(40, 48, 60.0))
+        self.assertFalse(p.due(40, 2, 60.0))
+        self.assertTrue(p.due(40, 1, 60.0))
+        self.assertEqual(p.want(40, 1), 47)
+
+    def test_undelivered_results_reduce_the_lease(self):
+        p = self.policy(mean=100)  # backlog 48
+        self.assertEqual([p.want(40, 0, n) for n in (0, 8, 20, 56, 90)], [48, 48, 36, 0, 0])
+        self.assertFalse(p.due(40, 0, 100.0, 56))
+
+    def test_slow_server_gets_fewer_earlier_started_polls(self):
+        p = self.policy(mean=100, max_backlog=1000)
+        reserve = p.reserve
+        p.server_took(10.0)
+        self.assertEqual(p.period, 200.0)
+        self.assertGreater(p.reserve, reserve)
+        p.server_took(60.0)
+        self.assertEqual(p.period, 300.0)
+
+    def test_very_short_games_still_come_in_batches(self):
+        p = self.policy(mean=0.5)
+        p.polled(120, 120, 0.0)
+        self.assertFalse(p.due(40, 41, 60.0))
+        self.assertTrue(p.due(40, 40, 60.0))
+
+    def test_mean_counts_long_games_still_running(self):
+        # 10 slots for 60s: nine games of ~7s each on one slot, nine slots still busy.
+        p = RefillPolicy(10)
+        p.observe(600, 9, 60)
+        self.assertAlmostEqual(p.mean_game_sec, 600 / 9)
+
+    def test_old_measurements_fade(self):
+        p = self.policy(mean=100)
+        for _ in range(100):
+            p.observe(40 * 100, 200, 100)  # now 20s per game
+        self.assertLess(p.mean_game_sec, 21)
+
+    def test_backs_off_when_dry(self):
+        p = self.policy(mean=100)
+        waits = []
+        for _ in range(14):
+            p.polled(40, 0, 200.0)
+            waits.append(p.wait_sec)
+        self.assertEqual(waits[:3] + waits[-1:], [5.0, 10.0, 15.0, 60.0])
+        self.assertFalse(p.due(0, 0, 259.0))
+        self.assertTrue(p.due(0, 0, 260.0))
+        p.reset_backoff()
+        self.assertEqual(p.wait_sec, 5.0)
+
+
 class TestServerHTTP(_ServerFixture, unittest.TestCase):
     """Live-server tests: full client cycle against the real HTTP server."""
 
@@ -778,7 +912,7 @@ class TestServerHTTP(_ServerFixture, unittest.TestCase):
         client = GameClient(
             f"http://127.0.0.1:{self.port}", "loop-client", token="secret-token",
             work_dir=self.tmp / "client2", capacity=8, dry_run=True,
-            poll_interval=0.05, verbose=False,
+            poll_interval=0.05, verbose=False, mode="batch",
         )
         calls = []
         orig = client.run_cycle
@@ -792,6 +926,340 @@ class TestServerHTTP(_ServerFixture, unittest.TestCase):
         self.assertGreaterEqual(len(calls), 2)
         _s, epoch = self._get(f"/api/epochs/{epoch_id}")
         self.assertEqual(epoch["queue"].get("done"), 4)  # 1 cand x 2 pool x 2 games
+
+    # -- pool mode ---------------------------------------------------------------
+
+    def _pool_client(self, name, games, **kw):
+        """A queue of `games` games and a client to drain it, with every request logged."""
+        status, created = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool, "population": 1,
+            "games_per_matchup": games // 2, "max_generations": 1,
+        })
+        self.assertEqual(status, 200)
+        client = GameClient(
+            f"http://127.0.0.1:{self.port}", name, token="secret-token",
+            work_dir=self.tmp / name, verbose=False, **{"poll_interval": 0.05, "fair_share": False, **kw})
+        client.log = lambda msg: logs.append(msg)
+        requests, logs = [], []
+        orig = client._request
+
+        def recording(path, body=None, timeout=60.0):
+            resp = orig(path, body, timeout)
+            requests.append((path, body, resp))
+            return resp
+
+        client._request = recording
+        return client, created["epoch_id"], requests, logs
+
+    def _run_until_done(self, client, epoch_id, games, timeout=20):
+        t = threading.Thread(target=client.run_forever)
+        t.start()
+        try:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                _s, epoch = self._get(f"/api/epochs/{epoch_id}")
+                if epoch["queue"].get("done") == games:
+                    return
+                time.sleep(0.05)
+            self.fail(f"queue not drained: {epoch['queue']}")
+        finally:
+            client._shutdown.set()
+            t.join(timeout=20)
+            self.assertFalse(t.is_alive())
+
+    def test_pool_works_from_a_backlog(self):
+        client, epoch_id, requests, _ = self._pool_client(
+            "pool-client", 80, capacity=8, dry_run=True, dry_run_game_sec=0.3,
+            target_poll_sec=0.6)
+        self._run_until_done(client, epoch_id, 80)
+        polls = [(b["capacity"], len(r["games"])) for p, b, r in requests if p == "/api/work"]
+        self.assertEqual(polls[0], (8, 8))
+        granted = [got for _, got in polls if got]
+        # Far fewer polls than games, and topped up rather than batch by batch.
+        self.assertLess(len(granted), 25, polls)
+        self.assertGreater(max(granted[1:]), 8, polls)
+        self.assertLess(sum(p == "/api/results" for p, _, _ in requests), 40)
+
+    def test_pool_keeps_playing_while_the_server_is_slow(self):
+        client, epoch_id, requests, _ = self._pool_client(
+            "slow-client", 40, capacity=4, dry_run=True, dry_run_game_sec=0.1,
+            target_poll_sec=1.0, max_backlog=40)
+        recording, fed_during_call, in_call = client._request, [], threading.Event()
+
+        def slow(path, body=None, timeout=60.0):
+            in_call.set()
+            time.sleep(0.4)
+            try:
+                return recording(path, body, timeout)
+            finally:
+                in_call.clear()
+
+        client._request = slow
+        orig = client._dry_run_rows
+        client._dry_run_rows = lambda games: (fed_during_call.append(in_call.is_set()), orig(games))[1]
+        self._run_until_done(client, epoch_id, 40)
+        self.assertGreater(sum(fed_during_call), 4)
+
+    def test_pool_shutdown_hands_in_finished_games(self):
+        client, epoch_id, requests, _ = self._pool_client(
+            "stop-client", 20, capacity=4, dry_run=True, dry_run_game_sec=0.3,
+            target_poll_sec=60.0)
+        t = threading.Thread(target=client.run_forever)
+        t.start()
+        time.sleep(1.5)
+        client._shutdown.set()
+        t.join(timeout=20)
+        self.assertFalse(t.is_alive())
+        _s, epoch = self._get(f"/api/epochs/{epoch_id}")
+        self.assertGreater(epoch["queue"].get("done", 0), 0)
+
+    FAKE_ENGINE = """
+import json, os, sys, time
+spec = json.load(open(next(a for a in sys.argv if "BatchSpec" in a).split("=", 1)[1]))
+feed, out = spec["feedDir"], spec["outDir"]
+os.makedirs(out + "/games")
+played = 0
+while True:
+    closing = os.path.exists(feed + "/CLOSE")
+    for name in sorted(n for n in os.listdir(feed) if n.endswith(".json")):
+        for g in json.load(open(f"{feed}/{name}"))["games"]:
+            played += 1
+            a, b = g["deckA"]["name"], g["deckB"]["name"]
+            if played == int(os.environ.get("FAKE_CRASH_AT", 0)) and "-00001/" in out + "/":
+                open(out + "/finished.jsonl", "a").write('{"gameId": "torn')
+                sys.exit(3)
+            open(f"{out}/games/{g['gameId']}.jsonl", "w").write("stream\\n")
+            row = f"{a}-vs-{b},0,{a},{b},{g['seed']},0,{a},20,180,1000,13,11,true,0,,,h"
+            open(out + "/finished.jsonl", "a").write(
+                json.dumps({"gameId": g["gameId"], "row": row}) + "\\n")
+        os.remove(f"{feed}/{name}")
+    if closing:
+        break
+    time.sleep(0.02)
+"""
+
+    def _engine_kw(self):
+        script = self.tmp / "fake_engine.py"
+        script.write_text(self.FAKE_ENGINE)
+        return {"mode": "pool", "gradle_cmd": [sys.executable, str(script)]}
+
+    def test_pool_uses_one_engine_run_and_attaches_streams(self):
+        client, epoch_id, requests, logs = self._pool_client(
+            "feed-client", 20, capacity=4, **self._engine_kw())
+        self._run_until_done(client, epoch_id, 20)
+        self.assertEqual(client.batch_count, 1, logs)
+        results = [r for p, b, _ in requests if p == "/api/results" for r in b["results"]]
+        self.assertEqual(len(results), 20)
+        self.assertTrue(all(r["metadata"]["stream"] == "stream\n" for r in results))
+
+    def test_pool_engine_crash_keeps_finished_games_and_restarts(self):
+        import os
+        from unittest import mock
+        client, epoch_id, requests, logs = self._pool_client(
+            "crash-client", 8, capacity=4, **self._engine_kw())
+        with mock.patch.dict(os.environ, FAKE_CRASH_AT="3"):
+            # The first run dies on its third game. That one and the fourth are
+            # replayed by the next run, so none is lost.
+            self._run_until_done(client, epoch_id, 8)
+        self.assertEqual(client.batch_count, 2, logs)
+        self.assertTrue(any("engine exited 3 — replaying 2 games, 0 lost" in m for m in logs), logs)
+        self.assertEqual(client._active_game_ids, [])
+
+    def test_pool_leaves_other_workers_their_share(self):
+        client, epoch_id, requests, logs = self._pool_client(
+            "fair-client", 16, capacity=8, dry_run=True, fair_share=True)
+        # Make this the only other worker, three times our size.
+        self.httpd.c2_state.conn.execute("UPDATE clients SET last_heartbeat='2020-01-01T00:00:00Z'")
+        self._post("/api/register", {"client_id": "neighbour", "capacity": 24})
+        _s, health = self._get("/api/health")  # the queue is shared with other tests
+        unfinished = health["pending"] + health["assigned"]
+        client.run_forever(max_cycles=1)
+        leases = [len(r["games"]) for p, _, r in requests if p == "/api/work"]
+        self.assertEqual(leases, [min(8, -(-unfinished * 8 // 32))], logs)
+        if leases[0] < 8:
+            self.assertTrue(any("[fair share]" in m for m in logs), logs)
+        client.fair_share = False  # leave nothing behind for the next test
+        self._run_until_done(client, epoch_id, 16)
+
+    def test_pool_gives_a_game_only_one_replay(self):
+        client = GameClient("http://x", "again", work_dir=self.tmp / "again", verbose=False,
+                            capacity=2, dry_run=True)
+        runner = PoolRunner(client)
+
+        class Dies:
+            dir = games_dir = None
+            feed = staticmethod(lambda games: None)
+            finished = staticmethod(lambda: [])
+            exit_code = staticmethod(lambda: 3)
+
+        def play():
+            runner.start_after, runner.session = 0.0, Dies()
+            runner._feed()
+            fed = list(runner.running)
+            runner._collect()
+            return fed
+
+        runner.queue.extend({"game_id": g} for g in "abc")
+        self.assertEqual(play(), ["a", "b"])
+        self.assertEqual([g["game_id"] for g in runner.queue], ["a", "b", "c"])
+        runner._sync_leases()
+        self.assertEqual(client._active_game_ids, ["a", "b", "c"])  # still renewed
+        self.assertEqual(play(), ["a", "b"])
+        self.assertEqual(play(), ["c"])
+        self.assertEqual(play(), ["c"])
+        self.assertFalse(runner.queue or runner.running or runner.specs or runner.replayed)
+
+    def test_pool_does_not_replay_a_game_it_already_holds(self):
+        client = GameClient("http://x", "dup", work_dir=self.tmp / "dup", verbose=False)
+        runner = PoolRunner(client)
+        runner.results = [({"game_id": "finished"}, None)]
+        runner.running = {"playing": 0.0}
+        runner.queue.append({"game_id": "waiting"})
+        runner._take_games([{"game_id": g} for g in ("finished", "playing", "waiting", "new")],
+                           {"want": 4, "sec": 0.1, "restricted": False}, 0.0)
+        self.assertEqual([g["game_id"] for g in runner.queue], ["waiting", "new"])
+
+    def test_pool_keeps_its_claim_on_results_after_the_engine_is_gone(self):
+        from client import lock_run_dir
+        client = GameClient("http://x", "claim", work_dir=self.tmp / "claim", verbose=False,
+                            **self._engine_kw())
+        runner = PoolRunner(client)
+        runner._start_engine()
+        run_dir = runner.session.dir
+        runner.session.close()
+        runner.session = None
+        self.assertIsNone(lock_run_dir(run_dir))
+        # A second run started in the same second gets a directory of its own.
+        client.batch_count = 0
+        self.assertNotEqual(client._new_run_dir(), run_dir)
+
+    def test_pool_rides_out_a_database_that_keeps_locking(self):
+        # The real server, with its database "locking" at random: before a result is
+        # stored, after it (so the resend is a duplicate), and for heartbeats and polls.
+        import random
+        import sqlite3
+        from unittest import mock
+        client, epoch_id, requests, logs = self._pool_client(
+            "locked-client", 80, capacity=8, target_poll_sec=0.5, **self._engine_kw())
+        client.poll_interval = 0.02
+        state, rng, locks = self.httpd.c2_state, random.Random(7), []
+
+        def flaky(name, before, after):
+            orig = getattr(state, name)
+
+            def call(*a, **kw):
+                if rng.random() < before:
+                    locks.append(name)
+                    raise sqlite3.OperationalError("database is locked")
+                out = orig(*a, **kw)
+                if rng.random() < after:
+                    locks.append(name)
+                    raise sqlite3.OperationalError("database is locked")
+                return out
+            return mock.patch.object(state, name, call)
+
+        sent = []
+        inner = client._request
+
+        def watch(path, body=None, timeout=60.0):
+            sent.append((path, len(body.get("results", []))))
+            return inner(path, body, timeout)
+
+        client._request = watch
+        with flaky("submit_result", 0.1, 0.1), flaky("heartbeat", 0.2, 0):
+            self._run_until_done(client, epoch_id, 80, timeout=40)
+        self.assertGreater(locks.count("submit_result"), 3)
+        self.assertGreater(locks.count("heartbeat"), 0)
+        self.assertLessEqual(max(n for _, n in sent), ServerPacer.MAX_GROUP)
+        self.assertEqual(client.batch_count, 1)
+
+    def test_pool_after_a_failure_probes_and_does_not_poll(self):
+        client, epoch_id, requests, logs = self._pool_client(
+            "probe-client", 40, capacity=4, dry_run=True, target_poll_sec=0.2)
+        inner, sent = client._request, []
+
+        def down_for_a_while(path, body=None, timeout=60.0):
+            sent.append((path, len(body.get("results", []))))
+            if 3 <= len(sent) < 7:
+                raise ClientError("locked", 500)
+            return inner(path, body, timeout)
+
+        client._request = down_for_a_while
+        self._run_until_done(client, epoch_id, 40)
+        self.assertEqual([p for p, _ in sent[3:7]], ["/api/heartbeat"] * 4, sent[:12])
+        self.assertIn(sent[7], [("/api/results", 1), ("/api/work", 0)], sent[:12])
+
+    def test_pool_delivers_leftovers_after_a_restart(self):
+        client, epoch_id, _, _ = self._pool_client(
+            "left-client", 12, capacity=4, **self._engine_kw())
+        inner = client._request
+
+        def refuse_results(path, body=None, timeout=60.0):
+            if path == "/api/results":
+                raise ClientError("locked", 500)
+            return inner(path, body, timeout)
+
+        client._request = refuse_results
+        t = threading.Thread(target=client.run_forever)
+        t.start()
+        deadline = time.monotonic() + 15
+        finished = lambda: sum(len(f.read_text().splitlines())  # noqa: E731
+                               for f in client.work_dir.glob("*/out/finished.jsonl"))
+        while finished() < 4 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        # While that worker lives, another on the same volume leaves its results alone.
+        def successor():
+            c = GameClient(client.c2_url, "heir", token="secret-token", verbose=False,
+                           work_dir=client.work_dir, poll_interval=0.05, capacity=4,
+                           **self._engine_kw())
+            return c, PoolRunner(c)
+        c, runner = successor()
+        runner._recover()
+        self.assertEqual(runner.results, [])
+        client._shutdown.set()
+        t.join(timeout=20)
+        for run_dir in client.work_dir.iterdir():  # flock dies with a real process
+            self._release(run_dir)
+        left = finished()
+        self.assertGreaterEqual(left, 4)
+        c, runner = successor()
+        runner._recover()
+        self.assertEqual(len(runner.results), left)
+        for lock in runner.locks:
+            lock.close()
+        # Only deliver: other games of the first client still sit out their leases.
+        c.run_forever(max_cycles=0)
+        _s, epoch = self._get(f"/api/epochs/{epoch_id}")
+        self.assertEqual(epoch["queue"].get("done"), left)
+        c, runner = successor()
+        for run_dir in client.work_dir.iterdir():
+            self._release(run_dir)
+        runner._recover()
+        self.assertEqual(runner.results, [])  # everything is marked as delivered
+
+    @staticmethod
+    def _release(run_dir):
+        """Forget a lock held by an object of this very process."""
+        (run_dir / "lock").unlink(missing_ok=True)
+
+    def test_pool_max_cycles_finishes_what_it_leased(self):
+        client, epoch_id, requests, _ = self._pool_client(
+            "cycles-client", 20, capacity=4, dry_run=True, dry_run_game_sec=0.05)
+        client.run_forever(max_cycles=1)
+        _s, epoch = self._get(f"/api/epochs/{epoch_id}")
+        self.assertEqual(epoch["queue"].get("done"), 4)
+        self.assertFalse(epoch["queue"].get("assigned"))
+
+    def test_mode_auto_needs_an_engine_with_feed_mode(self):
+        engine = self.tmp / "some-engine"
+        src = engine / "ai/src/test/kotlin/com/wingedsheep/ai/arena/MatchSeriesBenchmark.kt"
+        client = GameClient("http://x", "auto", work_dir=self.tmp / "auto", engine_dir=engine)
+        self.assertFalse(client._use_pool())
+        src.parent.mkdir(parents=True)
+        src.write_text("matchSeriesBatchSpec")
+        self.assertFalse(client._use_pool())
+        src.write_text("val feedDir: String? = null")
+        self.assertTrue(client._use_pool())
 
     def test_results_endpoint_reports_rejections(self):
         status, created = self._post("/api/epochs", {

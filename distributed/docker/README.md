@@ -50,7 +50,15 @@ cp .env.example .env        # then edit: token + the five host paths
 | `C2_LEASE_SEC` | work lease length — **must exceed the worst-case batch wall time** (Gradle startup + longest game). Rule of thumb: `timeout_sec + 300`. The client syncs its keepalive to whatever the server grants. |
 | `C2_MAX_ATTEMPTS` | lease-expiry retries before a unit fails (default 3) |
 | `CLIENT_CONCURRENCY` | game slots per worker (default 8) |
-| `CLIENT_POLL_SEC` | idle poll interval (default 5) |
+| `CLIENT_POLL_SEC` | minimum time between polls; also the step of the empty-queue backoff (default 5) |
+| `CLIENT_MODE` | `pool` tops up free slots while other games run, `batch` waits for whole batches, `auto` (default) picks `pool` when the engine has feed mode |
+| `CLIENT_TARGET_POLL_SEC` | pool mode: lease enough work to go this long between polls (default 120). Higher means fewer, larger polls and more games held by this worker |
+| `CLIENT_MAX_BACKLOG` | pool mode: most games to hold waiting (default: twice `CLIENT_CONCURRENCY`) |
+| `CLIENT_FAIR_SHARE` | pool mode: `0` stops the worker from holding back for others when work is short (default 1) |
+| `CLIENT_ENGINE_HEAP` | pool mode: engine JVM heap, e.g. `12g` (default: 2 GB + 1 GB per 4 slots, at least 3 GB) |
+| `CLIENT_ENGINE_JVM_ARGS` | extra engine JVM flags, space-separated |
+| `CLIENT_ENGINE_IDLE_SEC` | pool mode: stop the engine JVM after this long without work (default 600) |
+| `CLIENT_ENGINE_MAX_AGE_SEC` | pool mode: drain and replace the engine JVM at this age (default 21600) |
 | `REPO_DIR` | this repository (the client script is mounted from here) |
 | `ENGINE_DIR` | engine checkout — defaults to the `engine/` submodule (worker image's additional build context + C2 engine mount) |
 | `VECTORS_DIR`, `DECK_DB_DIR`, `ORACLE_FILE`, `CARD_DB_FILE` | the read-only inputs above |
@@ -147,9 +155,10 @@ off immediately.
 - **State** lives in the `c2-data` volume (SQLite DB, artifacts, the land-table
   cache at `/data/land_table.json` — built once from the card db, reused
   across restarts). `docker compose down -v` destroys it.
-- **Restarting the C2** is safe mid-epoch: leases live in the DB. A batch
-  submitting at the exact restart moment loses its results; its units requeue
-  after lease expiry and are recomputed (self-healing, a handful of games).
+- **Restarting the C2** is safe mid-epoch: leases live in the DB. Workers in
+  pool mode keep their results and retry. In batch mode, a batch submitting at
+  the exact restart moment loses its results; its units requeue after lease
+  expiry and are recomputed (self-healing, a handful of games).
 - **Engine updates**: apply the new engine state to `ENGINE_DIR` and
   `docker compose build client` — the Gradle layer only re-runs when engine
   sources change.
