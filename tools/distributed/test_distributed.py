@@ -941,8 +941,11 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         self.assertEqual(stamps, sorted(stamps, reverse=True))
         self.assertEqual({g["source"] for g in games}, {"epoch", "match"})
 
-        mg = next(g for g in games if g["source"] == "match")
-        self.assertEqual(mg["game_id"], "fm1-g0")
+        # Select this test's own game by id: the shared class-level DB may
+        # hold match games from earlier tests (tournaments), and the feed is
+        # sorted by completed_at, so "first match game" is order-dependent.
+        mg = next(g for g in games if g["game_id"] == "fm1-g0")
+        self.assertEqual(mg["source"], "match")
         self.assertEqual(mg["turns"], 20)
         self.assertEqual(mg["duration_ms"], 1000)
         self.assertEqual(mg["client"], "feed-test")
