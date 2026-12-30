@@ -480,6 +480,20 @@ class TestEpochFlow(CoreFixture):
             (epoch_id,)).fetchone()[0]
         self.assertEqual(assigned, 2)
 
+    def test_update_breed_params_live(self):
+        epoch_id = self.state.create_epoch(self.small_config())["epoch_id"]
+        out = self.state.update_breed_params(epoch_id, {"explore": 0.7, "shrink": True})
+        self.assertEqual(out["breed_params"]["explore"], 0.7)
+        out = self.state.update_breed_params(epoch_id, {"explore": None})
+        self.assertNotIn("explore", out["breed_params"])
+        self.assertTrue(out["breed_params"]["shrink"])
+        for bad in ({"explore": 2}, {"nope": 1}, {"epsilon": "wide"}):
+            with self.assertRaises(C2Error):
+                self.state.update_breed_params(epoch_id, bad)
+        self.state.stop_epoch(epoch_id)
+        with self.assertRaises(C2Error):
+            self.state.update_breed_params(epoch_id, {"explore": 0.5})
+
     def test_breed_strategy_validated_at_epoch_creation(self):
         with self.assertRaises(C2Error) as ctx:
             self.state.create_epoch(self.small_config(breed_strategy="nope"))

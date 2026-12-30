@@ -155,7 +155,7 @@ the local driver keeps the classic flow.
 | `deck_ga.MESBArchive` | MAP-Elites with sliding percentile boundaries: one highest-`F` incumbent per behavioural cell; recalibration re-bins incumbents without losing elites. |
 | `deck_ga.VectorMutator` | The four PLAN.md mutation operators on spell genomes: slot tuning, copy rebalance, synergy injection, colour splash/pivot — lands never touched. |
 | `deck_ga.epsilon_lexicase_select` / `deck_ga.breed_mesb_lexicase` | Per-opponent test-case selection (near-best against *some* opponent survives) and the breeding strategy built on it. |
-| `deck_ga.hoeffding_ucb` / `deck_ga.race_checkpoint` | The racing funnel's Stage-1 gate: `hoeffding_ucb` is the optimistic fitness bound (empty samples are never discarded); `race_checkpoint` compares it against the cell incumbent to decide whether a candidate keeps racing. |
+| `deck_ga.f_estimate` / `deck_ga.race_checkpoint` / `deck_ga.race_precise` | Racing statistics: `f_estimate` gives a candidate's `F` (consistency spread debiased for sampling noise) and its standard error; `race_checkpoint` culls when the one-sided upper bound on `F` is below the cell incumbent's (the incumbent's own uncertainty is included when its `games` count is stored in cell metadata; older archives without it treat the incumbent's `F` as exact); `race_precise` stops racing once the two-sided interval on `F` is within `race_margin` (default ±0.05). Unmeasured candidates are never culled. |
 
 ## Known limitations
 

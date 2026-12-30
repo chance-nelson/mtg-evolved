@@ -51,6 +51,7 @@ import sys
 import time
 from collections import defaultdict
 from pathlib import Path
+from statistics import NormalDist
 
 import numpy as np
 
@@ -789,7 +790,7 @@ def breed_crowded_crossover(ctx: BreedContext) -> list[Individual]:
 
 def epsilon_lexicase_select(candidates: list[str],
                             opp_scores: dict[str, dict[str, float]],
-                            opponents: list[str], epsilon: float,
+                            opponents: list[str], epsilon: "float | dict[str, float]",
                             rng: random.Random) -> str | None:
     """ε-lexicase parent selection (PLAN.md §1.2).
 
@@ -800,6 +801,9 @@ def epsilon_lexicase_select(candidates: list[str],
     is how non-transitive (rock-paper-scissors) metagames avoid collapsing onto
     one linearly-best deck. Stop as soon as one candidate remains; if several
     survive all opponents, pick uniformly at random. None for an empty pool.
+
+    `epsilon` is one band for every opponent, or {opponent: band} (see
+    `adaptive_epsilons`).
 
     Candidates with no recorded score against an opponent are dropped at that
     step (archive incumbents are assumed fully gauntleted).
@@ -815,10 +819,65 @@ def epsilon_lexicase_select(candidates: list[str],
         if not known:
             continue
         s_max = max(scored[n] for n in known)
-        pool = [n for n in known if scored[n] >= s_max - epsilon]
+        eps = epsilon.get(m, 0.0) if isinstance(epsilon, dict) else epsilon
+        pool = [n for n in known if scored[n] >= s_max - eps]
         if len(pool) == 1:
             return pool[0]
     return rng.choice(pool)
+
+
+def adaptive_epsilons(pool: list[str], opp_scores: dict[str, dict[str, float]],
+                      opponents: list[str], floor: float = 0.02,
+                      games: dict[str, int] | None = None,
+                      noise_sd: float = 0.35) -> dict[str, float]:
+    """Per-opponent ε band: the median absolute deviation of the pool's scores
+    against that opponent (the standard ε-lexicase choice, so the band tracks how
+    spread out the matchup is), but never below the sampling noise of one
+    incumbent's mean there — `noise_sd / sqrt(games per opponent)` at the pool's
+    median game count — nor below `floor`. Without game counts only the MAD and
+    `floor` apply."""
+    per_opp = None
+    if games and opponents:
+        known = sorted(games[n] for n in pool if games.get(n))
+        if known:
+            per_opp = max(1.0, known[len(known) // 2] / len(opponents))
+    out: dict[str, float] = {}
+    for m in opponents:
+        vals = [opp_scores[n][m] for n in pool if (opp_scores.get(n) or {}).get(m) is not None]
+        mad = 0.0
+        if vals:
+            med = float(np.median(vals))
+            mad = float(np.median([abs(v - med) for v in vals]))
+        noise = noise_sd / math.sqrt(per_opp) if per_opp else 0.0
+        out[m] = max(floor, mad, noise)
+    return out
+
+
+def shrink_opp_scores(pool: list[str], opp_scores: dict[str, dict[str, float]],
+                      opponents: list[str], games: dict[str, int],
+                      prior_games: float = 8.0) -> dict[str, dict[str, float]]:
+    """Empirical-Bayes correction for the winner's curse: each incumbent's score
+    against an opponent is pulled toward the pool mean for that opponent by
+    n / (n + prior_games), n being its games against that opponent. A thinly
+    measured elite (high, but on few games) is discounted; a well measured one
+    is left almost alone. Incumbents with unknown game counts are unchanged."""
+    out = {n: dict(opp_scores.get(n) or {}) for n in opp_scores}
+    if not opponents:
+        return out
+    for m in opponents:
+        vals = [opp_scores[n][m] for n in pool if (opp_scores.get(n) or {}).get(m) is not None]
+        if not vals:
+            continue
+        mean = sum(vals) / len(vals)
+        for n in pool:
+            sc = (opp_scores.get(n) or {}).get(m)
+            g = games.get(n)
+            if sc is None or not g:
+                continue
+            n_m = g / len(opponents)
+            w = n_m / (n_m + prior_games)
+            out[n][m] = mean + (sc - mean) * w
+    return out
 
 
 def breed_mesb_lexicase(ctx: BreedContext) -> list[Individual]:
@@ -831,7 +890,18 @@ def breed_mesb_lexicase(ctx: BreedContext) -> list[Individual]:
     so this returns a pure offspring batch.
 
     Params (ctx.strategy_params):
-      epsilon     float, default 0.04 — the lexicase tolerance band (§1.2).
+      epsilon     float, default 0.04 — the lexicase tolerance band (§1.2) — or
+              "adaptive": a per-opponent band from the pool's MAD, floored by
+              `epsilon_floor` (default 0.02) and by the incumbents' sampling
+              noise (see `adaptive_epsilons`).
+      shrink      bool, default False — discount thinly measured incumbents'
+              per-opponent scores toward the pool mean (`shrink_opp_scores`,
+              `shrink_games` pseudo-games, default 8) before selecting.
+      explore     float in [0, 1], default unset (all incumbents are one pool).
+              When set, each child's parent comes from the frontier (incumbents
+              next to an empty cell) with this probability and otherwise from the
+              top `exploit_top` share of incumbents by F (default 0.2, at least
+              3), each by ε-lexicase. 1 = widen the archive, 0 = go deep.
       land_pool   list[dict], optional — dual/fetch lands offered to the solver.
       telemetry   dict, optional — card -> removal weight for slot choice.
       one_child_per_cell
@@ -850,13 +920,31 @@ def breed_mesb_lexicase(ctx: BreedContext) -> list[Individual]:
             "mesb-lexicase needs archive/genomes/opp_scores/solver/card_meta "
             "in the breed context (the new-pipeline fields)")
     params = ctx.strategy_params
-    epsilon = float(params.get("epsilon", 0.04))
-    pool_names = [inc["name"] for inc in ctx.archive.incumbents()
-                  if inc["name"] in ctx.genomes]
+    incumbents = [inc for inc in ctx.archive.incumbents() if inc["name"] in ctx.genomes]
+    pool_names = [inc["name"] for inc in incumbents]
     if not pool_names:
         return []
     opponents = sorted({opp for n in pool_names
                         for opp in (ctx.opp_scores.get(n) or {})})
+    games = {inc["name"]: int((inc.get("meta") or {}).get("games") or 0) for inc in incumbents}
+    opp_scores = ctx.opp_scores
+    if params.get("shrink"):
+        opp_scores = shrink_opp_scores(pool_names, opp_scores, opponents, games,
+                                       float(params.get("shrink_games", 8.0)))
+    if params.get("epsilon") == "adaptive":
+        epsilon = adaptive_epsilons(pool_names, opp_scores, opponents,
+                                    float(params.get("epsilon_floor", 0.02)), games)
+    else:
+        epsilon = float(params.get("epsilon", 0.04))
+    explore = params.get("explore")
+    exploit_pool = frontier_pool = None
+    if explore is not None:
+        explore = min(1.0, max(0.0, float(explore)))
+        by_f = sorted(incumbents, key=lambda i: (-i["F"], i["name"]))
+        top_n = max(3, int(math.ceil(float(params.get("exploit_top", 0.2)) * len(by_f))))
+        exploit_pool = [i["name"] for i in by_f[:top_n]]
+        edge = {i["name"] for i in ctx.archive.frontier()}
+        frontier_pool = [n for n in pool_names if n in edge] or pool_names
     mutator = VectorMutator(ctx.graph, ctx.card_meta, ctx.rng, budget=ctx.budget,
                             telemetry=params.get("telemetry"))
 
@@ -879,7 +967,10 @@ def breed_mesb_lexicase(ctx: BreedContext) -> list[Individual]:
                 break
             children.append(_child(parent))
     while len(children) < ctx.population_size:
-        parent = epsilon_lexicase_select(pool_names, ctx.opp_scores, opponents,
+        candidates = pool_names
+        if explore is not None:
+            candidates = frontier_pool if ctx.rng.random() < explore else exploit_pool
+        parent = epsilon_lexicase_select(candidates, opp_scores, opponents,
                                          epsilon, ctx.rng)
         if parent is None:
             break
@@ -1114,12 +1205,14 @@ def fitness_from_rows_detailed(rows: list[str], candidates: list[str],
             F = float(arr.mean() - lambda_consistency * arr.std())
         else:
             F = 0.0
+        size_pen = 0.0
         if size_penalty_k > 0.0 and decks is not None:
             deck = decks.get(c)
             if deck:
                 size = sum(deck.values())
                 if size > size_penalty_target:
-                    F -= size_penalty_k * (size - size_penalty_target)
+                    size_pen = size_penalty_k * (size - size_penalty_target)
+                    F -= size_pen
         turn_vals = [t for (_o, _u, _s, t) in rs if t is not None]
         behavior_x = (sum(turn_vals) / len(turn_vals)) if turn_vals else None
         behavior_y = (composition_ratio(decks.get(c, {}), card_meta)
@@ -1130,8 +1223,9 @@ def fitness_from_rows_detailed(rows: list[str], candidates: list[str],
             "wins": wins, "losses": losses, "draws": draws, "games": n,
             "incomplete": n < expected_per_candidate,
             "fitness": (wins + 0.5 * draws) / n if n else 0.0,
-            "F": F, "s_per_opp": s_per_opp,
-            "s_games": [r[2] for r in rs],  # per-game continuous scores, for the UCB gate
+            "F": F, "s_per_opp": s_per_opp, "size_penalty": size_pen,
+            "s_n_per_opp": {opp: len(v) for opp, v in by_opp.items()},
+            "s_games": [r[2] for r in rs],  # per-game continuous scores, for the racing bounds
             "behavior_x": behavior_x, "behavior_y": behavior_y,
             "behavior_z": behavior_z,
         }
@@ -1140,35 +1234,70 @@ def fitness_from_rows_detailed(rows: list[str], candidates: list[str],
 
 # ── statistical racing (PLAN.md §3) ────────────────────────────────────────
 
-def hoeffding_ucb(scores: list[float], confidence: float = 0.90) -> float:
-    """Hoeffding upper confidence bound on the mean of [0,1] scores.
+# Per-game scores are continuous in [0, 1]; a handful of prior pseudo-games at
+# this spread keep the variance estimate sane when only a few games exist.
+_PRIOR_SD = 0.35
+_PRIOR_GAMES = 10
 
-    The funnel's Stage 1 gate (PLAN.md §3): a candidate advances only while
-    this bound is not below the target cell incumbent's fitness, so a genuinely
-    strong deck is not culminated on sampling noise. An empty score list
-    returns the optimistic 1.0 — an unmeasured candidate is never discarded.
+
+def f_estimate(stat: dict, lambda_consistency: float) -> tuple[float, float]:
+    """(F_hat, se) for one ``fitness_from_rows_detailed`` entry.
+
+    F is the mean of per-opponent scores minus ``lambda_consistency`` times
+    their spread, minus the size penalty. The spread of per-opponent means
+    overstates true inconsistency when each mean rests on a few games (pure
+    sampling noise adds variance), so it is debiased by the expected sampling
+    variance before the penalty is applied. ``se`` is the standard error of
+    the mean of per-opponent means, from the (regularised) per-game variance.
+    An unmeasured candidate returns (1.0, 1.0): optimistic and never culled.
     """
-    if not scores:
-        return 1.0
-    n = len(scores)
-    mean = sum(scores) / n
-    delta = 1.0 - confidence
-    radius = math.sqrt(math.log(2.0 / delta) / (2.0 * n))
-    return min(1.0, mean + radius)
+    games = stat.get("s_games") or []
+    per_opp = stat.get("s_per_opp") or {}
+    counts = stat.get("s_n_per_opp") or {}
+    n = len(games)
+    if n == 0 or not per_opp:
+        return 1.0, 1.0
+    mean_g = sum(games) / n
+    ss = sum((g - mean_g) ** 2 for g in games)
+    var_game = (ss + _PRIOR_GAMES * _PRIOR_SD ** 2) / (n - 1 + _PRIOR_GAMES)
+    means = np.array(list(per_opp.values()), dtype=float)
+    ks = np.array([max(1, counts.get(opp, 1)) for opp in per_opp], dtype=float)
+    noise = float(np.mean(var_game / ks))
+    sd_true = math.sqrt(max(0.0, float(means.var()) - noise))
+    f_hat = float(means.mean()) - lambda_consistency * sd_true - stat.get("size_penalty", 0.0)
+    se = math.sqrt(float(np.sum(var_game / ks))) / len(means)
+    return f_hat, se
 
 
-def race_checkpoint(scores: list[float], incumbent_F: float | None,
-                    confidence: float = 0.90) -> bool:
-    """PLAN.md §3.7's racing decision: keep racing (True) or cull (False)?
+def race_checkpoint(stat: dict, incumbent: dict | None,
+                    lambda_consistency: float, confidence: float = 0.90) -> bool:
+    """Keep racing (True) or cull (False)?
 
-    With no incumbent to beat the race always continues; otherwise the
-    candidate survives while its Hoeffding upper bound is not below the
-    incumbent's fitness — an optimistic deck is never culled on sampling
-    noise. The funnel's Stage 1 gate calls this per candidate; Stage 2 uses
-    the same rule at its completion checkpoint."""
-    if incumbent_F is None:
+    `incumbent` is the target archive cell's incumbent ({"F": ..., "meta":
+    {"games": ...}}) or None. With no incumbent to beat the candidate always
+    continues; otherwise it is culled once its one-sided upper confidence bound
+    on the F *difference* is negative. The incumbent's own uncertainty is
+    included when its game count is known (older archive rows may lack it, in
+    which case its F is treated as exact): its standard error is taken as the
+    candidate's, rescaled by sqrt(candidate games / incumbent games)."""
+    if incumbent is None:
         return True
-    return hoeffding_ucb(scores, confidence) >= incumbent_F
+    f_hat, se = f_estimate(stat, lambda_consistency)
+    inc_games = (incumbent.get("meta") or {}).get("games")
+    n = len(stat.get("s_games") or [])
+    if inc_games and n:
+        se = math.sqrt(se ** 2 + (se ** 2) * n / inc_games)
+    return f_hat + NormalDist().inv_cdf(confidence) * se >= incumbent["F"]
+
+
+def race_precise(stat: dict, lambda_consistency: float, margin: float,
+                 confidence: float = 0.90) -> bool:
+    """True once the two-sided confidence interval on F is within +/- `margin`,
+    so further games would not change the estimate materially."""
+    if not (stat.get("s_games") or []):
+        return False
+    _, se = f_estimate(stat, lambda_consistency)
+    return NormalDist().inv_cdf(0.5 + confidence / 2.0) * se <= margin
 
 
 # ── MAP-Elites archive (PLAN.md §1.1) ───────────────────────────────────────
@@ -1261,6 +1390,25 @@ class MESBArchive:
     def incumbents(self) -> list[dict]:
         """One dict per occupied cell: {name, F, coords, meta}."""
         return list(self.cells.values())
+
+    def frontier(self) -> list[dict]:
+        """Incumbents with at least one empty in-grid neighbour cell (one step
+        along a single axis): the edge of the explored region, where a child is
+        most likely to land somewhere new."""
+        out = []
+        for cell, inc in self.cells.items():
+            for d in range(self.n_dim):
+                for step in (-1, 1):
+                    c = cell[d] + step
+                    if 0 <= c < self.grid_shape[d]:
+                        nb = cell[:d] + (c,) + cell[d + 1:]
+                        if nb not in self.cells:
+                            out.append(inc)
+                            break
+                else:
+                    continue
+                break
+        return out
 
     def __len__(self) -> int:
         return len(self.cells)

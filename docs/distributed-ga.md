@@ -382,9 +382,28 @@ worth measuring:
   cap, and a `castability` score ≥ the `castability_min` knob (default 0.85).
   File seeds bypass the gate — they are curated, engine-validated inputs.
 - **Stage 1** — each candidate plays `stage1_games_per_opp` games against
-  the incumbent of its archive cell; candidates whose Hoeffding upper
-  confidence bound (`ucb` knob, default 0.90) falls below the incumbent's
-  fitness are culled via `race_checkpoint`.
+  the incumbent of its archive cell; candidates whose normal-approximation upper
+  confidence bound on `F` (`ucb` knob, default 0.90) falls below the
+  incumbent's fitness are culled via `race_checkpoint`. In spec mode, racing
+  also stops once the confidence interval on `F` is within `race_margin`
+  (default ±0.05; `race_precise`), with `max_games` as the hard cap.
+- **Continuous racing (spec mode, `continuous`, default true)** — there are
+  no stage or step barriers. When a candidate's in-flight games fall to 25% of
+  its last increment (`FLOW_TRIGGER`) it is judged on the games already
+  finished, then stopped or given its next increment while stragglers still
+  run. The generation settles when every candidate has stopped and no unit is
+  unsettled; the game-floor top-up fires as soon as every candidate has been
+  through the stage-1 gate. State lives in the `spec_flow_<epoch>_<gen>` meta
+  row and phase `flow`. `"continuous": false` restores the barrier phases
+  (`stage1`, `race:N`); generations already in those phases finish under them.
+- **Pipelined breeding (`prebreed_low_water`, default 40; 0 disables)** — once
+  a continuous generation's unassigned queue falls to that many units and every
+  candidate has passed the stage-1 gate, the next generation is bred and its
+  stage-1 games queued before the current one settles (marker meta
+  `spec_prebred_<epoch>_<gen>`). Children are bred from the archive without the
+  tail's last settlements; the advance adopts the pre-bred batch and judges
+  its finished games against the then-current archive. Not done before a
+  Hall-of-Fame generation, whose event changes the gauntlet.
 - **Stage 2** — survivors race the remaining games (per-candidate budget
   capped by `stage2_max_games`); the full per-opponent scores drive
   ε-lexicase and the archive.
@@ -413,8 +432,28 @@ already has evaluated candidates, run `tools/distributed/apply_size_penalty.py`
 (recomputes stored F from `opp_scores_json`, idempotent and retunable).
 
 `breed_params` additionally accepts `epsilon` (overrides
-`lexicase_epsilon`), `land_pool` (dual/fetch lands offered to the solver)
-and `telemetry` (card → removal weight for mutation slot choice).
+`lexicase_epsilon`; `"adaptive"` gives a per-opponent band from the pool's MAD,
+floored by `epsilon_floor` (default 0.02) and by the incumbents' sampling noise
+using the `games` count in cell metadata), `shrink` / `shrink_games` (discount
+thinly measured incumbents' per-opponent scores toward the pool mean),
+`explore` (0–1; the share of children whose parent comes from the frontier —
+incumbents beside an empty cell — with the rest drawn from the top
+`exploit_top` fraction by `F`, default 0.2; unset keeps one undivided pool),
+`one_child_per_cell`, `land_pool` (dual/fetch lands offered to the solver) and
+`telemetry` (card → removal weight for mutation slot choice).
+
+The selection knobs can be changed on a running epoch (admin token) and apply
+from the next breeding:
+
+```
+POST /admin/api/epochs/<id>/breed_params
+{"params": {"epsilon": "adaptive", "shrink": true, "explore": 0.3}}
+```
+
+A `null` value removes a key. `explore` is the exploration/exploitation dial:
+raise it to widen the archive, lower it to go deep on the strongest cells.
+`tools/swap_deltas.py <c2.db>` logs which card swaps moved per-opponent scores
+across all evaluated parent → child pairs (read-only; no behaviour change).
 
 ## Querying results
 

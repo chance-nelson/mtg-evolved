@@ -41,7 +41,10 @@ SPEC_BASELINE: dict = {
     "max_games": 160,               # per-child cap (16 x M)
     "empty_cell_min_games": 80,     # 4 rotations before inserting into an empty cell
     "lexicase_epsilon": 0.04,       # ε-lexicase band
-    "ucb": 0.90,                    # racing confidence bound (UCB90)
+    "ucb": 0.90,                    # racing confidence level (cull bound and margin interval)
+    "prebreed_low_water": 40,       # breed the next gen once this few units are unassigned (0: off)
+    "continuous": True,             # per-candidate racing, no phase barriers (False: stage/step barriers)
+    "race_margin": 0.05,            # stop racing once the CI on F is within +/- this
     "max_generations": 200,
     "hof_interval": 25,             # Hall-of-Fame injection / Nash re-prune period
     "warmup_gens": 15,              # gens 1..15: no over-generation (§2.1)

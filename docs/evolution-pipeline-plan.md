@@ -283,7 +283,7 @@ produce legal offspring on a fixture deck.
   `F` beats it. Append to the replay/log store.
 
 **Where.**
-- UCB / racing math: `tools/deck_ga.py` (`hoeffding_ucb`, `race_checkpoint`) —
+- UCB / racing math: `tools/deck_ga.py` (`f_estimate`, `race_checkpoint`, `race_precise`) —
   numpy, hermetic.
 - C2 orchestration: `c2_core._enqueue_games` gains a `stage` parameter; new
   `stage` column on `work_units` (default 1). `check_generations` splits into

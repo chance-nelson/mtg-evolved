@@ -61,6 +61,11 @@ Endpoints (all JSON):
   Admin endpoints (server token only — api keys get 403):
   POST /api/epochs      <EpochConfig fields>       -> {epoch_id, run_id, run_dir}
   POST /api/epochs/<id>/stop -> {ok, status}
+  POST /admin/api/epochs/<id>/breed_params {params: {...}}
+                                       -> {ok, breed_params}  (merge breeding
+         knobs into a running epoch: epsilon, epsilon_floor, shrink,
+         shrink_games, explore, exploit_top, one_child_per_cell; null removes
+         a key; applies from the next breeding)
   POST /admin/api/candidate/<id>/note {nickname?, favorite?}
                                        -> {note}  (panel rename/star; either
          field optional — empty nickname clears it)
@@ -530,6 +535,8 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(self._handle_create_holdout, admin=True)
         elif path.startswith("/api/epochs/") and path.endswith("/stop"):
             self._guarded(self._handle_stop_epoch, admin=True)
+        elif path.startswith("/admin/api/epochs/") and path.endswith("/breed_params"):
+            self._guarded(self._handle_breed_params, admin=True)
         elif path.startswith("/admin/api/epochs/") and path.endswith("/delete"):
             self._guarded(self._handle_delete_epoch, admin=True)
         elif path == "/admin/api/keys":
@@ -706,6 +713,14 @@ class Handler(BaseHTTPRequestHandler):
         epoch_id = int(self.path.split("/")[3])
         result = self.state.stop_epoch(epoch_id)
         self._send(200, result)
+
+    def _handle_breed_params(self):
+        try:
+            epoch_id = int(self.path.split("?")[0].split("/")[4])
+        except (ValueError, IndexError):
+            raise C2Error("bad epoch id", 404)
+        body = self._read_json()
+        self._send(200, self.state.update_breed_params(epoch_id, body.get("params")))
 
     def _handle_delete_epoch(self, preview: bool = False):
         """Delete one epoch and everything it owns; preview=True only counts.

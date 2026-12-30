@@ -1008,8 +1008,9 @@ class C2State:
         bounds = self.conn.execute(
             "SELECT value FROM meta WHERE key=?", (f"archive_bounds_{epoch_id}",)).fetchone()
         rows = self.conn.execute(
-            "SELECT cell_x, cell_y, cell_z, cand_id, name, behavior_x, behavior_y, "
-            "behavior_z, fitness_F FROM archive_members WHERE epoch_id=?",
+            "SELECT a.cell_x, a.cell_y, a.cell_z, a.cand_id, a.name, a.behavior_x, "
+            "a.behavior_y, a.behavior_z, a.fitness_F, c.games FROM archive_members a "
+            "LEFT JOIN candidates c ON c.cand_id = a.cand_id WHERE a.epoch_id=?",
             (epoch_id,)).fetchall()
         if bounds is None or not rows:
             return archive
@@ -1019,14 +1020,18 @@ class C2State:
         archive.bounds = ([list(x) for x in b["bounds"]] if "bounds" in b
                           else [b["x"], b["y"]])
         n_dim = archive.n_dim
-        for cx, cy, cz, cand_id, name, bx, by, bz, f in rows:
+        for cx, cy, cz, cand_id, name, bx, by, bz, f, games in rows:
+            # games is NULL for rows whose candidate is missing; the incumbent's
+            # uncertainty is then simply unknown (race_checkpoint treats F as exact).
+            meta = {"cand_id": cand_id}
+            if games:
+                meta["games"] = int(games)
             if n_dim == 2:
                 archive.cells[(cx, cy)] = {"name": name, "F": f, "coords": (bx, by),
-                                           "meta": {"cand_id": cand_id}}
+                                           "meta": meta}
             else:
                 archive.cells[(cx, cy, cz)] = {"name": name, "F": f,
-                                               "coords": (bx, by, bz),
-                                               "meta": {"cand_id": cand_id}}
+                                               "coords": (bx, by, bz), "meta": meta}
         return archive
 
     def _save_archive(self, epoch_id: int, archive) -> None:
@@ -1250,7 +1255,7 @@ class C2State:
                 self._advance_tournaments_for_match(tourney_match_id)
             if epoch_id is not None:
                 self._ingest_game(epoch_id, row)
-                self.check_generations(epoch_id)
+                self.check_generations(epoch_id, candidate=candidate)
         return {"accepted": True, "reason": "ok"}
 
     def _ga(self) -> "GARunDB":
@@ -1415,6 +1420,51 @@ class C2State:
         ).fetchall()
         return [e for e in (self.epoch(r[0]) for r in rows) if e]
 
+    #: Breeding knobs that may be changed on a running epoch, with their checks.
+    LIVE_BREED_PARAMS = {
+        "epsilon": lambda v: v == "adaptive" or (isinstance(v, (int, float)) and 0 <= v <= 1),
+        "epsilon_floor": lambda v: isinstance(v, (int, float)) and 0 <= v <= 1,
+        "shrink": lambda v: isinstance(v, bool),
+        "shrink_games": lambda v: isinstance(v, (int, float)) and v >= 0,
+        "explore": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 1,
+        "exploit_top": lambda v: isinstance(v, (int, float)) and 0 < v <= 1,
+        "one_child_per_cell": lambda v: isinstance(v, bool),
+    }
+
+    def update_breed_params(self, epoch_id: int, params: dict) -> dict:
+        """Merge `params` into a running epoch's `breed_params`; a null value
+        removes the key. Takes effect at the next breeding (config is re-read
+        each time). Only the knobs in LIVE_BREED_PARAMS are accepted."""
+        if not isinstance(params, dict) or not params:
+            raise C2Error("params must be a non-empty JSON object")
+        for k, v in params.items():
+            check = self.LIVE_BREED_PARAMS.get(k)
+            if check is None:
+                raise C2Error(f"breed param {k!r} cannot be changed live; "
+                              f"allowed: {sorted(self.LIVE_BREED_PARAMS)}")
+            if v is not None and not check(v):
+                raise C2Error(f"bad value for breed param {k!r}: {v!r}")
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT status, config_json FROM epochs WHERE epoch_id=?",
+                (epoch_id,)).fetchone()
+            if row is None:
+                raise C2Error(f"no epoch {epoch_id}", 404)
+            if row[0] != "running":
+                raise C2Error(f"epoch {epoch_id} is {row[0]}, not running", 409)
+            cfg = json.loads(row[1])
+            merged = dict(cfg.get("breed_params") or {})
+            for k, v in params.items():
+                if v is None:
+                    merged.pop(k, None)
+                else:
+                    merged[k] = v
+            cfg["breed_params"] = merged
+            self.conn.execute("UPDATE epochs SET config_json=? WHERE epoch_id=?",
+                              (json.dumps(cfg), epoch_id))
+            self.conn.commit()
+        return {"ok": True, "breed_params": merged}
+
     def stop_epoch(self, epoch_id: int) -> dict:
         with self._lock:
             row = self.conn.execute("SELECT status FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()
@@ -1462,12 +1512,17 @@ class C2State:
             # Spec mode plans + enqueues the generation itself (over-generation
             # ramp, gauntlet racing, gen-0 tier seeds); the shared block below
             # is the legacy/funnel path.
-            self._advance_spec_generation(epoch_id, current_gen, next_gen,
-                                          config, run_id, cand_dir)
+            prebred = self._spec_meta_get(epoch_id, next_gen, "prebred") is not None
+            if not prebred:
+                self._advance_spec_generation(epoch_id, current_gen, next_gen,
+                                              config, run_id, cand_dir)
             self.conn.execute(
                 "UPDATE epochs SET current_generation=? WHERE epoch_id=?",
                 (next_gen, epoch_id))
             self.conn.commit()
+            if prebred:
+                # Its stage-1 games may already be done: judge them now.
+                self._spec_flow(epoch_id, next_gen, config)
             return
 
         population = self._population_for(epoch_id, run_id, config, current_gen, next_gen)
@@ -1710,7 +1765,7 @@ class C2State:
         finally:
             db.close()
 
-    def check_generations(self, epoch_id: int) -> None:
+    def check_generations(self, epoch_id: int, candidate: str | None = None) -> None:
         """If the current generation has no unsettled units left, finish it
         (fitness, champion, breed) — which enqueues the next generation.
 
@@ -1727,7 +1782,7 @@ class C2State:
         gen = epoch[1]
         config = EpochConfig(**json.loads(epoch[2]))
         if self._use_spec(config):
-            self._check_spec_generation(epoch_id, gen, config)
+            self._check_spec_generation(epoch_id, gen, config, candidate)
             return
         if self._use_funnel(config):
             self._check_funnel_generation(epoch_id, gen, config)
@@ -1830,8 +1885,7 @@ class C2State:
             coords = archive.coords_from(s)
             cell = archive.locate_cell(*coords) if coords is not None else None
             incumbent = archive.cells.get(cell) if cell is not None else None
-            incumbent_f = incumbent["F"] if incumbent is not None else None
-            if deck_ga.race_checkpoint(s["s_games"], incumbent_f, confidence):
+            if deck_ga.race_checkpoint(s, incumbent, config.fitness_lambda, confidence):
                 survivors.append(name)
         return survivors
 
@@ -1967,7 +2021,11 @@ class C2State:
             per_opp = max(1, int(profile["stage1_games"]) // max(1, len(opps)))
             self._enqueue_gauntlet_games(epoch_id, next_gen, names, config, opps,
                                          stage=1, games_per_opp=per_opp)
-            self._set_funnel_phase(epoch_id, next_gen, "stage1")
+            if profile["continuous"]:
+                self._spec_flow_init(epoch_id, next_gen, config, names, mgr, profile)
+                self._set_funnel_phase(epoch_id, next_gen, "flow")
+            else:
+                self._set_funnel_phase(epoch_id, next_gen, "stage1")
 
     def _spec_gen0_population(self, config: EpochConfig, rng: random.Random,
                               profile) -> tuple[list, list[str]]:
@@ -2058,13 +2116,22 @@ class C2State:
                         break
         return out
 
-    def _check_spec_generation(self, epoch_id: int, gen: int, config: EpochConfig) -> None:
+    def _check_spec_generation(self, epoch_id: int, gen: int, config: EpochConfig,
+                               candidate: str | None = None) -> None:
         """Drive a spec-mode generation through its phase state machine. Caller
         holds no lock (same contract as `_check_funnel_generation`)."""
         phase = self.conn.execute(
             "SELECT phase FROM generation_funnel WHERE epoch_id=? AND generation=?",
             (epoch_id, gen)).fetchone()
         phase = phase[0] if phase else "stage1"
+        if phase == "flow":
+            with self._lock:
+                row = self.conn.execute(
+                    "SELECT status, current_generation FROM epochs WHERE epoch_id=?",
+                    (epoch_id,)).fetchone()
+                if row is not None and row[0] == "running" and row[1] == gen:
+                    self._spec_flow(epoch_id, gen, config, candidate)
+            return
         if phase == "done" or self._unsettled(epoch_id, gen) > 0:
             return
         with self._lock:
@@ -2132,6 +2199,188 @@ class C2State:
             db.close()
         return names
 
+    # -- continuous racing (spec "continuous": True) ------------------------------
+    # No phase barriers: every candidate advances on its own. Whenever its
+    # in-flight games drop to a fraction of the last increment it is judged on
+    # the games already finished, then either stopped or handed its next
+    # increment while the stragglers are still running. The generation settles
+    # once every candidate has stopped and no unit is unsettled.
+
+    FLOW_TRIGGER = 0.25  # judge a candidate when <= this share of its last increment is in flight
+
+    def _spec_flow_init(self, epoch_id: int, gen: int, config: EpochConfig,
+                        names: list[str], mgr, profile) -> None:
+        a = max(1, len(mgr.active()))
+        state = {
+            "a": a,
+            "s1_per_opp": max(1, int(profile["stage1_games"]) // a),
+            "step_per_opp": max(1, int(profile["race_step"]) // a),
+            "max_per_opp": max(1, int(profile["max_games"]) // a),
+            "empty_per_opp": max(1, int(profile["empty_cell_min_games"]) // a),
+            "topup_wave": 0,
+            "cands": {},
+        }
+        for n in names:
+            state["cands"][n] = {"enq": state["s1_per_opp"], "last": state["s1_per_opp"] * a,
+                                 "target": None, "st": "s1", "out": None}
+        self._spec_meta_put(epoch_id, gen, "flow", state)
+
+    def _spec_flow_inflight(self, epoch_id: int, gen: int, name: str) -> int:
+        return self.conn.execute(
+            """SELECT COUNT(*) FROM work_units WHERE epoch_id=? AND generation=?
+               AND candidate=? AND state IN ('pending','assigned')""",
+            (epoch_id, gen, name)).fetchone()[0]
+
+    def _spec_flow(self, epoch_id: int, gen: int, config: EpochConfig,
+                   candidate: str | None = None) -> None:
+        """Advance a continuous-racing generation. Caller holds the lock.
+        `candidate` is the one whose result just landed; None (the server tick)
+        sweeps every candidate, which also recovers from a missed trigger."""
+        state = self._spec_meta_get(epoch_id, gen, "flow")
+        if state is None:
+            return
+        cands = state["cands"]
+        if candidate is not None and candidate not in cands:
+            return  # a pre-bred next-generation game: its generation is not current yet
+        names = [candidate] if candidate is not None else list(cands)
+        changed = False
+        for name in names:
+            c = cands[name]
+            if c["st"] == "done":
+                continue
+            if self._spec_flow_inflight(epoch_id, gen, name) > self.FLOW_TRIGGER * c["last"]:
+                continue
+            self._spec_flow_judge(epoch_id, gen, config, state, name)
+            changed = True
+        if changed or candidate is None:
+            if self._spec_flow_topup(epoch_id, gen, config, state):
+                changed = True
+        if changed:
+            self._spec_meta_put(epoch_id, gen, "flow", state)
+        self._spec_prebreed(epoch_id, gen, config, state)
+        if (all(c["st"] == "done" for c in cands.values())
+                and self._unsettled(epoch_id, gen) == 0):
+            # Settlement reads the legacy "race" record: a candidate is complete
+            # when its games meet its target, so stops short of the budget (stage-1
+            # culls, margin stops) record what was actually queued.
+            targets = {n: (c["target"] if c["out"] in ("culled", "budget") and c["target"]
+                           else c["enq"] * state["a"]) for n, c in cands.items()
+                       if not (c["out"] == "culled" and c["target"] is None)}
+            record = {"targets": targets, "active": [], "a": state["a"]}
+            if state["topup_wave"]:
+                record["topup_wave"] = state["topup_wave"]
+            self._spec_meta_put(epoch_id, gen, "race", record)
+            self._settle_spec_generation(epoch_id, gen, config)
+
+    def _spec_prebreed(self, epoch_id: int, gen: int, config: EpochConfig,
+                       state: dict) -> None:
+        """Pipelined breeding: once the current generation's unassigned queue runs
+        low (`prebreed_low_water` units) and every candidate has been through the
+        stage-1 gate, breed and queue the next generation's stage 1 so workers
+        have work while the tail finishes. Children come from the archive as it
+        stands (without this generation's last settlements). Skipped before a
+        Hall-of-Fame event, since that changes the gauntlet the children would
+        race."""
+        profile = self._spec_profile(config)
+        low_water = int(profile["prebreed_low_water"])
+        nxt = gen + 1
+        if (low_water <= 0 or nxt >= config.max_generations
+                or any(c["st"] == "s1" for c in state["cands"].values())
+                or (gen > 0 and gen % int(profile["hof_interval"]) == 0)
+                or self._spec_meta_get(epoch_id, nxt, "prebred") is not None):
+            return
+        pending = self.conn.execute(
+            "SELECT COUNT(*) FROM work_units WHERE epoch_id=? AND generation=? "
+            "AND state='pending'", (epoch_id, gen)).fetchone()[0]
+        if pending > low_water:
+            return
+        run_id = self.conn.execute(
+            "SELECT run_id FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()[0]
+        run_dir = Path(self.conn.execute(
+            "SELECT run_dir FROM runs WHERE run_id=?", (run_id,)).fetchone()[0])
+        cand_dir = run_dir / f"gen-{nxt}" / "candidates"
+        cand_dir.mkdir(parents=True, exist_ok=True)
+        self._spec_meta_put(epoch_id, nxt, "prebred", True)
+        self._advance_spec_generation(epoch_id, gen, nxt, config, run_id, cand_dir)
+
+    def _spec_flow_judge(self, epoch_id: int, gen: int, config: EpochConfig,
+                         state: dict, name: str) -> None:
+        """Stage-1 gate or racing checkpoint for one candidate; either stops it or
+        queues its next increment."""
+        c = state["cands"][name]
+        profile = self._spec_profile(config)
+        ucb = float(profile["ucb"])
+        margin = float(profile["race_margin"])
+        a = state["a"]
+        run_id = self.conn.execute(
+            "SELECT run_id FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()[0]
+        rows = [r[0] for r in self.conn.execute(
+            """SELECT row_text FROM work_units
+               WHERE epoch_id=? AND generation=? AND candidate=? AND state='done'
+                 AND row_text IS NOT NULL""", (epoch_id, gen, name)).fetchall()]
+        stats = deck_ga.fitness_from_rows_detailed(
+            rows, [name], expected_per_candidate=0,
+            decks=self._candidate_decks(run_id, gen, [name]),
+            card_meta=self.card_meta, lambda_consistency=config.fitness_lambda,
+            size_penalty_k=config.size_penalty_k,
+            size_penalty_target=config.size_penalty_target)
+        s = stats[name]
+        archive = self._load_archive(epoch_id, config)
+        coords = archive.coords_from(s)
+        cell = archive.locate_cell(*coords) if coords is not None else None
+        inc = archive.cells.get(cell) if cell is not None else None
+        if not deck_ga.race_checkpoint(s, inc, config.fitness_lambda, ucb):
+            c["st"], c["out"] = "done", "culled"
+            return
+        if c["st"] == "s1":
+            c["st"] = "race"
+            c["target"] = (state["empty_per_opp"] if inc is None else state["max_per_opp"]) * a
+        elif c["enq"] * a >= c["target"]:
+            c["st"], c["out"] = "done", "budget"
+            return
+        elif deck_ga.race_precise(s, config.fitness_lambda, margin, ucb):
+            c["st"], c["out"] = "done", "precise"
+            return
+        if c["enq"] * a >= c["target"]:
+            c["st"], c["out"] = "done", "budget"
+            return
+        step = state["step_per_opp"]
+        opps = self._gauntlet_opponents(config, self._load_gauntlet(epoch_id, config))
+        self._enqueue_gauntlet_games(epoch_id, gen, [name], config, opps, stage=2,
+                                     games_per_opp=step, offset=c["enq"])
+        c["enq"] += step
+        c["last"] = step * a
+
+    def _spec_flow_topup(self, epoch_id: int, gen: int, config: EpochConfig,
+                         state: dict) -> bool:
+        """Game-floor top-up: once every candidate has been through the stage-1
+        gate, breed an extra batch while the racers' projected total is short."""
+        cands = state["cands"]
+        floor = int(getattr(config, "min_games_per_gen", 0) or 0)
+        if floor <= 0 or state["topup_wave"] >= 3 or any(c["st"] == "s1" for c in cands.values()):
+            return False
+        a = state["a"]
+        projected = sum(c["target"] for c in cands.values() if c["target"])
+        if projected >= floor:
+            return False
+        empty_target = state["empty_per_opp"] * a
+        run_id = self.conn.execute(
+            "SELECT run_id FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()[0]
+        mgr = self._load_gauntlet(epoch_id, config)
+        new_names = self._spec_breed_topup(
+            epoch_id, gen, config, max(1, -(-(floor - projected) // empty_target)), run_id)
+        state["topup_wave"] += 1
+        if not new_names:
+            state["topup_wave"] = 3
+            return True
+        opps = self._gauntlet_opponents(config, mgr)
+        self._enqueue_gauntlet_games(epoch_id, gen, new_names, config, opps, stage=1,
+                                     games_per_opp=state["s1_per_opp"])
+        for n in new_names:
+            cands[n] = {"enq": state["s1_per_opp"], "last": state["s1_per_opp"] * a,
+                        "target": None, "st": "s1", "out": None}
+        return True
+
     def _spec_stage1_gate(self, epoch_id: int, gen: int, config: EpochConfig) -> None:
         """Stage 1 -> Stage 2 gate: keep candidates whose stage-1 Hoeffding UCB
         is not below their target cell's incumbent, then start incremental
@@ -2173,8 +2422,7 @@ class C2State:
             coords = archive.coords_from(s)
             cell = archive.locate_cell(*coords) if coords is not None else None
             inc = archive.cells.get(cell) if cell is not None else None
-            inc_f = inc["F"] if inc is not None else None
-            if not deck_ga.race_checkpoint(s["s_games"], inc_f, ucb):
+            if not deck_ga.race_checkpoint(s, inc, config.fitness_lambda, ucb):
                 continue  # culled on stage-1 noise vs the cell incumbent
             survivors.append(name)
             targets[name] = (empty_per_opp if inc is None else max_per_opp) * a
@@ -2230,6 +2478,7 @@ class C2State:
         s1_per_opp = int(state["s1_per_opp"])
         profile = self._spec_profile(config)
         ucb = float(profile["ucb"])
+        margin = float(profile["race_margin"])
         rows = [r[0] for r in self.conn.execute(
             """SELECT row_text FROM work_units
                WHERE epoch_id=? AND generation=? AND stage IN (1,2) AND state='done'
@@ -2250,10 +2499,15 @@ class C2State:
             coords = archive.coords_from(s)
             cell = archive.locate_cell(*coords) if coords is not None else None
             inc = archive.cells.get(cell) if cell is not None else None
-            inc_f = inc["F"] if inc is not None else None
-            if not deck_ga.race_checkpoint(s["s_games"], inc_f, ucb):
+            if not deck_ga.race_checkpoint(s, inc, config.fitness_lambda, ucb):
                 continue  # culled at this checkpoint
+            if deck_ga.race_precise(s, config.fitness_lambda, margin, ucb):
+                # F is pinned to within +/- margin: more games add little. The
+                # candidate is complete at the games it played, not its budget.
+                targets[name] = s["games"]
+                continue
             racing.append(name)
+        state["targets"] = targets
         if racing:
             mgr = self._load_gauntlet(epoch_id, config)
             opps = self._gauntlet_opponents(config, mgr)
@@ -2582,7 +2836,8 @@ class C2State:
                 cell = archive.locate_cell(*coords)
                 if cell is None:
                     continue
-                archive.try_insert(n, stats[n]["F"], *coords, meta={"cand_id": name_to_cand[n]})
+                archive.try_insert(n, stats[n]["F"], *coords,
+                                   meta={"cand_id": name_to_cand[n], "games": stats[n]["games"]})
                 db.conn.execute(
                     "UPDATE candidates SET cell_x=?, cell_y=?, cell_z=? WHERE cand_id=?",
                     (cell[0], cell[1], cell[2] if len(cell) > 2 else None, name_to_cand[n]))

@@ -337,6 +337,99 @@ class TestSpecGameFloor(SpecFixture):
             self.spec_config(min_games_per_gen=-1).validate()
 
 
+class TestSpecContinuousRacing(SpecFixture):
+    """Per-candidate racing: no stage/step barriers."""
+
+    def _submit(self, where, params=()):
+        from test_distributed import fake_row
+        units = self.state.conn.execute(
+            "SELECT game_id, candidate, deck_a_json, deck_b_json, seed FROM work_units "
+            "WHERE state='pending' AND " + where, params).fetchall()
+        for game_id, cand, da, db_, seed in units:
+            unit = {"game_id": game_id, "seed": seed,
+                    "deck_a": json.loads(da), "deck_b": json.loads(db_)}
+            seat = 0 if json.loads(da)["name"] == cand else 1
+            self.state.submit_result(game_id, "t", fake_row(unit, seat))
+        return len(units)
+
+    def test_next_increment_queued_while_stragglers_run(self):
+        epoch_id = self.state.create_epoch(self.spec_config(max_generations=3))["epoch_id"]
+        self._submit("generation=0")
+        self.assertEqual(self._phase(epoch_id, 1), "flow")
+        cand = self.state.conn.execute(
+            "SELECT DISTINCT candidate FROM work_units WHERE generation=1 "
+            "ORDER BY candidate").fetchone()[0]
+        stage1 = self.state.conn.execute(
+            "SELECT game_id FROM work_units WHERE generation=1 AND candidate=? AND stage=1",
+            (cand,)).fetchall()
+        self.assertEqual(len(stage1), 4)
+        # Finish all but one stage-1 game: the straggler must not hold the candidate.
+        from test_distributed import fake_row
+        for (game_id,) in stage1[:-1]:
+            row = self.state.conn.execute(
+                "SELECT game_id, candidate, deck_a_json, deck_b_json, seed FROM work_units "
+                "WHERE game_id=?", (game_id,)).fetchone()
+            unit = {"game_id": row[0], "seed": row[4],
+                    "deck_a": json.loads(row[2]), "deck_b": json.loads(row[3])}
+            self.state.submit_result(game_id, "t", fake_row(
+                unit, 0 if unit["deck_a"]["name"] == cand else 1))
+        self.assertEqual(self._count(
+            "SELECT COUNT(*) FROM work_units WHERE generation=1 AND candidate=? "
+            "AND stage=2", cand), 4)
+        self.assertEqual(self._count(
+            "SELECT COUNT(*) FROM work_units WHERE generation=1 AND candidate=? "
+            "AND stage=1 AND state='pending'", cand), 1)
+        self.assertEqual(self._phase(epoch_id, 1), "flow")
+
+    def test_prebreeds_next_generation_before_settle(self):
+        epoch_id = self.state.create_epoch(self.spec_config(
+            max_generations=4, spec_over={"hof_interval": 99}))["epoch_id"]
+        self._submit("generation=0")
+        self.assertEqual(self._phase(epoch_id, 2), None)
+        # All of gen 1's stage-1 games land; its racing increments stay pending.
+        self._submit("generation=1 AND stage=1")
+        cur = self._count("SELECT current_generation FROM epochs WHERE epoch_id=?", epoch_id)
+        self.assertEqual(cur, 1)
+        self.assertEqual(self._phase(epoch_id, 2), "flow")
+        self.assertGreater(self._count(
+            "SELECT COUNT(*) FROM work_units WHERE epoch_id=? AND generation=2 AND stage=1",
+            epoch_id), 0)
+        bred = self._count("SELECT COUNT(*) FROM candidates c JOIN generations g "
+                           "ON g.gen_id=c.gen_id WHERE g.idx=2")
+        drain_epoch(self.state)
+        self.assertEqual(self._count(
+            "SELECT status='complete' FROM epochs WHERE epoch_id=?", epoch_id), 1)
+        # Advancing adopted the pre-bred batch instead of breeding a second one.
+        self.assertEqual(self._count("SELECT COUNT(*) FROM candidates c JOIN generations g "
+                                     "ON g.gen_id=c.gen_id WHERE g.idx=2"), bred)
+
+    def test_prebreed_off_by_default_flag(self):
+        epoch_id = self.state.create_epoch(self.spec_config(
+            max_generations=4, spec_over={"hof_interval": 99,
+                                          "prebreed_low_water": 0}))["epoch_id"]
+        self._submit("generation=0")
+        self._submit("generation=1 AND stage=1")
+        self.assertIsNone(self._phase(epoch_id, 2))
+
+    def test_barrier_mode_still_completes(self):
+        epoch_id = self.state.create_epoch(
+            self.spec_config(spec_over={"continuous": False}))["epoch_id"]
+        drain_epoch(self.state)
+        self.assertEqual(self._count(
+            "SELECT status='complete' FROM epochs WHERE epoch_id=?", epoch_id), 1)
+        self.assertIsNone(self._meta(epoch_id, 1, "flow"))
+
+    def test_margin_stopped_candidate_is_complete(self):
+        # A zero margin never binds; a huge one stops each racer at the first
+        # judgement, and that stop must not mark the candidate incomplete.
+        epoch_id = self.state.create_epoch(self.spec_config(
+            spec_over={"race_margin": 10.0}))["epoch_id"]
+        drain_epoch(self.state)
+        self.assertEqual(self._count(
+            "SELECT COUNT(*) FROM candidates c JOIN generations g ON g.gen_id=c.gen_id "
+            "WHERE g.idx=1 AND c.incomplete=1"), 0)
+
+
 class TestSpecHTTP(_ServerFixture, unittest.TestCase):
     """The live server accepts a spec epoch over POST and plans gen 0."""
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""PLAN.md §3.7: the two-stage racing funnel's pure pieces — the Hoeffding
-UCB bound, the race checkpoint built on it, and the schema-v2 migration
+"""PLAN.md §3.7: the two-stage racing funnel's pure pieces — the F estimate and
+its racing bounds (cull / precision margin), and the schema-v2 migration
 (additive, versioned, idempotent, upgrades a v1-shaped database in place).
 
 The C2-side staging (stage columns, phase tracking, gate-driven enqueue) is
@@ -23,48 +23,85 @@ import deck_ga
 from c2_core import C2State
 
 
-class HoeffdingUcbTest(unittest.TestCase):
-    """PLAN.md §3: the Stage-1 racing gate's upper confidence bound."""
-
-    def test_empty_scores_are_optimistic(self):
-        self.assertEqual(deck_ga.hoeffding_ucb([]), 1.0)
-
-    def test_ucb_is_at_least_the_mean(self):
-        scores = [0.1, 0.2, 0.15]
-        mean = sum(scores) / len(scores)
-        self.assertGreaterEqual(deck_ga.hoeffding_ucb(scores), mean)
-
-    def test_more_samples_narrow_the_bound(self):
-        self.assertLess(deck_ga.hoeffding_ucb([0.2] * 100),
-                        deck_ga.hoeffding_ucb([0.2] * 4))
-
-    def test_higher_confidence_widens_the_bound(self):
-        scores = [0.2] * 10
-        self.assertGreater(deck_ga.hoeffding_ucb(scores, confidence=0.99),
-                           deck_ga.hoeffding_ucb(scores, confidence=0.90))
-
-    def test_bound_is_capped_at_one(self):
-        self.assertLessEqual(deck_ga.hoeffding_ucb([1.0], confidence=0.999), 1.0)
+def _stat(per_opp_games: dict[str, list[float]], size_penalty: float = 0.0) -> dict:
+    """A fitness_from_rows_detailed-shaped entry built from per-game scores."""
+    return {
+        "s_games": [g for v in per_opp_games.values() for g in v],
+        "s_per_opp": {o: sum(v) / len(v) for o, v in per_opp_games.items()},
+        "s_n_per_opp": {o: len(v) for o, v in per_opp_games.items()},
+        "size_penalty": size_penalty,
+    }
 
 
-class RaceCheckpointTest(unittest.TestCase):
-    """PLAN.md §3.7: the racing decision built on the UCB bound."""
+def _inc(F: float, games: int | None = None) -> dict:
+    return {"F": F, "meta": {"games": games} if games else {"cand_id": 1}}
+
+
+class RacingBoundsTest(unittest.TestCase):
+    """The racing stop rules: cull on a clearly-worse F, stop at a +/- margin."""
+
+    LAM = 0.35
+
+    def test_unmeasured_is_optimistic(self):
+        stat = {"s_games": [], "s_per_opp": {}, "s_n_per_opp": {}}
+        self.assertEqual(deck_ga.f_estimate(stat, self.LAM), (1.0, 1.0))
+        self.assertTrue(deck_ga.race_checkpoint(stat, _inc(0.9), self.LAM))
+        self.assertFalse(deck_ga.race_precise(stat, self.LAM, 0.05))
 
     def test_no_incumbent_always_races(self):
-        self.assertTrue(deck_ga.race_checkpoint([0.0], None))
+        self.assertTrue(deck_ga.race_checkpoint(_stat({"a": [0.0]}), None, self.LAM))
 
     def test_clear_loser_is_culled(self):
-        # 40 losses: the bound sits far below a strong incumbent.
-        self.assertFalse(deck_ga.race_checkpoint([0.1] * 40, 0.85))
+        loser = _stat({o: [0.1] * 8 for o in "abcde"})
+        self.assertFalse(deck_ga.race_checkpoint(loser, _inc(0.85), self.LAM))
 
-    def test_few_samples_keep_a_marginal_deck_racing(self):
-        # Four games -> a wide bound: sampling noise alone never culls.
-        self.assertTrue(deck_ga.race_checkpoint([0.5] * 4, 0.85))
+    def test_few_games_never_cull_a_marginal_deck(self):
+        self.assertTrue(deck_ga.race_checkpoint(_stat({"a": [0.5], "b": [0.5]}), _inc(0.7), self.LAM))
 
-    def test_confidence_moves_the_cutoff(self):
-        scores = [0.4] * 10
-        self.assertTrue(deck_ga.race_checkpoint(scores, 0.75, confidence=0.99))
-        self.assertFalse(deck_ga.race_checkpoint(scores, 0.75, confidence=0.50))
+    def test_sampling_noise_is_not_penalised_as_inconsistency(self):
+        # One game per opponent: the raw spread of single-game scores is pure
+        # noise, so the debiased F must not be dragged far below the mean.
+        stat = _stat({str(i): [1.0 if i % 2 else 0.0] for i in range(20)})
+        f_hat, _ = deck_ga.f_estimate(stat, self.LAM)
+        raw_f = 0.5 - self.LAM * 0.5
+        self.assertGreater(f_hat, raw_f)
+
+    def test_real_inconsistency_is_still_penalised(self):
+        # 40 games per opponent: a deck that always beats half the field and
+        # never the other half is genuinely inconsistent.
+        stat = _stat({str(i): [1.0 if i % 2 else 0.0] * 40 for i in range(10)})
+        f_hat, _ = deck_ga.f_estimate(stat, self.LAM)
+        self.assertLess(f_hat, 0.5 - 0.1)
+
+    def test_size_penalty_is_applied(self):
+        base = _stat({"a": [0.6] * 20, "b": [0.6] * 20})
+        pen = _stat({"a": [0.6] * 20, "b": [0.6] * 20}, size_penalty=0.1)
+        self.assertAlmostEqual(deck_ga.f_estimate(base, self.LAM)[0]
+                               - deck_ga.f_estimate(pen, self.LAM)[0], 0.1)
+
+    def test_margin_is_reached_with_more_games(self):
+        few = _stat({str(i): [0.6, 0.4] for i in range(10)})
+        many = _stat({str(i): [0.6, 0.4] * 40 for i in range(10)})
+        self.assertFalse(deck_ga.race_precise(few, self.LAM, 0.05))
+        self.assertTrue(deck_ga.race_precise(many, self.LAM, 0.05))
+
+    def test_wider_margin_is_reached_sooner(self):
+        stat = _stat({str(i): [0.6, 0.4] * 4 for i in range(10)})
+        self.assertFalse(deck_ga.race_precise(stat, self.LAM, 0.02))
+        self.assertTrue(deck_ga.race_precise(stat, self.LAM, 0.15))
+
+    def test_thin_incumbent_is_not_treated_as_exact(self):
+        # The same candidate survives against a barely-measured incumbent but is
+        # culled against a well-measured one with the identical F.
+        stat = _stat({str(i): [0.4] * 5 for i in range(10)})
+        self.assertTrue(deck_ga.race_checkpoint(stat, _inc(0.47, games=5), self.LAM))
+        self.assertFalse(deck_ga.race_checkpoint(stat, _inc(0.47, games=5000), self.LAM))
+        self.assertFalse(deck_ga.race_checkpoint(stat, _inc(0.47), self.LAM))  # games unknown
+
+    def test_confidence_moves_the_cull_cutoff(self):
+        stat = _stat({str(i): [0.4] * 5 for i in range(10)})
+        self.assertTrue(deck_ga.race_checkpoint(stat, _inc(0.45), self.LAM, confidence=0.999))
+        self.assertFalse(deck_ga.race_checkpoint(stat, _inc(0.45), self.LAM, confidence=0.55))
 
 
 class MigrationTest(unittest.TestCase):
