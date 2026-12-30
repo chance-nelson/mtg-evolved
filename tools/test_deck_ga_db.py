@@ -115,6 +115,35 @@ class CandidateTest(unittest.TestCase):
             self.assertEqual(row[3], deck_hash(DECK_B))
             db.close()
 
+    def test_candidate_cost_is_stored_and_optional(self):
+        from card_prices import deck_cost
+        import gzip
+        with tempfile.TemporaryDirectory() as td:
+            dump = Path(td) / "oracle.jsonl.gz"
+            recs = [
+                {"name": "Lightning Bolt", "type_line": "Instant", "prices": {"usd": "1.50"}},
+                {"name": "Mountain", "type_line": "Basic Land — Mountain", "prices": {"usd": "0.10"}},
+                {"name": "Bonecrusher Giant // Stomp", "type_line": "Creature // Instant",
+                 "prices": {"usd": None, "usd_foil": "3.00"}},
+            ]
+            with gzip.open(dump, "wt") as fp:
+                fp.write("\n".join(json.dumps(r) for r in recs))
+            from card_prices import load_prices
+            prices = load_prices(dump)
+            cost = deck_cost({"Lightning Bolt": 4, "Mountain": 20, "Bonecrusher Giant": 2,
+                              "Mystery Card": 1}, prices)
+            self.assertEqual(cost, (12.0, 1))  # 4*1.5 + 0 + 2*3.0; the unknown card is unpriced
+
+            db = make_db(Path(td))
+            gen = db.start_generation(0, games_planned=1)
+            a = db.add_candidate(gen, "g0_c0", DECK_A, Path("a.dck"), lands=LANDS, cost=cost)
+            b = db.add_candidate(gen, "g0_c1", DECK_B, Path("b.dck"), lands=LANDS)
+            rows = dict(db.conn.execute(
+                "SELECT cand_id, est_cost_usd FROM candidates").fetchall())
+            self.assertEqual(rows[a], 12.0)
+            self.assertIsNone(rows[b])
+            db.close()
+
     def test_deck_hash_is_order_insensitive_and_content_sensitive(self):
         self.assertEqual(deck_hash({"A": 2, "B": 1}), deck_hash({"B": 1, "A": 2}))
         self.assertNotEqual(deck_hash({"A": 2}), deck_hash({"A": 3}))

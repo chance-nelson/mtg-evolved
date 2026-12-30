@@ -475,6 +475,16 @@ function fitColor(f) {
   return "var(--red)";
 }
 function fitText(f) { return f == null ? "—" : f.toFixed(3); }
+
+// Estimated purchase cost chip: Scryfall USD prices captured when the deck was
+// made. Unpriced cards are left out of the sum, which the tooltip says.
+function costChip(c) {
+  if (c.est_cost_usd == null) return "";
+  const n = c.cost_unpriced || 0;
+  const tip = "estimated purchase cost from Scryfall prices (basic lands free)" +
+    (n ? `; ${n} card${n === 1 ? "" : "s"} with no price not counted` : "");
+  return `<span class="chip static" title="${tip}">$${Number(c.est_cost_usd).toFixed(2)}${n ? "+" : ""}</span>`;
+}
 function funnelCell(x) {
   if (!x.funnel_phase) return '<span class="muted">—</span>';
   const st = x.stages || {};
@@ -4153,6 +4163,7 @@ function renderCandidateFull(d) {
         ${c.wins}-${c.losses}${c.draws ? "-" + c.draws : ""} in ${c.games} games
         ${d.gen_rank ? `· rank ${d.gen_rank}/${d.gen_size} this generation` : ""}
         ${c.incomplete ? '<span class="draw">(incomplete)</span>' : ""}</span>
+      ${costChip(c)}
     </div>
     <div class="cfgrid">
       <div>
@@ -4260,7 +4271,8 @@ async function openCandidate(candId) {
       <div class="muted">run ${c.run_id} · gen ${c.gen} ·
         ${c.wins}-${c.losses}${c.draws ? "-" + c.draws : ""} in ${c.games} games
         ${d.gen_rank ? `· rank ${d.gen_rank}/${d.gen_size} this generation` : ""}
-        ${c.incomplete ? '<span class="draw"> (incomplete)</span>' : ""}</div>
+        ${c.incomplete ? '<span class="draw"> (incomplete)</span>' : ""}
+        ${costChip(c)}</div>
       ${c.epoch_id ? `<button style="margin:6px 0" onclick="location.hash='#compare/${c.epoch_id}/${c.cand_id}'" title="compare this deck with another candidate of the epoch">Compare decks…</button>` : ""}
       ${deckDownloadRow()}
       <div style="margin:8px 0">

@@ -462,6 +462,7 @@ class C2State:
         self._implemented_override = implemented_names
         self._graph = None
         self._lands = None
+        self._card_prices = None
         self._implemented = None
         self._fill_universe = None
         self._card_meta = None
@@ -498,6 +499,26 @@ class C2State:
                 "server needs the Scryfall oracle dump (type lines) for land classification"
             self._lands = deck_ga.land_names(Path(self._oracle_gz)) & self.implemented
         return self._lands
+
+    @property
+    def card_prices(self) -> dict | None:
+        """card name -> USD price from the Scryfall oracle dump; None when the
+        dump is unavailable (cost tracking is then skipped, never fatal)."""
+        if self._card_prices is None:
+            try:
+                from card_prices import load_prices
+                self._card_prices = load_prices(Path(self._oracle_gz))
+            except (OSError, TypeError, ValueError):
+                self._card_prices = False
+        return self._card_prices or None
+
+    def deck_cost(self, counts: dict[str, int]):
+        """(estimated USD cost, unpriced distinct cards), or None if unknown."""
+        prices = self.card_prices
+        if prices is None:
+            return None
+        from card_prices import deck_cost
+        return deck_cost(counts, prices)
 
     @property
     def fill_universe(self) -> list[str]:
@@ -570,7 +591,8 @@ class C2State:
                           ("behavior_z", "REAL"),
                           ("cell_x", "INTEGER"), ("cell_y", "INTEGER"),
                           ("cell_z", "INTEGER"),
-                          ("fitness_F", "REAL"), ("opp_scores_json", "TEXT")):
+                          ("fitness_F", "REAL"), ("opp_scores_json", "TEXT"),
+                          ("est_cost_usd", "REAL"), ("cost_unpriced", "INTEGER")):
             if col not in cand_cols:
                 self.conn.execute(f"ALTER TABLE candidates ADD COLUMN {col} {decl}")
         self.conn.execute("""
@@ -1557,7 +1579,7 @@ class C2State:
                 name_to_cand[name] = db.add_candidate(
                     gen_id, name, ind.deck.counts, deck_file, lands=self.lands,
                     is_seed=ind.is_seed, parent_a=ind.parent_a, parent_b=ind.parent_b,
-                    ops=ind.ops,
+                    ops=ind.ops, cost=self.deck_cost(ind.deck.counts),
                 )
             db.finish_generation(gen_id)
         finally:
@@ -2026,7 +2048,8 @@ class C2State:
                 deck_ga.write_dck(deck_file, name, ind.deck.counts)
                 db.add_candidate(gen_id, name, ind.deck.counts, deck_file, lands=self.lands,
                                  is_seed=ind.is_seed, parent_a=ind.parent_a,
-                                 parent_b=ind.parent_b, ops=ind.ops)
+                                 parent_b=ind.parent_b, ops=ind.ops,
+                                 cost=self.deck_cost(ind.deck.counts))
             db.finish_generation(gen_id)
         finally:
             db.close()
@@ -2211,7 +2234,8 @@ class C2State:
                 deck_ga.write_dck(deck_file, name, ind.deck.counts)
                 db.add_candidate(gen_id, name, ind.deck.counts, deck_file, lands=self.lands,
                                  is_seed=ind.is_seed, parent_a=ind.parent_a,
-                                 parent_b=ind.parent_b, ops=ind.ops)
+                                 parent_b=ind.parent_b, ops=ind.ops,
+                                 cost=self.deck_cost(ind.deck.counts))
         finally:
             db.close()
         return names

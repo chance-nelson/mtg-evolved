@@ -607,8 +607,15 @@ def candidate(state, cand_id: int) -> dict:
                         (run_id, me["name"]))
         wu_map = {(r["opp_name"], r["seed"]): r["game_id"] for r in wu_rows}
         meta = _rows(state.conn,
-                     "SELECT total_cards, lands, deck_file FROM candidates WHERE cand_id=?",
+                     "SELECT total_cards, lands, deck_file, est_cost_usd, cost_unpriced "
+                     "FROM candidates WHERE cand_id=?",
                      (cand_id,))[0]
+        cost, unpriced = meta["est_cost_usd"], meta["cost_unpriced"]
+        if cost is None:
+            # Decks made before cost tracking: price them from the same dump.
+            est = state.deck_cost({r["card"]: r["count"] for r in decklist})
+            if est is not None:
+                cost, unpriced = est
         pool_json = _rows(state.conn,
                           "SELECT pool_json FROM epochs WHERE run_id=? LIMIT 1",
                           (run_id,))
@@ -672,7 +679,8 @@ def candidate(state, cand_id: int) -> dict:
     return {
         "candidate": {**_candidate_row(me), "run_id": run_id, "epoch_id": epoch_id,
                       "total_cards": meta["total_cards"], "lands": meta["lands"],
-                      "deck_file": meta["deck_file"]},
+                      "deck_file": meta["deck_file"],
+                      "est_cost_usd": cost, "cost_unpriced": unpriced},
         "note": note,
         "decklist": decklist,
         "games": games,

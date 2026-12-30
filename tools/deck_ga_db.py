@@ -104,6 +104,8 @@ CREATE TABLE IF NOT EXISTS candidates (
   games     INTEGER,
   incomplete      INTEGER NOT NULL DEFAULT 0,
   is_gen_best     INTEGER NOT NULL DEFAULT 0,
+  est_cost_usd    REAL,          -- estimated purchase cost, from Scryfall prices at creation
+  cost_unpriced   INTEGER,       -- distinct cards with no price (excluded from the sum)
   UNIQUE(gen_id, name)
 );
 
@@ -322,6 +324,7 @@ class GARunDB:
         parent_a: str | None = None,
         parent_b: str | None = None,
         ops: list[str] | None = None,
+        cost: tuple[float, int] | None = None,
     ) -> int:
         assert self.run_id is not None
         cur = self.conn.execute(
@@ -335,6 +338,10 @@ class GARunDB:
             ),
         )
         cand_id = cur.lastrowid
+        if cost is not None:
+            self.conn.execute(
+                "UPDATE candidates SET est_cost_usd=?, cost_unpriced=? WHERE cand_id=?",
+                (cost[0], cost[1], cand_id))
         self.conn.executemany(
             "INSERT INTO cards(cand_id, card_name, count, is_land) VALUES(?,?,?,?)",
             [(cand_id, card, n, int(card in lands)) for card, n in sorted(counts.items()) if n > 0],
