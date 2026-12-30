@@ -17,7 +17,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from c2_core import EpochConfig
+from c2_core import C2Error, EpochConfig
 
 from test_distributed import CoreFixture, _ServerFixture, drain_epoch
 
@@ -339,6 +339,24 @@ class TestSpecGameFloor(SpecFixture):
 
 class TestSpecContinuousRacing(SpecFixture):
     """Per-candidate racing: no stage/step barriers."""
+
+    def test_stage1_batch_updates_live(self):
+        epoch_id = self.state.create_epoch(self.spec_config())["epoch_id"]
+        out = self.state.update_breed_params(epoch_id, {"stage1_batch": 6, "explore": 0.4})
+        self.assertEqual(out["spec"]["stage1_batch"], 6)
+        self.assertEqual(out["breed_params"]["explore"], 0.4)
+        self.assertNotIn("stage1_batch", out["breed_params"])
+        cfg = json.loads(self.state.conn.execute(
+            "SELECT config_json FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()[0])
+        self.assertEqual(cfg["spec"]["stage1_batch"], 6)
+        for bad in ({"stage1_batch": 0}, {"stage1_batch": 1.5}, {"stage1_batch": None}):
+            with self.assertRaises(C2Error):
+                self.state.update_breed_params(epoch_id, bad)
+
+    def test_over_generation_scales_with_stage1_batch(self):
+        from gauntlet import SpecProfile
+        p = SpecProfile({"stage1_batch": 128, "stage0_batch": 256, "warmup_gens": 0, "ramp_gens": 0})
+        self.assertEqual(p.stage0_batch_for_gen(5), 512)
 
     def _submit(self, where, params=()):
         from test_distributed import fake_row

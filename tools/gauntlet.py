@@ -121,7 +121,7 @@ class SpecProfile:
             return s1
         if gen <= self._d["ramp_gens"]:
             return s1 * 2
-        return self._d["stage0_batch"]
+        return max(self._d["stage0_batch"], s1 * 4)
 
 
 def nash_replicator(payoff: np.ndarray, iters: int = 2000, dt: float = 0.1,

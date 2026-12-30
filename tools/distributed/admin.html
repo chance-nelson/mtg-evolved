@@ -2047,6 +2047,7 @@ let BP_DRAFT = { id: 0, v: {} };
 function bpVal(d, key, fallback) {
   if (BP_DRAFT.id === d.epoch_id && key in BP_DRAFT.v) return BP_DRAFT.v[key];
   const bp = d.config.breed_params || {};
+  if (key === "stage1_batch") return (d.config.spec && d.config.spec.stage1_batch) || fallback;
   return key in bp ? bp[key] : fallback;
 }
 
@@ -2087,6 +2088,9 @@ function breedControlsHtml(d) {
           <span class="muted">— applies from the next breeding${IS_ADMIN ? "" : " (admin token required)"}</span></summary>
         <fieldset ${IS_ADMIN ? "" : "disabled"} style="border:0;padding:0;margin:8px 0">
         <div class="kv">
+          ${d.config.spec ? `
+          <span class="k" title="children bred and raced per generation; larger = wider and slower generations (about 85 games each on average)">candidates per generation</span>
+          <span>${num("stage1_batch", 64, 8)} <span class="muted">next generation onward</span></span>` : ""}
           <span class="k" title="share of children whose parent comes from the frontier (cells beside empty ones); the rest come from the top cells by F">explore ↔ exploit</span>
           <span>
             <label><input type="checkbox" ${explore != null ? "checked" : ""}

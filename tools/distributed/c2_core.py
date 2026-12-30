@@ -1431,17 +1431,26 @@ class C2State:
         "one_child_per_cell": lambda v: isinstance(v, bool),
     }
 
+    #: Spec-profile knobs that may be changed live; they live in `config.spec`.
+    LIVE_SPEC_PARAMS = {
+        "stage1_batch": lambda v: isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 1000,
+    }
+
     def update_breed_params(self, epoch_id: int, params: dict) -> dict:
         """Merge `params` into a running epoch's `breed_params`; a null value
         removes the key. Takes effect at the next breeding (config is re-read
-        each time). Only the knobs in LIVE_BREED_PARAMS are accepted."""
+        each time). Only the knobs in LIVE_BREED_PARAMS are accepted, plus
+        `stage1_batch` (candidates per generation), which is stored in the
+        spec profile and only valid for spec-mode epochs."""
         if not isinstance(params, dict) or not params:
             raise C2Error("params must be a non-empty JSON object")
         for k, v in params.items():
-            check = self.LIVE_BREED_PARAMS.get(k)
+            check = self.LIVE_BREED_PARAMS.get(k) or self.LIVE_SPEC_PARAMS.get(k)
             if check is None:
-                raise C2Error(f"breed param {k!r} cannot be changed live; "
-                              f"allowed: {sorted(self.LIVE_BREED_PARAMS)}")
+                raise C2Error(f"breed param {k!r} cannot be changed live; allowed: "
+                              f"{sorted(set(self.LIVE_BREED_PARAMS) | set(self.LIVE_SPEC_PARAMS))}")
+            if v is None and k in self.LIVE_SPEC_PARAMS:
+                raise C2Error(f"{k!r} cannot be removed; set a value")
             if v is not None and not check(v):
                 raise C2Error(f"bad value for breed param {k!r}: {v!r}")
         with self._lock:
@@ -1454,7 +1463,15 @@ class C2State:
                 raise C2Error(f"epoch {epoch_id} is {row[0]}, not running", 409)
             cfg = json.loads(row[1])
             merged = dict(cfg.get("breed_params") or {})
+            spec_vals = {k: v for k, v in params.items() if k in self.LIVE_SPEC_PARAMS}
+            if spec_vals:
+                if cfg.get("spec") is None:
+                    raise C2Error(f"epoch {epoch_id} is not a spec-mode epoch; "
+                                  f"{sorted(spec_vals)} cannot be changed", 409)
+                cfg["spec"] = {**cfg["spec"], **spec_vals}
             for k, v in params.items():
+                if k in self.LIVE_SPEC_PARAMS:
+                    continue
                 if v is None:
                     merged.pop(k, None)
                 else:
@@ -1463,7 +1480,7 @@ class C2State:
             self.conn.execute("UPDATE epochs SET config_json=? WHERE epoch_id=?",
                               (json.dumps(cfg), epoch_id))
             self.conn.commit()
-        return {"ok": True, "breed_params": merged}
+        return {"ok": True, "breed_params": merged, "spec": cfg.get("spec")}
 
     def stop_epoch(self, epoch_id: int) -> dict:
         with self._lock:

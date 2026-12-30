@@ -455,6 +455,11 @@ raise it to widen the archive, lower it to go deep on the strongest cells.
 `tools/swap_deltas.py <c2.db>` logs which card swaps moved per-opponent scores
 across all evaluated parent → child pairs (read-only; no behaviour change).
 
+The same endpoint accepts `stage1_batch` (candidates per generation) for
+spec-mode epochs; it is stored in the epoch's `spec` profile and applies from
+the next generation bred. The full over-generation batch is
+`max(stage0_batch, 4 * stage1_batch)`.
+
 ## Querying results
 
 The C2 database is a `deck_ga_db` database plus operational tables
