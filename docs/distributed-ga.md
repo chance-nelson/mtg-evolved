@@ -98,7 +98,7 @@ api-key management endpoints and epoch mutations reject keys with 403.
 | Endpoint | Body | Returns |
 |---|---|---|
 | `POST /api/register` / `/api/heartbeat` | `{client_id, capacity, engine_commit?, info?}` | `{ok, lease_sec, max_attempts}` |
-| `POST /api/work` | `{client_id, capacity}` | `{games: [unit...], lease_sec}` — leases up to `capacity` units, FIFO |
+| `POST /api/work` | `{client_id, capacity, replay_version?}` | `{games: [unit...], lease_sec}` — leases compatible units up to `capacity`, FIFO |
 | `POST /api/renew` | `{client_id, game_ids}` | `{renewed}` — extends leases on in-flight units |
 | `POST /api/results` | `{client_id, results: [{game_id, row, metadata?}]}` | `{accepted: [...], rejected: [{game_id, reason}]}` |
 | `POST /api/epochs` | epoch config fields (see `EpochConfig`) | `{epoch_id, run_id, run_dir}` |
@@ -124,6 +124,54 @@ A work unit carries everything a game needs — no deck files on the worker:
 odd → candidate on seat 1 (mirrors the engine's vs-pool seat swap). Seeds
 follow `MatchSeriesConfig.poolSeedFor`, so candidates are paired exactly as
 in a local run.
+
+## Deterministic seed-and-effort games
+
+For a **new** epoch or on-demand match, include `effort` (integer 1..1024)
+and `effort_version: "seed-effort-v1"` in its JSON configuration. An
+explicit effort without a version resolves to that version. Null/absent
+effort remains legacy; invalid settings fail rather than falling back to
+timed AI. Do not switch an existing epoch between modes or combine their
+fitness/performance baselines.
+
+The enqueue schema persists these fields on each game. They survive
+lease expiry, retries and server restarts. A capable real worker sends
+`replay_version: "seed-effort-v1"` on `/api/work`; older workers and
+`--dry-run` workers lease only legacy games. The client maps the persisted
+fields to engine `effort`/`effortVersion`, without choosing a new effort
+from CPU speed or resampling a retry's seed.
+
+This requires **both** the replay-capable engine revision and this
+C2/client integration. Upgrade compatible C2 and workers before creating
+replay work; old work remains legacy. Start a separate epoch/match with
+explicit settings. Effort 16 preserves the profile's declared quotas,
+not a proven equivalence to historical timed strength. See engine
+`docs/ai/match-series.md` for per-decision/search accounting, complete
+replay inputs and canonical hash definitions.
+
+Explicit effort in the pinned engine uses strict numeric evaluation and
+seeded flip physics. Replay requires the same compiled engine, runtime
+build, card registry and complete specification, not only the seed.
+
+Replay results carry the complete canonical spec, its hash, full action
+hash and final-state hash. The client extracts proof from the engine's
+`meta`/`end` records even when the full stream exceeds the 5 MB upload cap.
+C2 checks persisted seed, decks/seats, agent, effort/version and limits;
+pins build/card/profile/evaluation provenance for the cohort; and checks
+known epoch source revisions. Invalid proofs, infrastructure failures
+and exception rows do not become fitness evidence.
+
+Wall-time timeouts and watchdogs are **interrupted attempts**, not draws.
+Pool mode retries the exact immutable spec once locally; after another
+failure, lease recovery handles it. A dying watchdog JVM is closed before
+more work is fed to it. Interrupted attempts do not increment completed
+games or submit a partial outcome. Deterministic turn/action/stuck-limit
+outcomes remain valid.
+
+Submitting the same logical game with identical canonical output is
+idempotent, even if duration changes. Conflicting canonical output is
+rejected, never overwritten or counted twice. These are integrity checks
+over worker-reported proof, not independent re-execution or attestation.
 
 ## Admin panel
 
