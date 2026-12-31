@@ -61,6 +61,11 @@ from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor, wait
 from pathlib import Path
 
+if __package__:
+    from .replay_contract import VERSION as REPLAY_VERSION, validate_effort
+else:
+    from replay_contract import VERSION as REPLAY_VERSION, validate_effort
+
 RESULT_FIELDS = [
     "matchup", "game", "seat0Bot", "seat1Bot", "seed", "winnerSeat", "winnerBot",
     "turns", "actions", "durationMs", "seat0Life", "seat1Life", "completed",
@@ -84,7 +89,29 @@ def attach_streams(results: list[dict], games_dir: Path) -> int:
     for r in results:
         try:
             f = Path(games_dir) / f"{r['game_id']}.jsonl"
-            if f.is_file() and f.stat().st_size <= STREAM_MAX_BYTES:
+            if not f.is_file():
+                continue
+
+            size = f.stat().st_size
+            try:
+                with f.open("rb") as source:
+                    first = source.readline(256 * 1024)
+                    source.seek(max(0, size - 64 * 1024))
+                    last = source.read().splitlines()[-1]
+
+                header, end = json.loads(first), json.loads(last)
+                if (header.get("type") == "meta" and end.get("type") == "end"
+                        and "replaySpec" in header):
+                    r["metadata"].update({
+                        "replaySpec": header["replaySpec"],
+                        "replaySpecHash": header["replaySpecHash"],
+                        "finalStateHash": end["finalStateHash"],
+                        "actionStreamHash": end["actionStreamHash"],
+                    })
+            except (ValueError, KeyError, IndexError, AttributeError):
+                pass
+
+            if size <= STREAM_MAX_BYTES:
                 r["metadata"]["stream"] = f.read_text(encoding="utf-8",
                                                       errors="replace")
                 attached += 1
@@ -400,7 +427,8 @@ def default_heap(capacity: int) -> str:
 
 def game_spec(g: dict) -> dict:
     """A leased unit in the engine's batch-spec vocabulary."""
-    return {
+    effort, version = validate_effort(g.get("effort"), g.get("effort_version"))
+    spec = {
         "gameId": g["game_id"],
         "seed": g["seed"],
         "deckA": {"name": g["deck_a"]["name"], "cards": g["deck_a"]["cards"]},
@@ -409,6 +437,9 @@ def game_spec(g: dict) -> dict:
         "maxTurns": g["max_turns"],
         "timeoutSec": g["timeout_sec"],
     }
+    if effort is not None:
+        spec.update(effort=effort, effortVersion=version)
+    return spec
 
 
 class GameClient:
@@ -547,6 +578,7 @@ class GameClient:
             "client_id": self.client_id,
             "capacity": count,
             "engine_commit": self._engine_commit(),
+            "replay_version": None if self.dry_run else REPLAY_VERSION,
             "info": f"{socket.gethostname()} capacity={self.capacity}",
         })
         # Sync to the lease the server actually granted: the keepalive interval
@@ -868,25 +900,52 @@ class PoolRunner:
         busy = len(self.running)
         slot_sec = busy * elapsed if self.session_games else 0.0
         finished = 0
+        watchdog_interrupted = False
         for item in self.session.finished():
-            fed_at = self.running.pop(item["gameId"], None)
+            game_id = item["gameId"]
+            fed_at = self.running.pop(game_id, None)
             if fed_at is None:
                 continue
-            finished += 1
-            self._forget(item["gameId"])
+
+            spec = self.specs.get(game_id)
+            deterministic = spec is not None and spec.get("effort") is not None
             if "row" in item:
+                self._forget(game_id)
+                finished += 1
+                self.session_games += 1
                 if not self.results:
                     self.oldest_result = now
                 self.results.append((
-                    self.c._result(item["gameId"], item["row"], int((now - fed_at) * 1000)),
+                    self.c._result(game_id, item["row"], int((now - fed_at) * 1000)),
                     self.session.games_dir))
-                if not self.session_games:
+                if self.session_games == 1:
                     # The slots have been playing since this game started; before
                     # that the engine was starting up, which says nothing about games.
                     slot_sec = busy * min(self._game_sec(item["row"]), now - fed_at)
             else:
-                self.c.log(f"game {item['gameId']} failed: {item['error']}")
-            self.session_games += 1
+                error = item.get("error", "unknown engine error")
+                self.c.log(f"game {game_id} failed: {error}")
+                if deterministic and "retry the same seed and effort" in error:
+                    watchdog_interrupted |= error.startswith("interrupted: watchdog")
+                    if game_id not in self.replayed:
+                        self.queue.appendleft(spec)
+                        self.replayed.add(game_id)
+                        self.c.log(f"retrying {game_id} with its unchanged seed and effort")
+                    else:
+                        self._forget(game_id)
+                else:
+                    self._forget(game_id)
+
+                if not deterministic:
+                    finished += 1
+                    self.session_games += 1
+
+        if watchdog_interrupted and code is None:
+            # The error is flushed just before the JVM halts; never feed its dying session.
+            self.session.close(timeout=0)
+            code = self.session.exit_code()
+            code = 3 if code is None else code
+
         if slot_sec or finished:
             self.policy.observe(slot_sec, finished, elapsed)
         if self.running:

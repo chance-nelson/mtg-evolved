@@ -1,0 +1,240 @@
+"""Replay input persistence, result idempotence, and non-final worker interruptions."""
+
+import json
+import time
+import unittest
+from copy import deepcopy
+
+from c2_core import C2Error
+from client import GameClient, PoolRunner, attach_streams, game_spec
+from replay_contract import VERSION, canonical_hash
+from test_distributed import CoreFixture, _ServerFixture, fake_row
+
+
+class TestReplay(CoreFixture):
+    def unit(self):
+        self.state.create_epoch(self.small_config(effort=16))
+        return self.state.assign_work("replay-worker", 1, replay_version=VERSION)[0]
+
+    def proof(self, unit):
+        spec = {
+            "effortVersion": VERSION, "effort": unit["effort"], "seed": unit["seed"],
+            "agent": unit["agent"], "profile": "v0", "budgetPolicy": "seed-effort-v1(16)",
+            "evalWeightsId": "v0", "evalWeightsHash": "a" * 64,
+            "engineFingerprint": "b" * 64, "registryFingerprint": "c" * 64,
+            "setup": "1v1", "maxTurns": unit["max_turns"], "maxActions": 20_000,
+            "skipMulligans": True,
+            "seat0": {"name": unit["deck_a"]["name"],
+                      "mainboard": unit["deck_a"]["cards"], "sideboard": {}},
+            "seat1": {"name": unit["deck_b"]["name"],
+                      "mainboard": unit["deck_b"]["cards"], "sideboard": {}},
+        }
+        fields = self.fake_row(unit).split(",")
+        fields[16] = "d" * 64
+        return ",".join(fields), {
+            "replaySpec": spec, "replaySpecHash": canonical_hash(spec),
+            "finalStateHash": "e" * 64, "actionStreamHash": fields[16],
+        }
+
+    def test_settings_are_stamped_once_and_old_workers_cannot_lease_replays(self):
+        self.state.create_epoch(self.small_config(effort=16))
+        self.assertEqual(self.state.assign_work("old-worker", 8), [])
+        unit = self.state.assign_work("replay-worker", 1, replay_version=VERSION)[0]
+        before = game_spec(unit)
+        self.assertEqual(before["effort"], 16)
+        self.assertEqual(before["effortVersion"], VERSION)
+        self.state.conn.close()
+        self.state = self.make_state()
+        self.state.release_expired_leases(now=time.time() + 1000)
+        again = self.state.assign_work("replay-worker", 1, replay_version=VERSION)[0]
+        self.assertEqual(game_spec(again), before)
+
+    def test_duplicate_duration_is_not_a_second_fitness_sample_and_conflicts_are_rejected(self):
+        unit = self.unit()
+        row, metadata = self.proof(unit)
+        self.assertTrue(self.state.submit_result(unit["game_id"], "replay-worker", row, metadata)["accepted"])
+        fields = row.split(",")
+        fields[9] = "9999"
+        duplicate = self.state.submit_result(unit["game_id"], "replay-worker", ",".join(fields), metadata)
+        self.assertEqual(duplicate, {"accepted": False, "reason": "already submitted"})
+        conflict = dict(metadata, finalStateHash="f" * 64)
+        with self.assertRaisesRegex(C2Error, "conflicting replay result"):
+            self.state.submit_result(unit["game_id"], "replay-worker", row, conflict)
+
+        self.assertEqual(self.state.conn.execute("SELECT COUNT(*) FROM games").fetchone()[0], 1)
+        saved = self.state.conn.execute(
+            "SELECT row_text, metadata_json FROM work_units WHERE game_id=?", (unit["game_id"],),
+        ).fetchone()
+        self.assertEqual(saved[0], row)
+        self.assertEqual(len(json.loads(saved[1])["canonicalResultHash"]), 64)
+
+    def test_interrupted_incomplete_or_mismatched_results_never_enter_fitness(self):
+        unit = self.unit()
+        row, metadata = self.proof(unit)
+        timeout = row.split(",")
+        timeout[12], timeout[14] = "false", "timeout: machine limit"
+        wrong = deepcopy(metadata)
+        wrong["replaySpec"]["seed"] += 1
+        wrong["replaySpecHash"] = canonical_hash(wrong["replaySpec"])
+        for attempt, proof in ((row, {}), (",".join(timeout), metadata), (row, wrong),
+                               (row, dict(metadata, finalStateHash=None))):
+            with self.assertRaises(C2Error):
+                self.state.submit_result(unit["game_id"], "replay-worker", attempt, proof)
+
+        self.assertEqual(self.state.conn.execute("SELECT COUNT(*) FROM games").fetchone()[0], 0)
+        self.assertEqual(self.state.conn.execute("SELECT COUNT(*) FROM replay_cohorts").fetchone()[0], 0)
+        self.assertEqual(self.state.conn.execute(
+            "SELECT state FROM work_units WHERE game_id=?", (unit["game_id"],),
+        ).fetchone()[0], "assigned")
+
+    def test_deterministic_turn_caps_are_valid_but_cohort_build_drift_is_not(self):
+        first = self.unit()
+        row, metadata = self.proof(first)
+        fields = row.split(",")
+        fields[12], fields[14] = "false", "maxTurns"
+        self.assertTrue(self.state.submit_result(
+            first["game_id"], "replay-worker", ",".join(fields), metadata,
+        )["accepted"])
+        second = self.state.assign_work("replay-worker", 1, replay_version=VERSION)[0]
+        row, metadata = self.proof(second)
+        metadata["replaySpec"]["engineFingerprint"] = "f" * 64
+        metadata["replaySpecHash"] = canonical_hash(metadata["replaySpec"])
+        with self.assertRaisesRegex(C2Error, "provenance differs"):
+            self.state.submit_result(second["game_id"], "replay-worker", row, metadata)
+
+        self.assertEqual(self.state.conn.execute("SELECT COUNT(*) FROM games").fetchone()[0], 1)
+
+    def test_invalid_settings_fail_instead_of_selecting_legacy(self):
+        for effort in (0, -1, True, 1025, 1.5, "16"):
+            with self.assertRaises(C2Error):
+                self.state.create_epoch(self.small_config(effort=effort))
+
+        with self.assertRaises(C2Error):
+            self.state.create_epoch(self.small_config(effort=16, effort_version="unknown"))
+
+    def test_known_epoch_engine_revision_is_checked_before_pinning_a_cohort(self):
+        unit = self.unit()
+        self.state._engine_root = self.tmp / "engine"
+        self.state.conn.execute("UPDATE runs SET engine_commit=?", ("1" * 40,))
+        self.state.conn.commit()
+        row, metadata = self.proof(unit)
+        with self.assertRaisesRegex(C2Error, "engine_commit differs"):
+            self.state.submit_result(unit["game_id"], "replay-worker", row,
+                                     dict(metadata, engine_commit="2" * 40))
+
+        self.assertEqual(self.state.conn.execute("SELECT COUNT(*) FROM replay_cohorts").fetchone()[0], 0)
+        self.assertTrue(self.state.submit_result(unit["game_id"], "replay-worker", row,
+                                                dict(metadata, engine_commit="1" * 40))["accepted"])
+
+    def test_stream_proof_is_attached_even_when_the_action_stream_is_oversized(self):
+        unit = self.unit()
+        row, metadata = self.proof(unit)
+        games = self.tmp / "games"
+        games.mkdir()
+        path = games / f"{unit['game_id']}.jsonl"
+        header = dict(type="meta", replaySpec=metadata["replaySpec"],
+                      replaySpecHash=metadata["replaySpecHash"])
+        end = dict(type="end", finalStateHash=metadata["finalStateHash"],
+                   actionStreamHash=metadata["actionStreamHash"])
+        path.write_text(json.dumps(header) + "\n" + " " * (6 * 1024 * 1024)
+                        + "\n" + json.dumps(end) + "\n")
+        result = {"game_id": unit["game_id"], "row": row, "metadata": {}}
+        self.assertEqual(attach_streams([result], games), 0)
+        self.assertEqual(result["metadata"], metadata)
+        self.assertTrue(self.state.submit_result(
+            unit["game_id"], "replay-worker", row, result["metadata"],
+        )["accepted"])
+
+    def runner(self, units, error):
+        client = GameClient("http://unused", "replay-worker", work_dir=self.tmp / "client", verbose=False)
+        runner = PoolRunner(client)
+        runner.session = FakeSession(self.tmp, units[0]["game_id"], error)
+        runner.running = {u["game_id"]: time.monotonic() - 1 for u in units}
+        runner.specs = {u["game_id"]: u for u in units}
+        return runner
+
+    def test_soft_interruption_retries_the_exact_spec_once_without_counting_a_game(self):
+        unit = self.unit()
+        error = "GameAttemptInterrupted: wall-clock timeout: retry the same seed and effort"
+        runner = self.runner([unit], error)
+        runner._collect()
+        self.assertIs(runner.queue[0], unit)
+        self.assertEqual(runner.results, [])
+        self.assertEqual(runner.session_games, 0)
+        runner.queue.clear()
+        runner.running[unit["game_id"]] = time.monotonic() - 1
+        runner.session = FakeSession(self.tmp, unit["game_id"], error)
+        runner._collect()
+        self.assertEqual(list(runner.queue), [])
+        self.assertNotIn(unit["game_id"], runner.specs)
+        self.assertEqual(runner.results, [])
+        self.assertEqual(runner.session_games, 0)
+
+    def test_watchdog_error_cannot_feed_a_dying_jvm_and_retries_all_unfinished_specs(self):
+        first = self.unit()
+        second = self.state.assign_work("replay-worker", 1, replay_version=VERSION)[0]
+        runner = self.runner([first, second], "interrupted: watchdog; retry the same seed and effort")
+        session = runner.session
+        runner._collect()
+        self.assertTrue(session.closed)
+        self.assertIsNone(runner.session)
+        self.assertEqual({u["game_id"] for u in runner.queue}, {first["game_id"], second["game_id"]})
+        self.assertEqual(len(runner.queue), 2)
+        self.assertEqual(runner.results, [])
+        self.assertEqual(runner.session_games, 0)
+
+
+class FakeSession:
+    def __init__(self, directory, game_id, error):
+        self.dir = directory
+        self.games_dir = directory / "games"
+        self.items = [{"gameId": game_id, "error": error}]
+        self.code = None
+        self.closed = False
+
+    def exit_code(self):
+        return self.code
+
+    def finished(self):
+        items, self.items = self.items, []
+        return items
+
+    def close(self, timeout=0):
+        self.closed = True
+        self.code = 3
+
+
+class TestReplayHTTP(_ServerFixture, unittest.TestCase):
+    fake_row = staticmethod(fake_row)
+    proof = TestReplay.proof
+
+    def test_http_leasing_and_results_preserve_the_replay_contract(self):
+        status, created = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool, "population": 1,
+            "games_per_matchup": 1, "max_generations": 1, "effort": 16,
+        })
+        self.assertEqual(status, 200, created)
+        status, old = self._post("/api/work", {"client_id": "old", "capacity": 1})
+        self.assertEqual(old["games"], [])
+        status, work = self._post("/api/work", {
+            "client_id": "replay-worker", "capacity": 1, "replay_version": VERSION,
+        })
+        self.assertEqual(status, 200, work)
+        unit = work["games"][0]
+        row, metadata = self.proof(unit)
+        result = {"game_id": unit["game_id"], "row": row, "metadata": metadata}
+        status, submitted = self._post("/api/results", {
+            "client_id": "replay-worker", "results": [result],
+        })
+        self.assertEqual(submitted["accepted"], [unit["game_id"]])
+        status, duplicate = self._post("/api/results", {
+            "client_id": "replay-worker", "results": [result],
+        })
+        self.assertEqual(duplicate["accepted"], [])
+        self.assertEqual(duplicate["rejected"][0]["reason"], "already submitted")
+        result["metadata"] = dict(metadata, finalStateHash="f" * 64)
+        status, conflict = self._post("/api/results", {
+            "client_id": "replay-worker", "results": [result],
+        })
+        self.assertEqual(conflict["accepted"], [])
+        self.assertIn("conflicting replay result", conflict["rejected"][0]["reason"])

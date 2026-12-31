@@ -588,7 +588,8 @@ class Handler(BaseHTTPRequestHandler):
         self._note_use(client_id)
         self.state.heartbeat(client_id, capacity, body.get("engine_commit"), body.get("info"))
         key_id = self.auth_key["key_id"] if self.auth_key else None
-        games = self.state.assign_work(client_id, capacity, key_id=key_id)
+        games = self.state.assign_work(client_id, capacity, key_id=key_id,
+                                       replay_version=body.get("replay_version"))
         self._send(200, {"games": games, "lease_sec": self.state.LEASE_SEC})
 
     def _handle_renew(self):
@@ -647,7 +648,9 @@ class Handler(BaseHTTPRequestHandler):
         body = self._read_json()
         key_id = self.auth_key["key_id"] if self.auth_key else None
         match = self.state.create_match(key_id, body.get("deck_a"),
-                                        body.get("deck_b"), body.get("games"))
+                                        body.get("deck_b"), body.get("games"),
+                                        effort=body.get("effort"),
+                                        effort_version=body.get("effort_version"))
         self._send(200, {"match": match})
 
     def _handle_cancel_match(self):
