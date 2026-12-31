@@ -1219,6 +1219,33 @@ function chartEmpty(cv, msg) {
   ctx.fillText(msg, 12, cv.height / 2);
 }
 
+function chartAveragePoints(pts) {
+  // Centered seven-point mean, clipped to the available samples at each edge.
+  return pts.map((pt, i) => {
+    const start = Math.max(0, i - 3), end = Math.min(pts.length, i + 4);
+    let sum = 0;
+
+    for (let j = start; j < end; j++) sum += pts[j].y;
+
+    return { x: pt.x, y: sum / (end - start) };
+  });
+}
+
+function chartTrendPath(ctx, pts, move = true) {
+  if (!pts.length) return;
+
+  if (move) ctx.moveTo(pts[0].x, pts[0].y);
+  else ctx.lineTo(pts[0].x, pts[0].y);
+
+  for (let i = 1; i < pts.length - 1; i++) {
+    const pt = pts[i], next = pts[i + 1];
+    ctx.quadraticCurveTo(pt.x, pt.y, (pt.x + next.x) / 2, (pt.y + next.y) / 2);
+  }
+
+  const last = pts[pts.length - 1];
+  ctx.lineTo(last.x, last.y);
+}
+
 // Live throughput: games completed per time bucket across the feed window
 // (epoch + match games — the fleet's raw output). Buckets adapt to the
 // window span; the right-hand label carries the overall rate.
@@ -1297,26 +1324,25 @@ function drawThroughput(data, animate = true) {
     ctx.fillText(fmt(t0), padL, H - 6);
     const endLabel = fmt(t1) + " \u00b7 " + perHour.toFixed(1) + "/h";
     ctx.fillText(endLabel, W - padR - ctx.measureText(endLabel).width, H - 6);
-    // Line grows from the baseline; each point follows with a slight
-    // stagger. Point i starts at 0.6*i/(n-1) and finishes exactly at p=1,
-    // so the settled line passes through the datapoints.
+    // The average grows from the baseline with the existing sample stagger.
     const np = pts.length;
     const ys = pts.map((pt, i) => {
       const start = np > 1 ? 0.6 * (i / (np - 1)) : 0;
       const pi = Math.max(0, Math.min(1, (p - start) / (1 - start)));
       return base + (pt.y - base) * pi;
     });
+    const trend = chartAveragePoints(pts.map((pt, i) => ({ x: pt.x, y: ys[i] })));
     const grad = ctx.createLinearGradient(0, 0, 0, H);
     grad.addColorStop(0, "rgba(63,185,80,.35)");
     grad.addColorStop(1, "rgba(63,185,80,.03)");
     ctx.beginPath();
     ctx.moveTo(pts[0].x, base);
-    pts.forEach((pt, i) => ctx.lineTo(pt.x, ys[i]));
+    chartTrendPath(ctx, trend, false);
     ctx.lineTo(pts[pts.length - 1].x, base);
     ctx.closePath();
     ctx.fillStyle = grad; ctx.fill();
     ctx.beginPath();
-    pts.forEach((pt, i) => i ? ctx.lineTo(pt.x, ys[i]) : ctx.moveTo(pt.x, ys[i]));
+    chartTrendPath(ctx, trend);
     ctx.strokeStyle = "#3fb950"; ctx.lineWidth = 2; ctx.stroke();
     if (hover >= 0 && p >= 1) {
       ctx.strokeStyle = "rgba(201,209,217,.35)"; ctx.setLineDash([3, 3]);
@@ -1349,7 +1375,7 @@ function drawThroughput(data, animate = true) {
   }
 }
 
-// Rolling-10 win-rate line over the chronological decided epoch games.
+// Rolling-10 win-rate dots and their average over chronological decided games.
 // Series mode accepts precomputed [{wr, n}] points; the games-array fallback
 // derives the rolling window client-side.
 function drawWinrate(data, animate = true) {
@@ -1407,17 +1433,18 @@ function drawWinrate(data, animate = true) {
       const pi = Math.max(0, Math.min(1, (p - start) / (1 - start)));
       return base + (pt.y - base) * pi;
     });
+    const trend = chartAveragePoints(pts.map((pt, i) => ({ x: pt.x, y: ys[i] })));
     const grad = ctx.createLinearGradient(0, 0, 0, H);
     grad.addColorStop(0, "rgba(88,166,255,.35)");
     grad.addColorStop(1, "rgba(88,166,255,.03)");
     ctx.beginPath();
     ctx.moveTo(pts[0].x, base);
-    pts.forEach((pt, i) => ctx.lineTo(pt.x, ys[i]));
+    chartTrendPath(ctx, trend, false);
     ctx.lineTo(pts[pts.length - 1].x, base);
     ctx.closePath();
     ctx.fillStyle = grad; ctx.fill();
     ctx.beginPath();
-    pts.forEach((pt, i) => i ? ctx.lineTo(pt.x, ys[i]) : ctx.moveTo(pt.x, ys[i]));
+    chartTrendPath(ctx, trend);
     ctx.strokeStyle = "#58a6ff"; ctx.lineWidth = 2; ctx.stroke();
     if (hover >= 0 && p >= 1) {
       ctx.strokeStyle = "rgba(201,209,217,.35)"; ctx.setLineDash([3, 3]);
@@ -1649,11 +1676,11 @@ function renderFeed() {
         </div>`).join("")}
     </div>
     <div class="vizgrid">
-      <div class="card"><h3>Throughput · ${SERIES ? windowLabel() : "live"} <span class="muted" style="font-weight:normal">— games completed per time bucket</span></h3><canvas id="cvThroughput" width="600" height="300"></canvas></div>
+      <div class="card"><h3>Throughput · ${SERIES ? windowLabel() : "live"} <span class="muted" style="font-weight:normal">— games completed per time bucket</span></h3><canvas id="cvThroughput" width="600" height="300"></canvas><div class="vizlabel">dots: time buckets · line: 7-bucket average</div></div>
       <div class="card"><h3>Results · evolved decks</h3>
         <div class="splitviz">
           <div><canvas id="cvWld" width="600" height="120"></canvas><div class="vizlabel">wins / losses / draws</div></div>
-          <div><canvas id="cvWinrate" width="600" height="180"></canvas><div class="vizlabel">win rate · rolling 10</div></div>
+          <div><canvas id="cvWinrate" width="600" height="180"></canvas><div class="vizlabel">win rate · dots: rolling 10 · line: 7-point average</div></div>
         </div></div>
       <div class="card"><h3>Fleet throughput · window</h3><canvas id="cvFleet" width="600" height="230"></canvas></div>
       <div class="card"><h3>What the fleet is playing</h3>${feedOppSummary(games)}</div>

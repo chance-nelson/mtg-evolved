@@ -2918,6 +2918,139 @@ class TestLeaderboard(CoreFixture):
 
 
 @unittest.skipUnless(shutil.which("node"), "Node.js is required for panel rendering tests")
+class TestOverviewCharts(unittest.TestCase):
+    def test_average_lines_preserve_samples_and_tooltips(self):
+        html = (Path(__file__).parent / "admin.html").read_text()
+        script = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const html = fs.readFileSync(0, "utf8");
+const source = html.slice(html.indexOf("function chartAveragePoints("),
+                          html.indexOf("// W/L/D stacked bar"));
+
+function canvas(height) {
+  const ctx = {
+    path: [], strokes: [], fills: [], dots: [],
+    clearRect() { this.strokes = []; this.fills = []; this.dots = []; },
+    beginPath() { this.path = []; },
+    moveTo(x, y) { this.path.push(["M", x, y]); },
+    lineTo(x, y) { this.path.push(["L", x, y]); },
+    quadraticCurveTo(...args) { this.path.push(["Q", ...args]); },
+    closePath() { this.path.push(["Z"]); },
+    stroke() { this.strokes.push({style: this.strokeStyle, path: this.path.slice()}); },
+    fill() { this.fills.push(this.path.slice()); },
+    arc(x, y, radius) { this.dots.push({x, y, radius}); },
+    setLineDash() {}, fillText() {},
+    measureText(text) { return {width: text.length * 6}; },
+    createLinearGradient() { return {addColorStop() {}}; },
+  };
+  return {width: 600, height, getContext: () => ctx, ctx};
+}
+
+const canvases = {cvThroughput: canvas(300), cvWinrate: canvas(180)};
+const context = vm.createContext({
+  $: id => canvases[id], CHART_GEO: {},
+  attachChartHover() {}, stopChartAnim() {},
+  animateChart(id, duration, frame) { frame(0.5); frame(1); },
+  chartEmpty(cv) { cv.ctx.clearRect(); },
+});
+vm.runInContext(source, context);
+
+const samples = [0, 0, 0, 70, 0, 0, 0, 0, 0];
+const points = samples.map((y, x) => ({x, y, tip: `sample ${x}`}));
+context.points = points;
+const original = JSON.stringify(points);
+const average = vm.runInContext("chartAveragePoints(points)", context);
+assert.equal(average[0].y, 17.5);
+assert.equal(average[3].y, 10);
+assert.equal(average[7].y, 0);
+assert.equal(JSON.stringify(points), original);
+assert.equal(vm.runInContext("chartAveragePoints([]).length", context), 0);
+assert.equal(vm.runInContext("chartAveragePoints([{x: 1, y: 7}])[0].y", context), 7);
+assert.ok(vm.runInContext(
+  "chartAveragePoints([{x: 0, y: 0}, {x: 1, y: 100}]).every(p => p.y === 50)", context));
+
+const throughput = {
+  hours: 1, bucket_sec: 60,
+  throughput: samples.map((n, i) => ({n, t: 1700000000000 + i * 60000})),
+};
+const winrate = samples.map(n => ({wr: n ? 100 : 0, n: 10}));
+const games = samples.map((n, i) => ({
+  source: "epoch", candidate_won: n > 0,
+  completed_at: new Date(1700000000000 + i * 60000).toISOString(),
+})).reverse();
+
+for (const [id, draw, data, color] of [
+  ["cvThroughput", "drawThroughput", throughput, "#3fb950"],
+  ["cvWinrate", "drawWinrate", winrate, "#58a6ff"],
+  ["cvThroughput", "drawThroughput", games, "#3fb950"],
+  ["cvWinrate", "drawWinrate", games, "#58a6ff"],
+]) {
+  context.data = data;
+  const input = JSON.stringify(data);
+  vm.runInContext(`${draw}(data, false)`, context);
+  const cv = canvases[id], geo = context.CHART_GEO[id];
+  const trend = cv.ctx.strokes.find(stroke => stroke.style === color);
+  assert.ok(trend.path.some(step => step[0] === "Q"));
+  const expected = vm.runInContext(`chartAveragePoints(CHART_GEO.${id}.pts)`, context);
+  assert.equal(trend.path[0][1], expected[0].x);
+  assert.ok(Math.abs(trend.path[0][2] - expected[0].y) < 1e-9);
+  assert.ok(cv.ctx.fills.some(path => path.some(step => step[0] === "Q")));
+  assert.equal(cv.ctx.dots.length, geo.pts.length);
+
+  for (let i = 0; i < geo.pts.length; i++) {
+    assert.equal(cv.ctx.dots[i].x, geo.pts[i].x);
+    assert.equal(cv.ctx.dots[i].y, geo.pts[i].y);
+  }
+
+  assert.equal(JSON.stringify(data), input);
+  geo.redraw(3);
+  assert.ok(cv.ctx.dots.some(dot =>
+    dot.x === geo.pts[3].x && dot.y === geo.pts[3].y && dot.radius === 4.5));
+  vm.runInContext(`${draw}(data, true)`, context);
+  assert.equal(cv.ctx.dots.length, geo.pts.length);
+}
+
+context.data = throughput;
+vm.runInContext("drawThroughput(data, false)", context);
+assert.match(context.CHART_GEO.cvThroughput.pts[3].tip, /70 games/);
+context.data = winrate;
+vm.runInContext("drawWinrate(data, false)", context);
+assert.match(context.CHART_GEO.cvWinrate.pts[3].tip, /100%/);
+const blue = canvases.cvWinrate.ctx.strokes.find(stroke => stroke.style === "#58a6ff");
+for (const step of blue.path) {
+  for (let i = 2; i < step.length; i += 2) assert.ok(step[i] >= 8 && step[i] <= 172);
+}
+
+for (const draw of ["drawThroughput", "drawWinrate"]) {
+  vm.runInContext(`${draw}([], false)`, context);
+}
+assert.equal(context.CHART_GEO.cvThroughput.pts.length, 0);
+assert.equal(context.CHART_GEO.cvWinrate.pts.length, 0);
+
+for (const [id, draw, data, color] of [
+  ["cvThroughput", "drawThroughput", {throughput: [
+    {n: 0, t: 1700000000000}, {n: 0, t: 1700000060000},
+  ]}, "#3fb950"],
+  ["cvWinrate", "drawWinrate", [{wr: 0, n: 1}, {wr: 100, n: 2}], "#58a6ff"],
+]) {
+  context.data = data;
+  vm.runInContext(`${draw}(data, false)`, context);
+  const cv = canvases[id];
+  const line = cv.ctx.strokes.find(stroke => stroke.style === color).path;
+  assert.equal(cv.ctx.dots.length, 2);
+  assert.equal(line[0][2], line[line.length - 1][2]);
+  assert.ok(Number.isFinite(line[0][2]));
+}
+"""
+        result = subprocess.run(
+            ["node", "-e", script], input=html, text=True, capture_output=True,
+            timeout=15, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
 class TestLeaderboardPanel(unittest.TestCase):
     def test_window_selection_persistence_and_worker_metadata(self):
         html = (Path(__file__).parent / "admin.html").read_text()
