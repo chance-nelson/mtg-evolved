@@ -251,6 +251,28 @@ class TestQueue(CoreFixture):
             "SELECT COUNT(*) FROM work_units WHERE state='failed'").fetchone()[0]
         self.assertEqual(failed, 4)
 
+    def test_release_requeues_own_units_without_counting_the_attempt(self):
+        epoch_id = self.state.create_epoch(self.small_config())["epoch_id"]
+        ids = [u["game_id"] for u in self.state.assign_work("client-a", 2)]
+
+        def rows():
+            return self.state.conn.execute(
+                "SELECT state, client_id, lease_until, attempts FROM work_units "
+                "WHERE game_id IN (?,?) ORDER BY work_id", ids).fetchall()
+
+        self.assertEqual(self.state.release_leases("client-b", ids), 0)
+
+        # More releases than MAX_ATTEMPTS, and the units are still not failed.
+        for _ in range(self.state.MAX_ATTEMPTS + 1):
+            self.assertEqual(self.state.release_leases("client-a", ids), 2)
+            self.assertEqual(rows(), [("pending", None, None, 0)] * 2)
+            self.state.assign_work("client-a", 2)
+
+        # Released after its epoch stopped: dropped rather than queued again.
+        self.state.stop_epoch(epoch_id)
+        self.assertEqual(self.state.release_leases("client-a", ids), 2)
+        self.assertEqual([r[0] for r in rows()], ["failed", "failed"])
+
     def test_renew_leases_extends_only_own_units(self):
         self.state.create_epoch(self.small_config())
         units = self.state.assign_work("client-a", 4)
@@ -1116,6 +1138,68 @@ class TestServerHTTP(_ServerFixture, unittest.TestCase):
         self._run_until_done(client, epoch_id, 40)
         self.assertGreater(sum(fed_during_call), 4)
 
+    def _stop_while_playing(self, client, requests):
+        """Stop `client` once it has leased games; returns the ids it released."""
+        t = threading.Thread(target=client.run_forever)
+        t.start()
+        try:
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline and not any(
+                    p == "/api/work" and r["games"] for p, _, r in requests):
+                time.sleep(0.05)
+            time.sleep(0.5)
+        finally:
+            client._shutdown.set()
+            t.join(timeout=20)
+        self.assertFalse(t.is_alive())
+
+        leased = {g["game_id"] for p, _, r in requests if p == "/api/work" for g in r["games"]}
+        released = {i for p, b, _ in requests if p == "/api/release" for i in b["game_ids"]}
+        self.assertTrue(leased)
+        self.assertEqual(released, leased)
+        held = self.state.conn.execute(
+            "SELECT COUNT(*) FROM work_units WHERE client_id=? AND state='assigned'",
+            (client.client_id,)).fetchone()[0]
+        self.assertEqual(held, 0)
+        return released
+
+    def test_pool_shutdown_releases_unfinished_games(self):
+        client, epoch_id, requests, _ = self._pool_client(
+            "release-pool", 20, capacity=4, dry_run=True, dry_run_game_sec=600.0)
+        self._stop_while_playing(client, requests)
+        # Drop what went back to the queue: the server is shared between tests.
+        self._post(f"/api/epochs/{epoch_id}/stop")
+
+    def test_batch_shutdown_stops_the_engine_and_releases_games(self):
+        client, epoch_id, requests, _ = self._pool_client(
+            "release-batch", 20, capacity=4, mode="batch",
+            gradle_cmd=[sys.executable, "-c", "import time; time.sleep(600)"])
+        self._stop_while_playing(client, requests)
+        self._post(f"/api/epochs/{epoch_id}/stop")
+
+    def test_shutdown_survives_a_server_without_release(self):
+        client, epoch_id, requests, logs = self._pool_client(
+            "old-server", 4, capacity=2, dry_run=True, dry_run_game_sec=600.0)
+        recording = client._request
+
+        def old_server(path, body=None, timeout=60.0):
+            if path == "/api/release":
+                raise ClientError("/api/release -> HTTP 404", 404)
+            return recording(path, body, timeout)
+
+        client._request = old_server
+        t = threading.Thread(target=client.run_forever)
+        t.start()
+        time.sleep(0.5)
+        client._shutdown.set()
+        t.join(timeout=20)
+        self.assertFalse(t.is_alive())
+        self.assertTrue(any("leaving their leases to expire" in m for m in logs), logs)
+        self._post(f"/api/epochs/{epoch_id}/stop")
+        # They are still leased to us; hand them back for the same reason.
+        ids = [g["game_id"] for p, _, r in requests if p == "/api/work" for g in r["games"]]
+        self._post("/api/release", {"client_id": "old-server", "game_ids": ids})
+
     def test_pool_shutdown_hands_in_finished_games(self):
         client, epoch_id, requests, _ = self._pool_client(
             "stop-client", 20, capacity=4, dry_run=True, dry_run_game_sec=0.3,
@@ -1128,6 +1212,8 @@ class TestServerHTTP(_ServerFixture, unittest.TestCase):
         self.assertFalse(t.is_alive())
         _s, epoch = self._get(f"/api/epochs/{epoch_id}")
         self.assertGreater(epoch["queue"].get("done", 0), 0)
+        # Drop the games it released: the server is shared between tests.
+        self._post(f"/api/epochs/{epoch_id}/stop")
 
     FAKE_ENGINE = """
 import json, os, sys, time

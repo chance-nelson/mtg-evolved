@@ -5,7 +5,7 @@
 #
 #   hitagi-workers status               worker state + host memory + strata + C2
 #   hitagi-workers start  [w1|w2|all]   preflight, start, verify C2 connectivity
-#   hitagi-workers stop   [w1|w2|all]   graceful stop (leases expire, work requeues)
+#   hitagi-workers stop   [w1|w2|all]   graceful stop (in-flight games released)
 #   hitagi-workers restart [w1|w2|all]  preflight first, then stop + start
 #
 # Safety: start refuses while the qwen4_lite strata process is running (it

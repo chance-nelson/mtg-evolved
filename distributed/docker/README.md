@@ -162,6 +162,9 @@ off immediately.
 - **Engine updates**: apply the new engine state to `ENGINE_DIR` and
   `docker compose build client` — the Gradle layer only re-runs when engine
   sources change.
+- **Stopping a worker** (`docker stop`, `docker compose stop`) releases its
+  unfinished games back to the queue without counting a failed attempt. A
+  killed or crashed worker's games requeue when their leases expire.
 - **Client updates**: edit `tools/distributed/client.py` in `REPO_DIR` and
   `docker compose restart client` — no image rebuild.
 - **Worker scratch** (`worker-work` volume) accumulates batch dirs; prune

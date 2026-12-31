@@ -28,6 +28,8 @@ Endpoints (all JSON):
   POST /api/heartbeat   {client_id, capacity, engine_commit?, info?}
   POST /api/work        {client_id, capacity}      -> {games: [...], lease_sec}
   POST /api/renew       {client_id, game_ids: [...]}  -> {renewed}
+  POST /api/release     {client_id, game_ids: [...]}  -> {released}  (requeue
+         unfinished games without counting the attempt)
   POST /api/results     {client_id, results: [{game_id, row, metadata?}, ...]}
   GET  /api/health      -> queue summary + client count
   GET  /api/epochs      -> {epochs: [...]}
@@ -529,6 +531,8 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(self._handle_work)
         elif path == "/api/renew":
             self._guarded(self._handle_renew)
+        elif path == "/api/release":
+            self._guarded(self._handle_release)
         elif path == "/api/results":
             self._guarded(self._handle_results)
         elif path == "/api/decks":
@@ -602,6 +606,21 @@ class Handler(BaseHTTPRequestHandler):
         self._note_use(client_id)
         renewed = self.state.renew_leases(client_id, [str(g) for g in game_ids])
         self._send(200, {"renewed": renewed})
+
+    def _handle_release(self):
+        body = self._read_json()
+        client_id = body.get("client_id")
+        game_ids = body.get("game_ids")
+
+        if not client_id or not isinstance(game_ids, list):
+            raise C2Error("client_id and a game_ids list are required")
+
+        if not WORKER_BUCKET.allow(str(client_id)):
+            raise C2Error("client rate limit exceeded", 429)
+
+        self._note_use(client_id)
+        released = self.state.release_leases(client_id, [str(g) for g in game_ids])
+        self._send(200, {"released": released})
 
     def _handle_results(self):
         body = self._read_json()

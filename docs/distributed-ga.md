@@ -100,6 +100,7 @@ api-key management endpoints and epoch mutations reject keys with 403.
 | `POST /api/register` / `/api/heartbeat` | `{client_id, capacity, engine_commit?, info?}` | `{ok, lease_sec, max_attempts}` |
 | `POST /api/work` | `{client_id, capacity}` | `{games: [unit...], lease_sec}` — leases up to `capacity` units, FIFO |
 | `POST /api/renew` | `{client_id, game_ids}` | `{renewed}` — extends leases on in-flight units |
+| `POST /api/release` | `{client_id, game_ids}` | `{released}` — requeues the caller's unfinished units without counting the attempt |
 | `POST /api/results` | `{client_id, results: [{game_id, row, metadata?}]}` | `{accepted: [...], rejected: [{game_id, reason}]}` |
 | `POST /api/epochs` | epoch config fields (see `EpochConfig`) | `{epoch_id, run_id, run_dir}` |
 | `GET /api/epochs`, `GET /api/epochs/<id>` | — | status + queue counts per generation |
@@ -277,6 +278,13 @@ no poll until the batch's slowest game is done.
   `lease_until = now + lease_sec`. The client renews (`/api/renew`,
   `/api/heartbeat`) from a background thread every `lease/3`, so batches
   longer than the lease are not requeued mid-flight.
+- **Stopped clients.** On SIGTERM (`docker stop`) or Ctrl-C a client hands its
+  unfinished games back with `POST /api/release`. They requeue at once and the
+  lease does not count towards `max_attempts`; games of a stopped epoch or a
+  cancelled match are dropped. The client releases before delivering finished
+  results, to fit Docker's 10s stop timeout. The endpoint is additive: older
+  clients never call it, and a newer client facing an older server leaves its
+  leases to expire. Update the C2 to get the benefit.
 - **Crashed clients.** A dead client stops renewing; its lease expires and
   the tick thread returns its units to the queue (`release_expired_leases`).
   Any live client picks them up. Units retry up to `max_attempts` (default

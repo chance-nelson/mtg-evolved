@@ -1364,6 +1364,47 @@ class C2State:
             self.conn.commit()
         return renewed
 
+    def release_leases(self, client_id: str, game_ids: list[str]) -> int:
+        """Requeue units a client will not finish (it is shutting down). Unlike an
+        expired lease, a released one does not count towards the unit's attempts."""
+        released = 0
+
+        with self._lock:
+            for game_id in game_ids:
+                for table in ("work_units", "match_games"):
+                    cur = self.conn.execute(
+                        f"""UPDATE {table} SET state='pending', client_id=NULL,
+                           lease_until=NULL, assigned_at=NULL, attempts=MAX(attempts-1, 0)
+                           WHERE game_id=? AND client_id=? AND state='assigned'""",
+                        (game_id, client_id),
+                    )
+
+                    if not cur.rowcount:
+                        continue
+
+                    released += cur.rowcount
+
+                    # Stopping an epoch or cancelling a match drops only what was
+                    # pending then, so a unit released afterwards is dropped here.
+                    if table == "work_units":
+                        self.conn.execute(
+                            """UPDATE work_units SET state='failed', error='epoch stopped'
+                               WHERE game_id=? AND epoch_id IN
+                               (SELECT epoch_id FROM epochs WHERE status='stopped')""",
+                            (game_id,),
+                        )
+                    else:
+                        self.conn.execute(
+                            """DELETE FROM match_games WHERE game_id=? AND match_id IN
+                               (SELECT match_id FROM user_matches
+                                WHERE cancelled_at IS NOT NULL)""",
+                            (game_id,),
+                        )
+
+            self.conn.commit()
+
+        return released
+
     def submit_result(self, game_id: str, client_id: str, row: str,
                       metadata: dict | None = None) -> dict:
         """Record one finished game. Returns {"accepted": bool, "reason": ...}."""
