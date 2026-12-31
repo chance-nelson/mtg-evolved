@@ -68,6 +68,9 @@ Endpoints (all JSON):
          knobs into a running epoch: epsilon, epsilon_floor, shrink,
          shrink_games, explore, exploit_top, one_child_per_cell; null removes
          a key; applies from the next breeding)
+  POST /admin/api/epochs/<id>/recover  -> {ok, requeued, reopened_matchups}
+         (requeue the current generation's timed-out, looping and lease-expired
+         games, and reopen the matchups they stopped)
   POST /admin/api/candidate/<id>/note {nickname?, favorite?}
                                        -> {note}  (panel rename/star; either
          field optional — empty nickname clears it)
@@ -555,6 +558,8 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(self._handle_breed_params, admin=True)
         elif path.startswith("/admin/api/epochs/") and path.endswith("/delete"):
             self._guarded(self._handle_delete_epoch, admin=True)
+        elif path.startswith("/admin/api/epochs/") and path.endswith("/recover"):
+            self._guarded(self._handle_recover_games, admin=True)
         elif path == "/admin/api/keys":
             self._guarded(self._handle_create_key, admin=True)
         elif path.startswith("/admin/api/keys/") and path.rsplit("/", 1)[1] in (
@@ -752,6 +757,13 @@ class Handler(BaseHTTPRequestHandler):
             raise C2Error("bad epoch id", 404)
         body = self._read_json()
         self._send(200, self.state.update_breed_params(epoch_id, body.get("params")))
+
+    def _handle_recover_games(self):
+        try:
+            epoch_id = int(self.path.split("?")[0].split("/")[4])
+        except (ValueError, IndexError):
+            raise C2Error("bad epoch id", 404)
+        self._send(200, self.state.recover_bad_games(epoch_id))
 
     def _handle_delete_epoch(self, preview: bool = False):
         """Delete one epoch and everything it owns; preview=True only counts.

@@ -26,7 +26,9 @@ from unittest.mock import patch
 # Importable from any cwd (e.g. `unittest discover` from the repo root).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from c2_core import C2Error, C2State, EpochConfig, pool_seed_for
+from c2_core import (MAX_GAME_RETRIES, MAX_RETRY_TIMEOUT_SEC, C2Error, C2State,
+                     EpochConfig, pool_seed_for)
+import deck_ga_db
 from c2_server import build_server
 from client import ClientError, FairShare, GameClient, PoolRunner, RefillPolicy, ServerPacer
 from mana_solver import build_land_table
@@ -238,8 +240,9 @@ class TestQueue(CoreFixture):
         again = self.state.assign_work("client-c", 4)
         self.assertEqual(len(again), 4)
         self.assertTrue(all(u["game_id"] in {x["game_id"] for x in first} for u in again))
-        # Attempts accumulate; after MAX_ATTEMPTS expiries the unit fails loudly.
-        for _ in range(self.state.MAX_ATTEMPTS):
+        # Attempts accumulate; after MAX_ATTEMPTS expiries the unit is retried
+        # with a longer timeout, and once retries run out it fails loudly.
+        for _ in range(self.state.MAX_ATTEMPTS * (1 + MAX_GAME_RETRIES)):
             self.state.assign_work("client-c", 4)
             self.state.conn.execute(
                 "UPDATE work_units SET lease_until=? WHERE state='assigned'",
@@ -248,8 +251,50 @@ class TestQueue(CoreFixture):
             self.state.conn.commit()
             self.state.release_expired_leases()
         failed = self.state.conn.execute(
-            "SELECT COUNT(*) FROM work_units WHERE state='failed'").fetchone()[0]
-        self.assertEqual(failed, 4)
+            "SELECT COUNT(*), MIN(timeout_sec) FROM work_units WHERE state='failed'").fetchone()
+        self.assertEqual(failed, (4, MAX_RETRY_TIMEOUT_SEC))
+
+    def unfinished_row(self, unit: dict, reason: str) -> str:
+        fields = self.fake_row(unit).split(",")
+        for name, value in (("winnerSeat", ""), ("winnerBot", ""),
+                            ("completed", "false"), ("drawReason", reason)):
+            fields[deck_ga_db.RESULT_FIELDS.index(name)] = value
+        return ",".join(fields)
+
+    def stored(self, unit: dict):
+        return self.state.conn.execute(
+            "SELECT state, seed, timeout_sec FROM work_units WHERE game_id=?",
+            (unit["game_id"],)).fetchone()
+
+    def test_unfinished_games_are_requeued_by_kind(self):
+        self.state.create_epoch(self.small_config())
+        slow, looping, broken = self.state.assign_work("client-a", 3)
+
+        for unit, reason in ((slow, "timeout(900s;watchdog)"),
+                             (looping, "stuck(turn=9;step=UPKEEP)")):
+            outcome = self.state.submit_result(
+                unit["game_id"], "client-a", self.unfinished_row(unit, reason))
+            self.assertEqual(outcome, {"accepted": True, "reason": "requeued"})
+
+        self.state.submit_result(broken["game_id"], "client-a",
+                                 self.unfinished_row(broken, "error(boom)"))
+
+        self.assertEqual(self.stored(slow), ("pending", slow["seed"], 1800))
+        self.assertEqual(self.stored(looping)[::2], ("pending", 900))
+        self.assertNotEqual(self.stored(looping)[1], looping["seed"])
+        self.assertEqual(self.stored(broken)[0], "done")
+
+    def test_requeue_stops_after_the_retry_limit(self):
+        self.state.create_epoch(self.small_config())
+        unit = self.state.assign_work("client-a", 1)[0]
+        row = self.unfinished_row(unit, "timeout(900s;watchdog)")
+
+        for _ in range(MAX_GAME_RETRIES):
+            self.state.submit_result(unit["game_id"], "client-a", row)
+
+        self.assertEqual(self.stored(unit)[0], "pending")
+        self.state.submit_result(unit["game_id"], "client-a", row)
+        self.assertEqual(self.stored(unit)[0], "done")
 
     def test_release_requeues_own_units_without_counting_the_attempt(self):
         epoch_id = self.state.create_epoch(self.small_config())["epoch_id"]
@@ -313,9 +358,10 @@ class TestQueue(CoreFixture):
         self.assertFalse(outcome["accepted"])
 
     def test_watchdog_draw_row_settles_unit_as_draw(self):
-        """A game the engine watchdog kills mid-action leaves a draw row behind; the
-        server accepts it and records a draw, so the unit settles instead of being
-        requeued to retry the same hang. Mirrors MatchSeries.watchdogDrawRow."""
+        """A watchdog-killed game yields a draw row (empty winner, completed=false,
+        drawReason=timeout(...watchdog)); once its retries are spent the
+        server records it as a draw, so the unit settles instead of being
+        requeued forever. Mirrors MatchSeries.watchdogDrawRow."""
         self.state.create_epoch(self.small_config())
         unit = self.state.assign_work("client-a", 1)[0]
         deck_a, deck_b = unit["deck_a"], unit["deck_b"]
@@ -327,9 +373,11 @@ class TestQueue(CoreFixture):
             "", "", "0", "0", "960000",
             "", "", "false", "0", "timeout(900s;watchdog)", "", "",
         ])
-        outcome = self.state.submit_result(unit["game_id"], "client-a", row)
-        self.assertTrue(outcome["accepted"], outcome)
-        # The unit is done — it will not be requeued to retry the hang.
+        for _ in range(MAX_GAME_RETRIES + 1):
+            outcome = self.state.submit_result(unit["game_id"], "client-a", row)
+            self.assertTrue(outcome["accepted"], outcome)
+
+        # Out of retries, the unit is done — it will not be requeued again.
         state = self.state.conn.execute(
             "SELECT state FROM work_units WHERE game_id=?",
             (unit["game_id"],)).fetchone()[0]
@@ -2928,7 +2976,7 @@ class TestLeaderboard(CoreFixture):
         self.state.create_epoch(self.small_config())
         key = self.state.create_api_key("flaky")
         self.state.assign_work("bob-pc", 4, key_id=key["key_id"])
-        for _ in range(self.state.MAX_ATTEMPTS):
+        for _ in range(self.state.MAX_ATTEMPTS * (1 + MAX_GAME_RETRIES)):
             self.state.conn.execute("UPDATE work_units SET lease_until=1.0")
             self.state.conn.commit()
             self.state.release_expired_leases()

@@ -305,6 +305,33 @@ MATCH_AGENT = "production-candidate"
 MATCH_MAX_TURNS = 50
 MATCH_TIMEOUT_SEC = 900
 
+# Extra tries an epoch game gets after running out of time, looping or losing its worker.
+MAX_GAME_RETRIES = 3
+MAX_RETRY_TIMEOUT_SEC = 3600
+
+
+def retry_kind(result: dict) -> str | None:
+    """How to replay a result row, or None when it stands (finished games,
+    turn-cap draws and engine errors)."""
+    if result["completed"].lower() == "true" or result["exception"]:
+        return None
+
+    if result["drawReason"].startswith("timeout"):
+        return "timeout"
+
+    # The action limits are deterministic, so the same seed would loop again.
+    if result["drawReason"].startswith(("stuck", "maxActions")):
+        return "reseed"
+
+    return None
+
+
+def result_counts(result: dict) -> bool:
+    """Whether a row is a usable result: a finished game or a turn-cap draw."""
+    return (not result["exception"]
+            and (result["completed"].lower() == "true"
+                 or result["drawReason"].startswith("maxTurns")))
+
 
 def parse_dck_text(text: str) -> dict[str, int]:
     """Parse uploaded .dck decklist text into {card name: count}.
@@ -664,6 +691,9 @@ class C2State:
                 "ALTER TABLE work_units ADD COLUMN stage INTEGER NOT NULL DEFAULT 1")
         if "key_id" not in wu_cols:
             self.conn.execute("ALTER TABLE work_units ADD COLUMN key_id INTEGER")
+        if "retries" not in wu_cols:
+            self.conn.execute(
+                "ALTER TABLE work_units ADD COLUMN retries INTEGER NOT NULL DEFAULT 0")
         for table in ("work_units", "match_games"):
             self.conn.execute(
                 f"CREATE INDEX IF NOT EXISTS idx_{table}_key_client_done "
@@ -1255,6 +1285,10 @@ class C2State:
         ).fetchall()
         for ident, attempts, expired_client, expired_key in expired:
             if attempts >= self.MAX_ATTEMPTS:
+                if (table == "work_units"
+                        and self._retry_unit(ident, "timeout", "lease expired")):
+                    continue
+
                 self.conn.execute(
                     f"UPDATE {table} SET state='failed', error=?, "
                     f"client_id=NULL, lease_until=NULL WHERE {id_col}=?",
@@ -1270,6 +1304,100 @@ class C2State:
                     (ident,),
                 )
         return len(expired)
+
+    def _retry_unit(self, work_id: int, kind: str, why: str) -> bool:
+        """Requeue an epoch unit with a longer timeout (`timeout`) or a fresh
+        seed (`reseed`). False once its retries are spent or its generation is
+        over. Caller holds the lock and commits."""
+        unit = self.conn.execute(
+            """SELECT w.seed, w.timeout_sec FROM work_units w
+               JOIN epochs e ON e.epoch_id=w.epoch_id
+               WHERE w.work_id=? AND w.retries<? AND e.status='running'
+                 AND w.generation>=e.current_generation""",
+            (work_id, MAX_GAME_RETRIES)).fetchone()
+        if unit is None:
+            return False
+
+        seed, timeout_sec = unit
+        if kind == "reseed":
+            seed = secrets.randbits(63)
+        else:
+            timeout_sec = max(timeout_sec, min(timeout_sec * 2, MAX_RETRY_TIMEOUT_SEC))
+
+        self.conn.execute(
+            """UPDATE work_units SET state='pending', seed=?, timeout_sec=?,
+                   retries=retries+1, attempts=0, client_id=NULL, lease_until=NULL,
+                   assigned_at=NULL, completed_at=NULL, row_text=NULL,
+                   metadata_json=NULL, error=?
+               WHERE work_id=?""",
+            (seed, timeout_sec, f"requeued: {why}", work_id))
+
+        return True
+
+    def recover_bad_games(self, epoch_id: int) -> dict:
+        """Requeue the current generation's retryable games that were already
+        recorded or failed, and reopen the matchups they had stopped."""
+        with self._lock:
+            epoch = self.conn.execute(
+                "SELECT run_id, status, current_generation FROM epochs WHERE epoch_id=?",
+                (epoch_id,)).fetchone()
+            if epoch is None:
+                raise C2Error(f"no epoch {epoch_id}", 404)
+
+            run_id, status, gen = epoch
+            if status != "running":
+                raise C2Error(f"epoch {epoch_id} is not running", 409)
+
+            requeued = 0
+            units = self.conn.execute(
+                """SELECT work_id, state, candidate, opp_name, seed, row_text, error
+                   FROM work_units WHERE epoch_id=? AND generation=?
+                     AND state IN ('done','failed')""", (epoch_id, gen)).fetchall()
+            for work_id, state, candidate, opponent, seed, text, error in units:
+                if state == "failed":
+                    if (error or "").startswith("lease expired"):
+                        requeued += self._retry_unit(work_id, "timeout", "lease expired")
+                    continue
+
+                result = deck_ga_db.parse_result_row(text or "")
+                kind = result and retry_kind(result)
+                if not kind or not self._retry_unit(work_id, kind, result["drawReason"]):
+                    continue
+
+                requeued += 1
+                self.conn.execute(
+                    """DELETE FROM games WHERE opp_name=? AND seed=? AND cand_id IN (
+                           SELECT c.cand_id FROM candidates c
+                           JOIN generations g ON g.gen_id=c.gen_id
+                           WHERE g.run_id=? AND c.name=?)""",
+                    (opponent, seed, run_id, candidate))
+
+            reopened = 0
+            stopped = self.conn.execute(
+                """SELECT candidate, opp_name FROM matchup_races
+                   WHERE epoch_id=? AND generation=? AND status='inconclusive'
+                     AND reason IN ('game_failure','unfinished_game')""",
+                (epoch_id, gen)).fetchall()
+            for candidate, opponent in stopped:
+                rows = self.conn.execute(
+                    """SELECT state, row_text FROM work_units WHERE epoch_id=?
+                       AND generation=? AND candidate=? AND opp_name=?""",
+                    (epoch_id, gen, candidate, opponent)).fetchall()
+                if any(state == "failed"
+                       or (state == "done" and not result_counts(
+                           deck_ga_db.parse_result_row(text)))
+                       for state, text in rows):
+                    continue
+
+                reopened += 1
+                self.conn.execute(
+                    """UPDATE matchup_races SET status='running', reason=NULL
+                       WHERE epoch_id=? AND generation=? AND candidate=? AND opp_name=?""",
+                    (epoch_id, gen, candidate, opponent))
+
+            self.conn.commit()
+
+        return {"ok": True, "requeued": requeued, "reopened_matchups": reopened}
 
     def release_expired_leases(self, now: float | None = None) -> int:
         """Assigned units whose lease ran out go back to the queue — or fail after
@@ -1448,6 +1576,13 @@ class C2State:
                     f"row does not match unit {game_id}: bots {sorted(bots)} seed {parsed['seed']}",
                     422,
                 )
+
+            kind = retry_kind(parsed)
+            if (table == "work_units" and kind
+                    and self._retry_unit(work_id, kind, parsed["drawReason"])):
+                self.conn.commit()
+                return {"accepted": True, "reason": "requeued"}
+
             self.conn.execute(
                 f"""UPDATE {table} SET state='done', completed_at=?, row_text=?,
                    metadata_json=?, client_id=?, error=NULL WHERE {id_col}=?""",
@@ -2343,7 +2478,7 @@ class C2State:
                         result["winnerBot"] not in ("", candidate, opponent)):
                     reason = "invalid_result"
                     break
-                if result["completed"].lower() != "true" or result["exception"]:
+                if not result_counts(result):
                     reason = "unfinished_game"
                     break
                 scores.append(0.5 if not result["winnerBot"]
@@ -3091,15 +3226,15 @@ class C2State:
         units = self.conn.execute(
             f"""SELECT candidate, opp_name, seed, row_text FROM work_units
                 WHERE epoch_id=? AND candidate IN ({placeholders}) AND state='done'
-                  AND stage IN (1,2,3,5) AND agent=? AND max_turns=? AND timeout_sec=?
+                  AND stage IN (1,2,3,5) AND agent=? AND max_turns=? AND timeout_sec>=?
                 ORDER BY work_id""",
             (epoch_id, *names, config.agent, config.max_turns, config.timeout_sec)).fetchall()
         seen = set()
         rows = []
         for name, opp, seed, text in units:
             result = deck_ga_db.parse_result_row(text or "")
-            if (opp not in active or result is None or result["completed"].lower() != "true"
-                    or result["exception"] or result["winnerBot"] not in ("", name, opp)):
+            if (opp not in active or result is None or not result_counts(result)
+                    or result["winnerBot"] not in ("", name, opp)):
                 continue
             seat0 = result["seat0Bot"] == name
             if ((result["seat1Bot"] if seat0 else result["seat0Bot"]) != opp
@@ -3386,8 +3521,7 @@ class C2State:
                     """SELECT candidate,opp_name,state,row_text FROM work_units
                        WHERE epoch_id=? AND generation=? AND stage=5""", (epoch_id, gen)):
                 result = deck_ga_db.parse_result_row(text or "")
-                if (state != "done" or result is None
-                        or result["completed"].lower() != "true" or result["exception"]
+                if (state != "done" or result is None or not result_counts(result)
                         or result["winnerBot"] not in ("", name, opponent)
                         or (result["seat0Bot"], result["seat1Bot"])
                         not in ((name, opponent), (opponent, name))):

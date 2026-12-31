@@ -14,6 +14,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -662,6 +663,34 @@ class TestSpecContinuousRacing(SpecFixture):
 
 
 class TestMatchupRacing(SpecFixture):
+    def test_recovery_requeues_bad_games_and_reopens_their_matchups(self):
+        from test_distributed import fake_row
+        epoch_id = self.matchup_epoch()
+        units = self.state.conn.execute(
+            """SELECT game_id, candidate, seed, deck_a_json, deck_b_json FROM work_units
+               WHERE epoch_id=? AND opp_name='ref0' ORDER BY work_id""",
+            (epoch_id,)).fetchall()
+        game_id, candidate, seed, a, b = units[0]
+        unit = {"deck_a": json.loads(a), "deck_b": json.loads(b), "seed": seed}
+        fields = fake_row(unit, 0).split(",")
+        for index, value in ((5, ""), (6, ""), (12, "false"), (14, "stuck(turn=9;step=UPKEEP)")):
+            fields[index] = value
+
+        # A game recorded before requeuing existed, which stopped its matchup.
+        with patch("c2_core.retry_kind", return_value=None):
+            self.state.submit_result(game_id, "test", ",".join(fields))
+            self.submit_batch(epoch_id, "ref0", lambda _: True)
+
+        self.assertEqual(self.race(epoch_id, "ref0")[:2], ("inconclusive", "unfinished_game"))
+
+        self.assertEqual(self.state.recover_bad_games(epoch_id),
+                         {"ok": True, "requeued": 1, "reopened_matchups": 1})
+        self.assertEqual(self.race(epoch_id, "ref0"), ("running", None, 8))
+        self.assertEqual(self._count("SELECT COUNT(*) FROM games WHERE seed=?", seed), 0)
+
+        self.assertEqual(self.submit_batch(epoch_id, "ref0", lambda _: True), 1)
+        self.assertNotEqual(self.race(epoch_id, "ref0")[1], "unfinished_game")
+
     def matchup_epoch(self, **spec):
         opts = {"matchup_racing": True, "num_seeds": 1,
                 "matchup_min_games": 8, "matchup_batch_games": 8, "matchup_max_games": 32}

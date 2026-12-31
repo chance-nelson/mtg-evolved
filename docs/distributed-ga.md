@@ -105,6 +105,7 @@ api-key management endpoints and epoch mutations reject keys with 403.
 | `POST /api/epochs` | epoch config fields (see `EpochConfig`) | `{epoch_id, run_id, run_dir}` |
 | `GET /api/epochs`, `GET /api/epochs/<id>` | — | status + queue counts per generation |
 | `POST /api/epochs/<id>/stop` | — | `{ok, status}` — pending units dropped, in-flight still accepted |
+| `POST /admin/api/epochs/<id>/recover` | — | `{ok, requeued, reopened_matchups}` — applies the game retry rules to results already recorded in the current generation (server token only) |
 | `GET /api/health` | — | queue summary + live client count (credential required) |
 
 A work unit carries everything a game needs — no deck files on the worker:
@@ -288,8 +289,16 @@ no poll until the batch's slowest game is done.
 - **Crashed clients.** A dead client stops renewing; its lease expires and
   the tick thread returns its units to the queue (`release_expired_leases`).
   Any live client picks them up. Units retry up to `max_attempts` (default
-  3), then fail loudly with `error='lease expired after N attempts'` —
+  3). An epoch game is then retried (below); a user-match game fails loudly with
+  `error='lease expired after N attempts'` —
   failures are visible in the DB, never silently dropped.
+- **Game retries.** An epoch game that did not finish for a reason other than
+  an engine error is requeued up to 3 times before it counts against its
+  candidate. A wall-clock `timeout(...)` or exhausted lease keeps the seed and
+  doubles `timeout_sec` (at most 3600). A `stuck(...)` or `maxActions(...)`
+  action loop is deterministic, so it gets a new seed. `maxTurns(...)` is a real
+  draw. Engine errors and exceptions are recorded as they are. Once the retries
+  are spent, the row is stored (or the unit fails) as before.
 - **Partial engine death.** If the engine JVM is killed mid-batch (runaway
   watchdog halt, OOM), the client submits the games already finished. In pool
   mode it replays the others itself, once, while it still holds their leases;
@@ -485,7 +494,8 @@ average play/draw win score (draws count as half a win) stops that matchup
 if its interval is entirely above or below 50%. Other matchups for the
 candidate continue independently. Otherwise games continue until
 `matchup_max_games` (default 100) and the result is reported as
-**inconclusive**. Game failures, unfinished games and invalid results are
+**inconclusive**. Game failures, unfinished games and invalid results (after
+any [game retries](#reliability-model)) are
 also inconclusive rather than evidence of a draw. The candidate panel
 displays each matchup's status and confidence interval.
 
