@@ -77,6 +77,10 @@ class PurgeEpochsTest(unittest.TestCase):
                       " agent, max_turns, timeout_sec, created_at)"
                       " VALUES(?, ?, 0, 'c0', 'ref0', 7, '{}', '{}', 'a', 50,"
                       " 600, '2026-12-01T00:00:00Z')", (gid, eid))
+        for eid in (1, 2):
+            c.execute("INSERT INTO matchup_races(epoch_id, generation, candidate,"
+                      " opp_name, opp_index, queued, status)"
+                      " VALUES(?, 0, 'c0', 'ref0', 0, 8, 'running')", (eid,))
         # archive members: epochs 1 and 2 (composite PK epoch/cell_x/cell_y)
         for eid in (1, 2):
             c.execute("INSERT INTO archive_members(epoch_id, cell_x, cell_y,"
@@ -104,7 +108,7 @@ class PurgeEpochsTest(unittest.TestCase):
 
     def _counts(self, conn):
         out = {}
-        for t in ("epochs", "runs", "work_units", "games", "candidates",
+        for t in ("epochs", "runs", "work_units", "matchup_races", "games", "candidates",
                   "generations", "champion_events", "archive_members",
                   "candidate_notes", "cards", "meta"):
             out[t] = conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
@@ -116,6 +120,7 @@ class PurgeEpochsTest(unittest.TestCase):
         counts = purge_epochs.purge(conn, [1], dry_run=True, log=SILENT)
         self.assertEqual(counts["epochs"], 1)
         self.assertEqual(counts["work_units"], 2)
+        self.assertEqual(counts["matchup_races"], 1)
         self.assertEqual(counts["games"], 2)
         self.assertEqual(counts["candidates"], 1)
         self.assertEqual(counts["generations"], 1)
@@ -130,6 +135,7 @@ class PurgeEpochsTest(unittest.TestCase):
         self.assertEqual([r[0] for r in conn.execute("SELECT epoch_id FROM epochs")], [2, 3])
         self.assertEqual([r[0] for r in conn.execute("SELECT run_id FROM runs")], [2, 3])
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM work_units").fetchone()[0], 1)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM matchup_races").fetchone()[0], 1)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM games").fetchone()[0], 1)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM candidates").fetchone()[0], 2)
         self.assertEqual(conn.execute("SELECT COUNT(*) FROM generations").fetchone()[0], 2)
@@ -209,6 +215,9 @@ class PurgeEpochsTest(unittest.TestCase):
             " holdout_name, match_id, games, created_at)"
             " VALUES(1, 1, 1, 'H', 2, 2, '2026-12-01T00:00:00Z')")
         conn.execute(
+            "INSERT INTO holdout_schedules(epoch_id, generation, cand_id)"
+            " VALUES(1, 10, 1)")
+        conn.execute(
             "INSERT INTO user_matches(match_id, deck_a_name, deck_a_json,"
             " deck_b_name, deck_b_json, games, agent, max_turns, timeout_sec,"
             " kind, created_at)"
@@ -235,7 +244,7 @@ class PurgeEpochsTest(unittest.TestCase):
         conn.commit()
 
         counts = purge_epochs.purge(conn, [1], log=SILENT)
-        for table in ("deck_evals", "holdout_runs", "tournament_matches",
+        for table in ("deck_evals", "holdout_runs", "holdout_schedules", "tournament_matches",
                       "tournaments"):
             self.assertEqual(conn.execute(
                 f"SELECT COUNT(*) FROM {table}").fetchone()[0], 0, table)

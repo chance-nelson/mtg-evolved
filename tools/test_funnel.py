@@ -11,6 +11,7 @@ Run: python3 -m unittest discover -s tools -p "test_*.py" -t tools
 
 from __future__ import annotations
 
+import math
 import sys
 import tempfile
 import unittest
@@ -20,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent / "distributed"))
 
 import deck_ga
+from matchup_stats import matchup_confidence
 from c2_core import C2State
 
 
@@ -35,6 +37,93 @@ def _stat(per_opp_games: dict[str, list[float]], size_penalty: float = 0.0) -> d
 
 def _inc(F: float, games: int | None = None) -> dict:
     return {"F": F, "meta": {"games": games} if games else {"cand_id": 1}}
+
+
+class MatchupConfidenceTest(unittest.TestCase):
+    def test_empty_and_extreme_scores(self):
+        self.assertEqual(matchup_confidence([]), {
+            "status": "inconclusive", "mean": None, "lower": 0.0,
+            "upper": 1.0, "pairs": 0,
+        })
+        n = 20
+        edge = (0.05 / (n + 1)) ** (1 / n)
+        win = matchup_confidence([1.0] * n)
+        loss = matchup_confidence([0.0] * n)
+        self.assertAlmostEqual(win["lower"], edge)
+        self.assertEqual(win["upper"], 1.0)
+        self.assertEqual(win["status"], "advantage")
+        self.assertAlmostEqual(loss["upper"], 1 - edge)
+        self.assertEqual(loss["lower"], 0.0)
+        self.assertEqual(loss["status"], "disadvantage")
+        self.assertEqual(win["pairs"], n)
+
+    def test_draw_and_fractional_scores(self):
+        draw = matchup_confidence([0.5])
+        expected_lower = (1 - math.sqrt(1 - 4 * (math.pi * 0.05 / 8) ** 2)) / 2
+        self.assertAlmostEqual(draw["lower"], expected_lower)
+        self.assertAlmostEqual(draw["upper"], 1 - expected_lower)
+        self.assertEqual(draw["status"], "inconclusive")
+        scores = [0.25, 0.5, 0.75] * 100
+        result = matchup_confidence(scores)
+        self.assertEqual(result["mean"], 0.5)
+        self.assertEqual(result["status"], "inconclusive")
+        self.assertAlmostEqual(result["lower"], 1 - result["upper"])
+        self.assertEqual(result, matchup_confidence(scores))
+
+    def test_confidence_and_advantage_parameters(self):
+        scores = [1.0] * 20
+        low = matchup_confidence(scores, confidence=0.8)
+        high = matchup_confidence(scores, confidence=0.99)
+        self.assertGreater(low["lower"], high["lower"])
+        self.assertEqual(matchup_confidence(scores, advantage=0.5)["status"],
+                         "inconclusive")
+        margin = low["lower"] - 0.5
+        self.assertEqual(0.5 + margin, low["lower"])
+        self.assertEqual(matchup_confidence(scores, confidence=0.8,
+                                            advantage=margin)["status"],
+                         "inconclusive")
+
+    def test_numeric_extremes(self):
+        for scores in ([0.0] * 10000, [1.0] * 10000,
+                       [0.5] * 10000, [5e-324, 0.0]):
+            with self.subTest(first=scores[0]):
+                result = matchup_confidence(scores, confidence=1 - 2**-53)
+                self.assertTrue(0 <= result["lower"] <= result["mean"]
+                                <= result["upper"] <= 1)
+
+    def test_invalid_inputs(self):
+        for scores in ([float("nan")], [float("inf")], [-0.01], [1.01]):
+            with self.subTest(scores=scores), self.assertRaises(ValueError):
+                matchup_confidence(scores)
+        for scores in ([True], ["0.5"], None, (0.5,)):
+            with self.subTest(scores=scores), self.assertRaises(TypeError):
+                matchup_confidence(scores)
+        for kwargs in ({"confidence": 0}, {"confidence": 1},
+                       {"confidence": float("nan")}, {"advantage": -0.01},
+                       {"advantage": 0.51}, {"advantage": float("inf")}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                matchup_confidence([], **kwargs)
+        for kwargs in ({"confidence": True}, {"advantage": "0.02"}):
+            with self.subTest(kwargs=kwargs), self.assertRaises(TypeError):
+                matchup_confidence([], **kwargs)
+
+    def test_optional_look_bernoulli_exact(self):
+        # Track the exact fair-coin mass that first excludes its true mean.
+        active = {0: 1.0}
+        crossed = 0.0
+        for n in range(1, 61):
+            next_active = {}
+            for successes, mass in active.items():
+                for s in (successes, successes + 1):
+                    result = matchup_confidence([1.0] * s + [0.0] * (n - s),
+                                                confidence=0.8)
+                    if not result["lower"] <= 0.5 <= result["upper"]:
+                        crossed += mass / 2
+                    else:
+                        next_active[s] = next_active.get(s, 0.0) + mass / 2
+            active = next_active
+        self.assertGreater(crossed, 0.0)
+        self.assertLessEqual(crossed, 0.2)
 
 
 class RacingBoundsTest(unittest.TestCase):

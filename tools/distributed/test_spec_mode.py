@@ -76,6 +76,20 @@ class SpecFixture(CoreFixture):
 
 
 class TestSpecGen0(SpecFixture):
+    def test_all_losing_seeds_still_populate_archive_and_choose_champion(self):
+        epoch_id = self.state.create_epoch(
+            self.spec_config(max_generations=1))["epoch_id"]
+        drain_epoch(self.state, winner=lambda cand: False)
+        archive = self.state.conn.execute(
+            "SELECT fitness_F FROM archive_members WHERE epoch_id=?", (epoch_id,)).fetchall()
+        self.assertTrue(archive)
+        self.assertTrue(all(score < 0 for (score,) in archive))
+        champion = self.state.conn.execute(
+            "SELECT fitness FROM champion_events WHERE run_id="
+            "(SELECT run_id FROM epochs WHERE epoch_id=?)", (epoch_id,)).fetchone()
+        self.assertIsNotNone(champion)
+        self.assertLess(champion[0], 0)
+
     def test_gen0_tier_seeding_and_full_race_split(self):
         # 4 seeds: the first seed_race_after=2 race the full seed_games budget
         # (4 per opp x 2 opps = 8 games each); the rest get stage-1 racing
@@ -448,6 +462,188 @@ class TestSpecContinuousRacing(SpecFixture):
             "WHERE g.idx=1 AND c.incomplete=1"), 0)
 
 
+class TestMatchupRacing(SpecFixture):
+    def matchup_epoch(self, **spec):
+        opts = {"matchup_racing": True, "num_seeds": 1,
+                "matchup_min_games": 8, "matchup_batch_games": 8, "matchup_max_games": 32}
+        opts.update(spec)
+        return self.state.create_epoch(
+            self.spec_config(max_generations=1, spec_over=opts))["epoch_id"]
+
+    def submit_batch(self, epoch_id, opponent, outcome):
+        from test_distributed import fake_row
+        rows = self.state.conn.execute(
+            """SELECT game_id, candidate, deck_a_json, deck_b_json, seed
+               FROM work_units WHERE epoch_id=? AND opp_name=? AND state='pending'
+               ORDER BY work_id""", (epoch_id, opponent)).fetchall()
+        for game_id, candidate, a, b, seed in rows:
+            deck_a, deck_b = json.loads(a), json.loads(b)
+            won = outcome(int(game_id.rsplit("-", 1)[1]))
+            winner = candidate if won else opponent
+            seat = 0 if deck_a["name"] == winner else 1
+            unit = {"deck_a": deck_a, "deck_b": deck_b, "seed": seed}
+            self.state.submit_result(game_id, "test", fake_row(unit, seat))
+        return len(rows)
+
+    def race(self, epoch_id, opponent):
+        return self.state.conn.execute(
+            """SELECT status, reason, queued FROM matchup_races
+               WHERE epoch_id=? AND opp_name=?""", (epoch_id, opponent)).fetchone()
+
+    def test_default_minimum_and_ten_game_increments(self):
+        opts = {"matchup_racing": True, "num_seeds": 1}
+        epoch_id = self.state.create_epoch(
+            self.spec_config(max_generations=1, spec_over=opts))["epoch_id"]
+        self.assertEqual(self.race(epoch_id, "ref0"), ("running", None, 16))
+        self.assertEqual(self.submit_batch(epoch_id, "ref1", lambda _: True), 16)
+        self.assertEqual(self.race(epoch_id, "ref1"), ("advantage", None, 16))
+        self.submit_batch(epoch_id, "ref0", lambda i: i % 2 == 0)
+        self.assertEqual(self.race(epoch_id, "ref0"), ("running", None, 26))
+        for _ in range(8):
+            self.assertEqual(self.submit_batch(epoch_id, "ref0", lambda i: i % 2 == 0), 10)
+        self.assertEqual(self.race(epoch_id, "ref0"), ("running", None, 100))
+        self.assertEqual(self.submit_batch(epoch_id, "ref0", lambda i: i % 2 == 0), 4)
+        self.assertEqual(self.race(epoch_id, "ref0"), ("inconclusive", "game_limit", 100))
+        self.assertEqual(self.state.epoch(epoch_id)["status"], "complete")
+
+    def test_live_batch_size_applies_after_queued_games_finish(self):
+        epoch_id = self.matchup_epoch()
+        self.state.update_breed_params(epoch_id, {"matchup_batch_games": 6})
+        self.assertEqual(self.race(epoch_id, "ref0"), ("running", None, 8))
+        self.assertEqual(self.submit_batch(epoch_id, "ref0", lambda i: i % 2 == 0), 8)
+        self.assertEqual(self.race(epoch_id, "ref0"), ("running", None, 14))
+
+        self.state.update_breed_params(epoch_id, {"matchup_batch_games": 4})
+        self.assertEqual(self.race(epoch_id, "ref0"), ("running", None, 14))
+        self.assertEqual(self.submit_batch(epoch_id, "ref0", lambda i: i % 2 == 0), 6)
+        self.assertEqual(self.race(epoch_id, "ref0"), ("running", None, 18))
+        self.assertEqual(self.race(epoch_id, "ref1"), ("running", None, 8))
+
+        for bad in (None, 0, 1, 3, 10002, True, 2.5, "10"):
+            with self.subTest(bad=bad), self.assertRaises(C2Error):
+                self.state.update_breed_params(epoch_id, {"matchup_batch_games": bad})
+        config = json.loads(self.state.conn.execute(
+            "SELECT config_json FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()[0])
+        self.assertEqual(config["spec"]["matchup_batch_games"], 4)
+
+    def test_strong_matchup_stops_but_close_matchup_reaches_cap(self):
+        from admin_api import candidate
+        epoch_id = self.matchup_epoch()
+        self.assertEqual(self._phase(epoch_id, 0), "matchup")
+        self.assertEqual(self.submit_batch(epoch_id, "ref0", lambda _: True), 8)
+        self.assertEqual(self.race(epoch_id, "ref0"), ("running", None, 16))
+        self.assertEqual(self.submit_batch(epoch_id, "ref0", lambda _: True), 8)
+        self.assertEqual(self.race(epoch_id, "ref0"), ("advantage", None, 16))
+        self.assertEqual(self.race(epoch_id, "ref1"), ("running", None, 8))
+
+        for _ in range(4):
+            self.assertEqual(self.submit_batch(epoch_id, "ref1", lambda i: i % 2 == 0), 8)
+        self.assertEqual(self.race(epoch_id, "ref1"), ("inconclusive", "game_limit", 32))
+        self.assertEqual(self.state.epoch(epoch_id)["status"], "complete")
+        cand_id = self.state.conn.execute(
+            "SELECT cand_id FROM candidates WHERE run_id=(SELECT run_id FROM epochs WHERE epoch_id=?)",
+            (epoch_id,)).fetchone()[0]
+        data = candidate(self.state, cand_id)
+        results = {r["opp"]: r for r in data["per_opp"]}
+        self.assertEqual(results["ref0"]["race"]["status"], "advantage")
+        self.assertEqual(results["ref1"]["race"]["status"], "inconclusive")
+        self.assertEqual(results["ref1"]["race"]["reason"], "game_limit")
+        self.assertEqual(data["candidate"]["games"], 48)
+        self.assertEqual(data["candidate"]["incomplete"], 0)
+        self.assertAlmostEqual(data["candidate"]["fitness"], 0.75)
+
+    def test_live_cap_increase_reopens_capped_matchup(self):
+        epoch_id = self.matchup_epoch(matchup_max_games=8)
+        self.submit_batch(epoch_id, "ref0", lambda _: True)
+        self.assertEqual(self.race(epoch_id, "ref0"), ("inconclusive", "game_limit", 8))
+        self.state.update_breed_params(epoch_id, {"matchup_max_games": 16})
+        self.assertEqual(self.race(epoch_id, "ref0"), ("running", None, 8))
+        self.state.tick()
+        self.assertEqual(self.race(epoch_id, "ref0"), ("running", None, 16))
+        self.submit_batch(epoch_id, "ref0", lambda _: True)
+        self.assertEqual(self.race(epoch_id, "ref0"), ("advantage", None, 16))
+        for bad in (1, 3, 0, 6, True, 2.5):
+            with self.subTest(bad=bad), self.assertRaises(C2Error):
+                self.state.update_breed_params(epoch_id, {"matchup_max_games": bad})
+
+    def test_live_minimum_reopens_decision_and_waits_for_new_minimum(self):
+        epoch_id = self.matchup_epoch()
+        self.submit_batch(epoch_id, "ref0", lambda _: True)
+        self.submit_batch(epoch_id, "ref0", lambda _: True)
+        self.assertEqual(self.race(epoch_id, "ref0"), ("advantage", None, 16))
+        self.state.update_breed_params(epoch_id, {"matchup_min_games": 24})
+        self.assertEqual(self.race(epoch_id, "ref0"), ("running", None, 16))
+        self.state.tick()
+        self.assertEqual(self.race(epoch_id, "ref0"), ("running", None, 24))
+        self.submit_batch(epoch_id, "ref0", lambda _: True)
+        self.assertEqual(self.race(epoch_id, "ref0"), ("advantage", None, 24))
+        with self.assertRaises(C2Error):
+            self.state.update_breed_params(epoch_id, {"matchup_min_games": 34})
+        self.state.update_breed_params(
+            epoch_id, {"matchup_min_games": 34, "matchup_max_games": 40})
+
+    def test_lowering_cap_finishes_queued_batch(self):
+        epoch_id = self.matchup_epoch()
+        self.submit_batch(epoch_id, "ref0", lambda i: i % 2 == 0)
+        self.assertEqual(self.race(epoch_id, "ref0"), ("running", None, 16))
+        self.state.update_breed_params(epoch_id, {"matchup_max_games": 8})
+        self.submit_batch(epoch_id, "ref0", lambda i: i % 2 == 0)
+        self.assertEqual(self.race(epoch_id, "ref0"), ("inconclusive", "game_limit", 16))
+
+    def test_clear_loss_stops_only_that_opponent(self):
+        epoch_id = self.matchup_epoch()
+        self.submit_batch(epoch_id, "ref0", lambda _: False)
+        self.submit_batch(epoch_id, "ref0", lambda _: False)
+        self.assertEqual(self.race(epoch_id, "ref0"), ("disadvantage", None, 16))
+        self.assertEqual(self.race(epoch_id, "ref1"), ("running", None, 8))
+
+    def test_failed_game_is_inconclusive_and_recovered_by_tick(self):
+        epoch_id = self.matchup_epoch()
+        self.state.conn.execute(
+            """UPDATE work_units SET state='failed' WHERE game_id=(
+               SELECT game_id FROM work_units WHERE epoch_id=? AND opp_name='ref0'
+               ORDER BY work_id LIMIT 1)""", (epoch_id,))
+        self.state.conn.commit()
+        self.submit_batch(epoch_id, "ref0", lambda _: False)
+        self.state.tick()
+        self.assertEqual(self.race(epoch_id, "ref0"), ("inconclusive", "game_failure", 8))
+
+    def test_unfinished_game_is_not_evidence_of_a_draw(self):
+        from test_distributed import fake_row
+        epoch_id = self.matchup_epoch(matchup_max_games=8)
+        row = self.state.conn.execute(
+            """SELECT game_id, candidate, deck_a_json, deck_b_json, seed FROM work_units
+               WHERE epoch_id=? AND opp_name='ref0' ORDER BY work_id LIMIT 1""",
+            (epoch_id,)).fetchone()
+        game_id, _, a, b, seed = row
+        unit = {"deck_a": json.loads(a), "deck_b": json.loads(b), "seed": seed}
+        fields = fake_row(unit).split(",")
+        fields[5:7] = ["", ""]
+        fields[12] = "false"
+        self.state.submit_result(game_id, "test", ",".join(fields))
+        self.submit_batch(epoch_id, "ref0", lambda _: True)
+        self.assertEqual(self.race(epoch_id, "ref0"), ("inconclusive", "unfinished_game", 8))
+        self.submit_batch(epoch_id, "ref1", lambda _: True)
+        candidate = self.state.conn.execute(
+            """SELECT incomplete FROM candidates WHERE run_id=(
+               SELECT run_id FROM epochs WHERE epoch_id=?)""", (epoch_id,)).fetchone()
+        self.assertEqual(candidate[0], 1)
+        self.assertEqual(self._count(
+            "SELECT COUNT(*) FROM champion_events WHERE run_id=("
+            "SELECT run_id FROM epochs WHERE epoch_id=?)", epoch_id), 0)
+
+    def test_enable_on_running_epoch_applies_to_next_generation(self):
+        epoch_id = self.state.create_epoch(
+            self.spec_config(spec_over={"hof_interval": 99}))["epoch_id"]
+        self.state.update_breed_params(epoch_id, {"matchup_racing": True})
+        self.submit_batch(epoch_id, "ref0", lambda _: True)
+        self.submit_batch(epoch_id, "ref1", lambda _: True)
+        self.assertEqual(self.state.epoch(epoch_id)["current_generation"], 1)
+        self.assertEqual(self._phase(epoch_id, 1), "matchup")
+        self.assertEqual(self._count(
+            "SELECT COUNT(*) FROM matchup_races WHERE epoch_id=? AND generation=1", epoch_id), 4)
+
+
 class TestSpecHTTP(_ServerFixture, unittest.TestCase):
     """The live server accepts a spec epoch over POST and plans gen 0."""
 
@@ -475,6 +671,33 @@ class TestSpecHTTP(_ServerFixture, unittest.TestCase):
         })
         self.assertEqual(status, 400)
         self.assertIn("mutually exclusive", body["error"])
+
+    def test_matchup_controls_can_be_updated_over_http(self):
+        status, created = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "breed_strategy": "mesb-lexicase", "seed_strategy": "tiers",
+            "population": 2, "games_per_matchup": 4, "max_generations": 2,
+            "spec": {"num_seeds": 2, "gauntlet_size": 2},
+        })
+        self.assertEqual(status, 200)
+        epoch_id = created["epoch_id"]
+        status, result = self._post(
+            f"/admin/api/epochs/{epoch_id}/breed_params",
+            {"params": {"matchup_racing": True, "matchup_min_games": 16,
+                        "matchup_max_games": 32, "matchup_batch_games": 12}})
+        self.assertEqual(status, 200)
+        self.assertTrue(result["spec"]["matchup_racing"])
+        self.assertEqual(result["spec"]["matchup_min_games"], 16)
+        self.assertEqual(result["spec"]["matchup_max_games"], 32)
+        self.assertEqual(result["spec"]["matchup_batch_games"], 12)
+        status, _ = self._post(
+            f"/admin/api/epochs/{epoch_id}/breed_params",
+            {"params": {"matchup_max_games": 31}})
+        self.assertEqual(status, 400)
+        status, _ = self._post(
+            f"/admin/api/epochs/{epoch_id}/breed_params",
+            {"params": {"matchup_batch_games": 3}})
+        self.assertEqual(status, 400)
 
 
 if __name__ == "__main__":

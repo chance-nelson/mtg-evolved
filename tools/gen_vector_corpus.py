@@ -366,6 +366,7 @@ def shape_face(face: dict, entry_override: list[str] | None = None,
     shaped = {
         "name": face.get("name", ""),
         "faceName": face.get("faceName") or face.get("name", ""),
+        "manaCost": mana_cost,
         "manaValue": mana_value(mana_cost),
         "colors": colors,
         "colorIdentity": identity,
@@ -462,6 +463,41 @@ def faces_for_name(name: str, index: dict, engine_dir: str,
     return [shape_face(face)]
 
 
+_SUPERTYPES = {"basic", "legendary", "snow", "ongoing", "world", "encounter"}
+_CARD_TYPES = {"creature", "instant", "sorcery", "enchantment", "artifact",
+               "planeswalker", "land", "battle", "tribal", "plane", "vanguard",
+               "phenomenon", "scheme", "dungeon", "stamp"}
+
+
+def split_type_line(type_line: str) -> tuple[list[str], list[str], list[str]]:
+    """'Legendary Creature — Human Rogue' -> ([Legendary], [Creature], [Human, Rogue])."""
+    left, _, right = type_line.partition("—")
+    if not right:
+        left, right = type_line, ""
+    words = [w.strip() for w in (left + " " + right).split() if w.strip()]
+    supertypes = [w for w in words if w.lower() in _SUPERTYPES]
+    types = [w for w in words if w.lower() in _CARD_TYPES]
+    subtypes = [w for w in words
+                if w.lower() not in _SUPERTYPES and w.lower() not in _CARD_TYPES]
+    return supertypes, types, subtypes
+
+
+def card_meta_entry(faces: list[dict]) -> dict:
+    """MTGJSON-printing-shaped meta for load_card_meta (first face prices the card)."""
+    front = faces[0]
+    supertypes, types, subtypes = split_type_line(front.get("type", ""))
+    return {
+        "manaCost": front.get("manaCost", ""),
+        "manaValue": front.get("manaValue", 0.0),
+        "types": types,
+        "subtypes": subtypes,
+        "supertypes": supertypes,
+        "colorIdentity": front.get("colorIdentity", []),
+        "text": front.get("text", ""),
+        "edhrecRank": None,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--engine", default="engine", help="engine repo root")
@@ -471,6 +507,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--out", default=None, help="write {name: faces} subset JSON here")
     ap.add_argument("--report", default=None, help="write a resolution report JSON here")
     ap.add_argument("--limit", type=int, default=0, help="only process the first N missing names")
+    ap.add_argument("--card-meta-out", default=None,
+                    help="also write {name: MTGJSON-printing meta} for the same names, "
+                         "to extend the C2 card database (load_card_meta shape)")
     args = ap.parse_args(argv)
 
     report: dict = {"by_source": {}, "unresolved": [], "kt_names": []}
@@ -497,6 +536,11 @@ def main(argv: list[str] | None = None) -> int:
         with open(args.out, "w", encoding="utf-8") as fp:
             json.dump(subset, fp, ensure_ascii=False)
         report["written"] = len(subset)
+    if args.card_meta_out:
+        meta_ext = {name: card_meta_entry(faces) for name, faces in subset.items()}
+        with open(args.card_meta_out, "w", encoding="utf-8") as fp:
+            json.dump(meta_ext, fp, ensure_ascii=False)
+        report["card_meta_written"] = len(meta_ext)
     if args.report:
         with open(args.report, "w", encoding="utf-8") as fp:
             json.dump(report, fp, ensure_ascii=False, indent=1)

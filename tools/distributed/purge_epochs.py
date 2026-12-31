@@ -7,7 +7,7 @@ Removes, in FK-safe order, every row owned by the named epochs:
     deck_evals                                          (by ref/eval epoch)
     holdout_runs, tournament_matches, tournaments       (by epoch id)
     match_games, user_matches                           (series of the above)
-    work_units, generation_funnel, archive_members,
+    work_units, matchup_races, generation_funnel, archive_members,
     gauntlet_state                                      (by epoch_id)
     cards, candidate_notes, champion_events, games,
     candidates                                          (by run/cand id)
@@ -102,6 +102,7 @@ def purge(conn: sqlite3.Connection, epoch_ids: list[int], *,
         ("deck_evals",
          f"eval_epoch_id IN ({eq}) OR ref_epoch_id IN ({eq})", epoch_ids * 2),
         ("holdout_runs", f"epoch_id IN ({eq})", epoch_ids),
+        ("holdout_schedules", f"epoch_id IN ({eq})", epoch_ids),
         ("tournament_matches",
          f"tournament_id IN (SELECT tournament_id FROM tournaments"
          f" WHERE epoch_id IN ({eq}))", epoch_ids),
@@ -110,6 +111,7 @@ def purge(conn: sqlite3.Connection, epoch_ids: list[int], *,
         ("user_matches", f"match_id IN ({mq})", doomed_match_ids),
         # epoch-owned rows first (FK -> epochs)
         ("work_units", f"epoch_id IN ({eq})", epoch_ids),
+        ("matchup_races", f"epoch_id IN ({eq})", epoch_ids),
         ("generation_funnel", f"epoch_id IN ({eq})", epoch_ids),
         ("archive_members", f"epoch_id IN ({eq})", epoch_ids),
         ("gauntlet_state", f"epoch_id IN ({eq})", epoch_ids),
@@ -132,6 +134,14 @@ def purge(conn: sqlite3.Connection, epoch_ids: list[int], *,
     ]
     doomed_keys = _doomed_meta_keys(conn, epoch_set)
 
+    has_matchup_races = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='matchup_races'").fetchone()
+    if not has_matchup_races:
+        steps = [step for step in steps if step[0] != "matchup_races"]
+    has_holdout_schedules = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='holdout_schedules'").fetchone()
+    if not has_holdout_schedules:
+        steps = [step for step in steps if step[0] != "holdout_schedules"]
     counts: dict[str, int] = {}
     for table, where, args in steps:
         counts[table] = conn.execute(

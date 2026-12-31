@@ -1133,12 +1133,15 @@ def fitness_from_rows_detailed(rows: list[str], candidates: list[str],
                                card_meta: dict[str, dict] | None = None,
                                lambda_consistency: float = 0.35,
                                size_penalty_k: float = 0.0,
-                               size_penalty_target: int = 70) -> dict[str, dict]:
+                               size_penalty_target: int = 70,
+                               fitness_model: str | None = None) -> dict[str, dict]:
     """Per-candidate detailed fitness — a superset of ``fitness_from_rows``.
 
     Keeps the legacy fields (wins/losses/draws/games/fitness = aggregate win
-    rate, incomplete) so ``record_evaluation`` and the existing strategies are
-    unchanged, and adds the PLAN.md model:
+    rate, incomplete) and adds the PLAN.md model. With
+    ``fitness_model="downside"``, per-opponent scores are win rates counting
+    draws as half, and both F and fitness use the equal-weight mean less
+    0.25 times the mean shortfall below 0.5 and any deck-size penalty.
 
       - per-game continuous score ``s_i = 0.7*I(win) + 0.3*sigmoid((life_self
         - life_opp)/10)`` with I(win) = 1 win / 0.5 draw / 0 loss (§3.1); the
@@ -1197,12 +1200,21 @@ def fitness_from_rows_detailed(rows: list[str], candidates: list[str],
         losses = sum(1 for r in rs if r[1] == "loss")
         draws = sum(1 for r in rs if r[1] == "draw")
         by_opp: dict[str, list[float]] = {}
-        for opp, _outcome, s_i, _turns in rs:
+        wins_by_opp: dict[str, list[float]] = {}
+        for opp, outcome, s_i, _turns in rs:
             by_opp.setdefault(opp, []).append(s_i)
+            wins_by_opp.setdefault(opp, []).append(
+                1.0 if outcome == "win" else 0.5 if outcome == "draw" else 0.0)
         s_per_opp = {opp: sum(v) / len(v) for opp, v in by_opp.items()}
+        win_rate_per_opp = {opp: sum(v) / len(v) for opp, v in wins_by_opp.items()}
+        if fitness_model == "downside":
+            s_per_opp = win_rate_per_opp
         if s_per_opp:
             arr = np.array(list(s_per_opp.values()), dtype=float)
-            F = float(arr.mean() - lambda_consistency * arr.std())
+            if fitness_model == "downside":
+                F = float(arr.mean() - 0.25 * np.maximum(0.5 - arr, 0).mean())
+            else:
+                F = float(arr.mean() - lambda_consistency * arr.std())
         else:
             F = 0.0
         size_pen = 0.0
@@ -1222,10 +1234,14 @@ def fitness_from_rows_detailed(rows: list[str], candidates: list[str],
         stats[c] = {
             "wins": wins, "losses": losses, "draws": draws, "games": n,
             "incomplete": n < expected_per_candidate,
-            "fitness": (wins + 0.5 * draws) / n if n else 0.0,
+            "fitness": (F if fitness_model == "downside"
+                        else (wins + 0.5 * draws) / n if n else 0.0),
             "F": F, "s_per_opp": s_per_opp, "size_penalty": size_pen,
+            "win_rate_per_opp": win_rate_per_opp,
             "s_n_per_opp": {opp: len(v) for opp, v in by_opp.items()},
-            "s_games": [r[2] for r in rs],  # per-game continuous scores, for the racing bounds
+            "s_games": ([score for scores in wins_by_opp.values() for score in scores]
+                        if fitness_model == "downside" else [r[2] for r in rs]),
+            "fitness_model": fitness_model,
             "behavior_x": behavior_x, "behavior_y": behavior_y,
             "behavior_z": behavior_z,
         }
@@ -1243,12 +1259,14 @@ _PRIOR_GAMES = 10
 def f_estimate(stat: dict, lambda_consistency: float) -> tuple[float, float]:
     """(F_hat, se) for one ``fitness_from_rows_detailed`` entry.
 
-    F is the mean of per-opponent scores minus ``lambda_consistency`` times
+    For the legacy model, F is the mean of per-opponent scores minus ``lambda_consistency`` times
     their spread, minus the size penalty. The spread of per-opponent means
     overstates true inconsistency when each mean rests on a few games (pure
     sampling noise adds variance), so it is debiased by the expected sampling
     variance before the penalty is applied. ``se`` is the standard error of
     the mean of per-opponent means, from the (regularised) per-game variance.
+    The downside model instead uses its observed F with a conservative
+    1.25 multiplier on the same approximate standard error.
     An unmeasured candidate returns (1.0, 1.0): optimistic and never culled.
     """
     games = stat.get("s_games") or []
@@ -1262,6 +1280,9 @@ def f_estimate(stat: dict, lambda_consistency: float) -> tuple[float, float]:
     var_game = (ss + _PRIOR_GAMES * _PRIOR_SD ** 2) / (n - 1 + _PRIOR_GAMES)
     means = np.array(list(per_opp.values()), dtype=float)
     ks = np.array([max(1, counts.get(opp, 1)) for opp in per_opp], dtype=float)
+    if stat.get("fitness_model") == "downside":
+        se = 1.25 * math.sqrt(float(np.sum(var_game / ks))) / len(means)
+        return float(stat["F"]), se
     noise = float(np.mean(var_game / ks))
     sd_true = math.sqrt(max(0.0, float(means.var()) - noise))
     f_hat = float(means.mean()) - lambda_consistency * sd_true - stat.get("size_penalty", 0.0)

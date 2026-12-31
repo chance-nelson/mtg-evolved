@@ -475,6 +475,12 @@ function fitColor(f) {
   return "var(--red)";
 }
 function fitText(f) { return f == null ? "—" : f.toFixed(3); }
+function candidateFitnessTip(d) {
+  if (d.candidate.fitness_model === "downside") {
+    return "equal-weight opponent win score minus downside and deck-size penalties";
+  }
+  return (d.per_opp || []).some((o) => o.race) ? "average win rate across opponents" : "win rate";
+}
 
 // Estimated purchase cost chip: Scryfall USD prices captured when the deck was
 // made. Unpriced cards are left out of the sum, which the tooltip says.
@@ -1961,7 +1967,9 @@ async function openEpoch(id, keepDrawer) {
           <span class="k">wall time</span><span>${ri.wall_sec != null ? (ri.wall_sec / 60).toFixed(1) + " min · " : ""}${esc((ri.started_at || "").replace("T", " ").slice(0, 19))} → ${esc((ri.finished_at || "").replace("T", " ").slice(0, 19))}</span>
           <span class="k">breed strategy</span><span>${esc(d.config.breed_strategy || "elites-plus-crossover")}</span>
           <span class="k">breed params</span><span>${esc(JSON.stringify(d.config.breed_params || {}))}</span>
-          <span class="k">population</span><span>${d.config.population} · ${d.config.games_per_matchup} games/matchup · agent ${esc(d.config.agent)}</span>
+          <span class="k">population</span><span>${d.config.population} · ${d.config.spec
+            ? (d.config.spec.matchup_racing ? `${d.config.spec.matchup_max_games ?? 100} games/matchup cap` : "legacy spec budgets")
+            : `${d.config.games_per_matchup} games/matchup`} · agent ${esc(d.config.agent)}</span>
           <span class="k">seed / breeding_seed</span><span>${d.config.seed} / ${d.config.breeding_seed ?? 0}</span>
           <span class="k">elites / mutations</span><span>${d.config.elites} / ${d.config.mutations_per_child}</span>
           <span class="k">seed decks</span><span>${d.seed_decks.map((s) => esc(s.split("/").pop())).join(", ")}</span>
@@ -2049,15 +2057,16 @@ async function openEpoch(id, keepDrawer) {
   }
 }
 
-// Live breeding controls: selection knobs of a running epoch, applied from the
-// next breeding. Edits are kept in BP_DRAFT so a refresh re-render (which swaps
+// Live breeding and evaluation controls. Edits are kept in BP_DRAFT so a refresh re-render (which swaps
 // the whole card) doesn't discard a half-edited form.
 let BP_DRAFT = { id: 0, v: {} };
 
 function bpVal(d, key, fallback) {
   if (BP_DRAFT.id === d.epoch_id && key in BP_DRAFT.v) return BP_DRAFT.v[key];
   const bp = d.config.breed_params || {};
-  if (key === "stage1_batch") return (d.config.spec && d.config.spec.stage1_batch) || fallback;
+  if (["stage1_batch", "matchup_racing", "matchup_min_games", "matchup_max_games",
+       "matchup_batch_games"].includes(key))
+    return d.config.spec?.[key] ?? fallback;
   return key in bp ? bp[key] : fallback;
 }
 
@@ -2084,7 +2093,7 @@ function bpRerender(id) {
 function breedControlsHtml(d) {
   if (d.status !== "running" || (d.config.breed_strategy || "") !== "mesb-lexicase") return "";
   const id = d.epoch_id;
-  const num = (key, def, step) => `<input type="number" step="${step}" min="0" style="width:80px"
+  const num = (key, def, step, min = 0) => `<input type="number" step="${step}" min="${min}" style="width:80px"
     value="${esc(bpVal(d, key, def))}" oninput="bpEdit(${id}, '${key}', this.value === '' ? null : Number(this.value))">`;
   const chk = (key) => `<input type="checkbox" ${bpVal(d, key, false) ? "checked" : ""}
     onchange="bpEdit(${id}, '${key}', this.checked)">`;
@@ -2094,13 +2103,21 @@ function breedControlsHtml(d) {
   const adaptive = eps === "adaptive";
   return `
       <details class="card" ${BP_DRAFT.id === id && Object.keys(BP_DRAFT.v).length ? "open" : ""}>
-        <summary><b>Breeding controls</b>
-          <span class="muted">— applies from the next breeding${IS_ADMIN ? "" : " (admin token required)"}</span></summary>
+        <summary><b>Breeding &amp; evaluation controls</b>
+          <span class="muted">${IS_ADMIN ? "" : " (admin token required)"}</span></summary>
         <fieldset ${IS_ADMIN ? "" : "disabled"} style="border:0;padding:0;margin:8px 0">
         <div class="kv">
           ${d.config.spec ? `
-          <span class="k" title="children bred and raced per generation; larger = wider and slower generations (about 85 games each on average)">candidates per generation</span>
-          <span>${num("stage1_batch", 64, 8)} <span class="muted">next generation onward</span></span>` : ""}
+          <span class="k" title="children bred and raced per generation; larger = wider and slower generations">candidates per generation</span>
+          <span>${num("stage1_batch", 64, 8)} <span class="muted">next generation onward</span></span>
+          <span class="k" title="Use separate win-rate confidence tests for each opponent instead of the legacy fitness race">matchup racing</span>
+          <span>${chk("matchup_racing")} <span class="muted">newly bred generations</span></span>
+          <span class="k" title="Minimum games per candidate per opponent before deciding; must be even.">games per matchup minimum</span>
+          <span>${num("matchup_min_games", 16, 2)} <span class="muted">applies to active matchups at the next batch</span></span>
+          <span class="k" title="Maximum games per candidate per opponent; must be even. Already queued games finish.">games per matchup cap</span>
+          <span>${num("matchup_max_games", 100, 2)} <span class="muted">queued games finish</span></span>
+          <span class="k" title="Additional games per candidate per opponent between confidence checks; must be even.">games per matchup batch</span>
+          <span>${num("matchup_batch_games", 10, 2, 2)} <span class="muted">applies to the next batch</span></span>` : ""}
           <span class="k" title="share of children whose parent comes from the frontier (cells beside empty ones); the rest come from the top cells by F">explore ↔ exploit</span>
           <span>
             <label><input type="checkbox" ${explore != null ? "checked" : ""}
@@ -4033,6 +4050,15 @@ function deckCell(x) {
     + `<div class="dname">${esc(x.card)}</div></div>`;
 }
 
+function matchupRaceHtml(o) {
+  const r = o.race;
+  if (!r) return "";
+  const interval = r.lower_bound == null ? "" :
+    ` · CI ${(100 * r.lower_bound).toFixed(1)}–${(100 * r.upper_bound).toFixed(1)}%`;
+  const reason = r.reason ? ` (${r.reason.replaceAll("_", " ")})` : "";
+  return ` · ${esc(r.status)}${esc(reason)}${interval}`;
+}
+
 // Full-screen analytics: game shape is computed client-side from the
 // candidate payload; composition and nearest-decks arrive from their
 // endpoints and patch their placeholder cards.
@@ -4155,7 +4181,7 @@ function renderCandidateFull(d) {
     <button class="close cfclose" onclick="closeFull()" title="close (Esc)">✕</button>
     <div class="cfbar">
       <h2>${esc(c.name)}</h2>
-      <span class="fit" style="color:${fitColor(c.fitness)}">${fitText(c.fitness)}</span>
+      <span class="fit" style="color:${fitColor(c.fitness)}" title="${candidateFitnessTip(d)}">${fitText(c.fitness)}</span>
       <span>${markers(c)}</span>
       <span class="notebar" id="notebar-full">${candNoteBar(c.cand_id, true)}</span>
       <span style="margin-left:auto"><button onclick="downloadDeckCurrent('dck')" title="download the deck as a Forge .dck">\u2b07 .dck</button> <button onclick="downloadDeckCurrent('json')" title="download the deck as JSON">\u2b07 .json</button></span>
@@ -4180,7 +4206,7 @@ function renderCandidateFull(d) {
         ${(d.per_opp || []).length ? `<div class="card" style="padding:12px">
           <h3>By opponent</h3>
           ${d.per_opp.map((o) => `<span class="chip static" title="pool ref ${esc(o.opp)}">vs ${esc(d.pool_names[o.opp] || o.opp)}:
-            <b class="win">${o.wins}</b>-<b class="loss">${o.losses}</b>${o.draws ? "-" + o.draws : ""}</span>`).join("")}
+            <b class="win">${o.wins}</b>-<b class="loss">${o.losses}</b>${o.draws ? "-" + o.draws : ""}${matchupRaceHtml(o)}</span>`).join("")}
         </div>` : ""}
         <div class="card" style="padding:12px">
           <h3>Parents</h3>
@@ -4265,7 +4291,7 @@ async function openCandidate(candId) {
       <button class="close" onclick="closeDrawer()">✕</button>
       <button class="close cfexpand" onclick="openCandidateFull(${c.cand_id})" title="full-screen candidate view">⛶</button>
       <h3>${esc(c.name)}
-        <span class="fit" style="color:${fitColor(c.fitness)}">${fitText(c.fitness)}</span>
+        <span class="fit" style="color:${fitColor(c.fitness)}" title="${candidateFitnessTip(d)}">${fitText(c.fitness)}</span>
         <span class="muted" style="font-weight:normal">${markers(c)}</span>
         <span class="notebar" id="notebar-drawer">${candNoteBar(c.cand_id, !$("candfull").classList.contains("open"))}</span></h3>
       <div class="muted">run ${c.run_id} · gen ${c.gen} ·
@@ -4285,7 +4311,7 @@ async function openCandidate(candId) {
       ${(d.per_opp || []).length ? `<div class="card" style="padding:10px">
         <h3>By opponent</h3>
         ${d.per_opp.map((o) => `<span class="chip static" title="pool ref ${esc(o.opp)}">vs ${esc(d.pool_names[o.opp] || o.opp)}:
-          <b class="win">${o.wins}</b>-<b class="loss">${o.losses}</b>${o.draws ? "-" + o.draws : ""}</span>`).join("")}
+          <b class="win">${o.wins}</b>-<b class="loss">${o.losses}</b>${o.draws ? "-" + o.draws : ""}${matchupRaceHtml(o)}</span>`).join("")}
       </div>` : ""}
       <div class="card" style="padding:10px">
         <h3>Deck (${c.total_cards} cards, ${c.lands} lands)</h3>
@@ -4389,7 +4415,8 @@ async function openHoldout(epochId) {
           match lane \u2014 those games never touch fitness tracking, so the eval
           measures generalization without contaminating the signal the GA optimizes.
           The gap compares each deck's win rate against the holdouts with its win
-          rate against the epoch's own pool.</div>
+          rate against the epoch's own pool. New scoring epochs also queue the
+          champion against four holdouts every 10 generations, four games each.</div>
         <div style="display:flex;gap:12px;align-items:flex-end;flex-wrap:wrap">
           <label>top N candidates<br><input type="number" id="hon" value="10" min="1" max="100" style="width:70px"></label>
           <label>games / matchup<br><input type="number" id="hog" value="4" min="1" max="100" style="width:70px"></label>
@@ -4440,11 +4467,25 @@ async function submitHoldout(epochId) {
 
 function holdoutTableHtml(st) {
   const decks = (st.holdout_decks || []);
+  const pending = (st.automatic || []).filter((x) => x.status === "pending");
+  const autoStatus = pending.map((x) =>
+    `<div class="muted">Automatic generation ${x.generation}: waiting to queue${x.error ? ` (${esc(x.error)}; retrying)` : ""}</div>`).join("");
+  const score = (x) => x == null ? "\u2014" : (100 * x).toFixed(0) + "%";
+  const autoRows = (st.automatic || []).map((x) => `<tr>
+    <td>${x.generation}</td><td><span class="clickable" onclick="openCandidate(${x.cand_id})">${esc(x.name)}</span></td>
+    <td>${score(x.training_score)}</td><td>${score(x.holdout_score)}</td>
+    <td>${x.gap == null ? "\u2014" : (x.gap >= 0 ? "+" : "") + (100 * x.gap).toFixed(0) + " pts"}</td>
+    <td>${x.status === "pending" ? "waiting to queue" : `${x.done}/${x.total} games${x.failed ? ` (${x.failed} failed)` : ""}${x.invalid ? ` (${x.invalid} invalid)` : ""}`}</td>
+  </tr>`).join("");
+  const autoTable = autoRows ? `<div class="card"><h3>Automatic holdout history
+    <span class="muted" style="font-weight:normal">\u2014 win score, draws count half; holdout score appears after all games are valid</span></h3>
+    ${autoStatus}<div class="scroll"><table><tr><th>generation</th><th>champion</th><th>training</th>
+    <th>holdout</th><th>gap</th><th>progress</th></tr>${autoRows}</table></div></div>` : "";
   const deckChips = decks.length
     ? `<div class="muted" style="margin-bottom:6px">holdout decks: ${decks.map((d) => `<span class="chip static">${esc(d)}</span>`).join(" ")}</div>`
     : "";
   if (!st.candidates.length) {
-    return `<div class="card">${deckChips}<div class="muted">No holdout runs yet \u2014 queue one above.</div></div>`;
+    return `${autoTable}<div class="card">${deckChips}<div class="muted">No holdout runs yet \u2014 queue one above.</div></div>`;
   }
   const wr = (x) => x.win_rate != null ? (100 * x.win_rate).toFixed(0) + "%" : "\u2014";
   const rows = st.candidates.map((c) => {
@@ -4464,10 +4505,11 @@ function holdoutTableHtml(st) {
       c.runs.map((r) => ({ ...r, cand: c.name })))
     .slice(0, 20);
   const recentRows = recent.map((r) => `
-    <tr><td>${esc(r.cand)}</td><td>${esc(r.holdout_name)}</td>
+    <tr><td>${esc(r.cand)}${r.generation == null ? "" : ` · gen ${r.generation}`}</td><td>${esc(r.holdout_name)}</td>
         <td class="muted">${r.done}/${r.total}${r.failed ? ` (\u2717${r.failed})` : ""}</td>
         <td><a href="#match/${r.match_id}">series \u25b8</a></td></tr>`).join("");
   return `
+    ${autoTable}
     <div class="card">
       <h3>Results <span class="muted" style="font-weight:normal">\u2014 pool vs holdout win rate (decided games)</span></h3>
       ${deckChips}

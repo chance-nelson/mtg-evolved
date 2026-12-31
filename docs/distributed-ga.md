@@ -345,14 +345,26 @@ rebuilds a legal mana base from the genome: land count from the PLAN.md
 curve formula (clamped 18–27), greedy colour-pip allocation preferring
 dual/fetch lands over basics, basic lands exempt from the 4-copy cap.
 
-**Detailed fitness.** Each game yields a continuous score
-`s = 0.7·I(win) + 0.3·sigmoid((life_self − life_opp)/10)`. Per opponent
-these aggregate to `s_per_opp`; the archive fitness is
-`F = mean(s_per_opp) − fitness_lambda · std(s_per_opp)` (consistency
-penalty, default 0.35). Behavioural descriptors: `behavior_x` = mean game
-length (pacing), `behavior_y` = non-creature spell ratio (composition).
-All of it lands in the `candidates` table (`fitness_F`, `behavior_x/y`,
-`cell_x/y`, `opp_scores_json`).
+**Detailed fitness.** New epochs default to `fitness_model: "downside"`.
+For each opponent, calculate `p = (wins + 0.5·draws) / games`. The fitness
+used for archive placement, generation best, and champion is
+`F = mean(p) − 0.25·mean(max(0, 0.5 − p)) − size_penalty`. Opponents have
+equal weight regardless of game counts. A poor matchup is a modest penalty,
+not a disqualification, and improving any matchup improves F. Lexicase uses
+the individual opponent win scores.
+
+Existing epochs without a fitness model retain legacy scoring. It uses
+`s = 0.7·I(win) + 0.3·sigmoid((life_self − life_opp)/10)` per game and
+`F = mean(s_per_opp) − fitness_lambda·std(s_per_opp) − size_penalty`
+for the archive. Legacy champion ranking uses pooled win rate (equal-weight
+per-opponent win rate for matchup-racing generations). Explicitly setting
+`fitness_model: "legacy"` also preserves that behavior for a new epoch.
+Scores from the two models should not be compared directly.
+
+Behavioural descriptors: `behavior_x` = mean game length (pacing),
+`behavior_y` = non-creature spell ratio (composition), and `behavior_z` =
+color entropy. These and per-opponent scores are stored in the `candidates`
+table (`fitness_F`, `behavior_x/y/z`, `cell_x/y/z`, `opp_scores_json`).
 
 **MESB archive.** An `archive_grid` (default 10×10) cell grid with sliding
 percentile boundaries, recalibrated each generation from the evaluated
@@ -408,6 +420,62 @@ worth measuring:
   capped by `stage2_max_games`); the full per-opponent scores drive
   ε-lexicase and the archive.
 
+**Per-matchup win-rate racing (spec mode, opt-in).** Set
+`spec.matchup_racing: true` when creating an epoch, or enable **matchup
+racing** in the running epoch's Breeding & evaluation controls. Existing
+and already pre-bred generations finish under their original rules; newly
+bred generations use the new mode. Every candidate, including generation-0
+seeds, is evaluated separately against every active gauntlet opponent.
+The old stage-1 gate, per-candidate race caps, generation game-floor top-up
+and pre-breeding do not apply to these generations.
+
+Each matchup starts with 16 balanced play/draw games (`matchup_min_games`),
+then continues in balanced batches (`matchup_batch_games`, 10 by default).
+At the end of each batch, a time-uniform 95% confidence sequence on the
+average play/draw win score (draws count as half a win) stops that matchup
+if its interval is entirely above or below 50%. Other matchups for the
+candidate continue independently. Otherwise games continue until
+`matchup_max_games` (default 100) and the result is reported as
+**inconclusive**. Game failures, unfinished games and invalid results are
+also inconclusive rather than evidence of a draw. The candidate panel
+displays each matchup's status and confidence interval.
+
+The minimum, cap, and batch size are even numbers of games and can be changed
+while an epoch runs. They apply at the next completed batch; already queued
+games are not canceled. A batch can be shortened to respect the cap, or
+enlarged to reach an increased minimum. Increasing the cap resumes
+cap-limited matchups in the current
+generation; increasing the minimum resumes decisions made with fewer games.
+Completed generations are not reopened. `matchup_confidence` (default 0.95)
+and `matchup_advantage` (default 0) can be set in the spec when creating an
+epoch. The cap must be at least the minimum. A 100-game cap
+generally cannot distinguish a slight 2-point edge;
+the rule identifies clearer mismatches and labels the rest inconclusive,
+rather than guaranteeing a decision.
+
+The confidence sequence assumes independent randomized play/draw pairs with
+a stable mean for the specified decks, engine and agent. Coverage is per
+matchup, not a simultaneous guarantee across all decks tested. Each game
+gets a fresh random seed, stored with its work unit for retries and
+reproducibility. Aggregate fitness and parent selection use the observed
+games; an inconclusive matchup is not evidence that the decks are equivalent.
+For new downside-scored epochs, the displayed fitness and champion ranking
+use F above. For legacy epochs, matchup-racing generations rank by the
+equal-weight average win rate rather than pooling games.
+
+New downside-scored epochs automatically queue the current champion against
+four separate holdout decks every 10 generations (generation indices 10, 20,
+and so on), four games per opponent. These 16 match-lane games do not feed
+training fitness. The holdout view reports each scheduled generation's
+training and holdout win scores (draws count half), progress, and scheduling errors;
+failed scheduling is retried. Holdouts are selected from `holdout_decks/`,
+excluding exact copies of seed, pool, evaluated, and current or former
+gauntlet decks at queue time, with synthetic decks filling any shortfall.
+Future evolved decks may still duplicate a holdout. Synthetic decks use the
+same generator as training seeds and are not a substitute for an independently
+curated test corpus. Results
+against a repeatedly inspected holdout can themselves be overfit.
+
 The phase per generation lives in `generation_funnel`; the admin panel
 shows it as a badge column. The funnel requires `mesb-lexicase`.
 
@@ -417,7 +485,8 @@ New `EpochConfig` fields (all optional, all validated by `validate()`):
 |---|---|---|
 | `seed_strategy` | `"files"` | `"files"` reads `.dck` seeds; `"tiers"` generates them. |
 | `funnel` | `null` | Staged-evaluation knobs (`stage1_games_per_opp`); requires `mesb-lexicase`. |
-| `fitness_lambda` | `0.35` | Consistency penalty in `F`. |
+| `fitness_model` | `"downside"` for new epochs | Downside-penalized win score; `"legacy"` retains the original model. |
+| `fitness_lambda` | `0.35` | Legacy consistency penalty in `F` (unused by downside scoring). |
 | `size_penalty_k` | `0.0` | Deck-size pressure: `F -= k·max(0, size − target)`. `0` disables it. |
 | `size_penalty_target` | `70` | Deck size (cards, lands included) the penalty starts above. |
 | `lexicase_epsilon` | `0.04` | ε-lexicase tolerance band. |
@@ -430,6 +499,8 @@ band. It is applied in `fitness_from_rows_detailed`, so it gates the archive,
 the Hall-of-Fame, and every F comparison alike. To apply it to an epoch that
 already has evaluated candidates, run `tools/distributed/apply_size_penalty.py`
 (recomputes stored F from `opp_scores_json`, idempotent and retunable).
+That migration supports legacy epochs only; it refuses downside-scored epochs
+because their champion rankings would also need to be recomputed.
 
 `breed_params` additionally accepts `epsilon` (overrides
 `lexicase_epsilon`; `"adaptive"` gives a per-opponent band from the pool's MAD,

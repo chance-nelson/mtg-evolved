@@ -579,8 +579,9 @@ def candidate(state, cand_id: int) -> dict:
         me = rows[0]
         run_id = _rows(state.conn, "SELECT run_id FROM candidates WHERE cand_id=?",
                        (cand_id,))[0]["run_id"]
-        er = _rows(state.conn, "SELECT epoch_id FROM epochs WHERE run_id=?", (run_id,))
+        er = _rows(state.conn, "SELECT epoch_id, config_json FROM epochs WHERE run_id=?", (run_id,))
         epoch_id = er[0]["epoch_id"] if er else None
+        fitness_model = json.loads(er[0]["config_json"]).get("fitness_model") if er else None
         all_cands = {r["name"]: _candidate_row(r) for r in
                      _rows(state.conn, f"{_CAND_SELECT} WHERE c.run_id=?", (run_id,))}
         decklist = _rows(state.conn,
@@ -606,6 +607,11 @@ def candidate(state, cand_id: int) -> dict:
                               AND wu.game_id IS NOT NULL""",
                         (run_id, me["name"]))
         wu_map = {(r["opp_name"], r["seed"]): r["game_id"] for r in wu_rows}
+        matchup_rows = _rows(
+            state.conn,
+            """SELECT opp_name, status, reason, queued, mean, lower_bound, upper_bound
+               FROM matchup_races WHERE epoch_id=? AND generation=? AND candidate=?""",
+            (epoch_id, me["gen"], me["name"]))
         meta = _rows(state.conn,
                      "SELECT total_cards, lands, deck_file, est_cost_usd, cost_unpriced "
                      "FROM candidates WHERE cand_id=?",
@@ -658,9 +664,17 @@ def candidate(state, cand_id: int) -> dict:
             o["losses"] += 1
         else:
             o["draws"] += 1
+    for race in matchup_rows:
+        o = per_opp.setdefault(race["opp_name"],
+                               {"opp": race["opp_name"], "wins": 0, "losses": 0,
+                                "draws": 0, "games": 0})
+        o["race"] = {k: race[k] for k in
+                     ("status", "reason", "queued", "mean", "lower_bound", "upper_bound")}
     mates = [c for c in all_cands.values() if c["gen"] == me["gen"]]
+    prioritize_complete = fitness_model == "downside" or bool(matchup_rows)
     ranked = sorted((c for c in mates if c["fitness"] is not None),
-                    key=lambda c: (-c["fitness"], c["cand_id"]))
+                    key=lambda c: (bool(c["incomplete"]) if prioritize_complete else False,
+                                   -c["fitness"], c["cand_id"]))
     gen_rank = next((i + 1 for i, c in enumerate(ranked)
                      if c["cand_id"] == cand_id), None)
     pool_names = {}
@@ -678,6 +692,7 @@ def candidate(state, cand_id: int) -> dict:
             if note_row else {"nickname": None, "favorite": False})
     return {
         "candidate": {**_candidate_row(me), "run_id": run_id, "epoch_id": epoch_id,
+                      "fitness_model": fitness_model,
                       "total_cards": meta["total_cards"], "lands": meta["lands"],
                       "deck_file": meta["deck_file"],
                       "est_cost_usd": cost, "cost_unpriced": unpriced},

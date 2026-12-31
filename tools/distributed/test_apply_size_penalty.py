@@ -89,6 +89,16 @@ class ApplySizePenaltyTest(unittest.TestCase):
             "SELECT config_json FROM epochs WHERE epoch_id=?",
             (self.epoch_id,)).fetchone()[0])
 
+    def test_rejects_new_scoring_without_corrupting_rankings(self):
+        cfg = self._cfg()
+        cfg["fitness_model"] = "downside"
+        self.conn.execute("UPDATE epochs SET config_json=? WHERE epoch_id=?",
+                          (json.dumps(cfg), self.epoch_id))
+        with self.assertRaisesRegex(SystemExit, "does not support"):
+            apply_size_penalty.apply_size_penalty(
+                self.conn, self.epoch_id, k=0.015, target=70)
+        self.assertEqual(self._cand_f("big"), 0.5)
+
     def test_only_oversized_damped(self):
         summary = apply_size_penalty.apply_size_penalty(
             self.conn, self.epoch_id, k=0.015, target=70)

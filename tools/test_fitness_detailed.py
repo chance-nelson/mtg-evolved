@@ -77,6 +77,28 @@ class FitnessFromRowsDetailedTest(unittest.TestCase):
             float(np.mean(list(pol["c2"]["s_per_opp"].values()))), places=6)
         self.assertGreater(cons["c1"]["F"], pol["c2"]["F"])
 
+    def test_downside_fitness_weights_opponents_equally(self):
+        rows = [self.R_C2_WIN_REF0] * 3 + [self.R_C2_LOSS_REF1]
+        stat = deck_ga.fitness_from_rows_detailed(
+            rows, ["c2"], 4, fitness_model="downside")["c2"]
+        self.assertEqual(stat["s_per_opp"], {"ref0": 1.0, "ref1": 0.0})
+        self.assertAlmostEqual(stat["F"], 0.5 - 0.25 * 0.25)
+        self.assertEqual(stat["fitness"], stat["F"])
+
+    def test_downside_fitness_never_penalizes_a_better_matchup(self):
+        def row(opp, winner):
+            return f"m,0,c,{opp},1,0,{winner},10,0,0,15,15,true,0,,,h"
+
+        baseline = [row(f"ref{i}", "") for i in range(21)]
+        improved = baseline[:-1] + [row("ref20", "c")]
+        before = deck_ga.fitness_from_rows_detailed(
+            baseline, ["c"], 21, fitness_model="downside")["c"]
+        after = deck_ga.fitness_from_rows_detailed(
+            improved, ["c"], 21, fitness_model="downside")["c"]
+        self.assertAlmostEqual(before["F"], 0.5)
+        self.assertAlmostEqual(after["F"], 0.5 + 0.5 / 21)
+        self.assertGreater(after["F"], before["F"])
+
     def test_behavior_x_is_mean_turns(self):
         st = deck_ga.fitness_from_rows_detailed([self.R_C0_WIN_REF0], ["c0"], 1)
         self.assertEqual(st["c0"]["behavior_x"], 15)

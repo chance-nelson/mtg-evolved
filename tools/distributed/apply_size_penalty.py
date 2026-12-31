@@ -73,6 +73,10 @@ def apply_size_penalty(conn: sqlite3.Connection, epoch_id: int, *,
         raise SystemExit(f"epoch {epoch_id} not found")
     run_id, config_json = ep
     cfg = json.loads(config_json)
+    if cfg.get("fitness_model") == "downside":
+        raise SystemExit(
+            "size-penalty migration does not support downside-scored epochs; "
+            "it would also need to recompute champion rankings")
     lam = float(cfg.get("fitness_lambda", 0.35))
 
     # Deck size (total cards, lands included) per candidate, in one pass.

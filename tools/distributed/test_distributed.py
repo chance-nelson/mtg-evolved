@@ -20,6 +20,7 @@ import time
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 # Importable from any cwd (e.g. `unittest discover` from the repo root).
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -344,14 +345,14 @@ class TestEpochFlow(CoreFixture):
                                          self.fake_row(unit, winner_seat))
         epoch = self.state.epoch(epoch_id)
         self.assertEqual(epoch["status"], "complete")
-        # Fitness: g0_c00 4/4 wins -> 1.0; g0_c01 0 wins -> 0.0.
+        # A zero win rate also incurs the downside penalty.
         db = self.state.conn
         stats = dict(db.execute(
             """SELECT c.name, c.fitness FROM candidates c
                JOIN generations g ON g.gen_id=c.gen_id WHERE g.run_id=?""",
             (epoch["run_id"],)).fetchall())
         self.assertAlmostEqual(stats["g0_c00"], 1.0)
-        self.assertAlmostEqual(stats["g0_c01"], 0.0)
+        self.assertAlmostEqual(stats["g0_c01"], -0.125)
         # Games landed in the tracking table.
         games = db.execute(
             "SELECT COUNT(*) FROM games gr JOIN generations g ON g.gen_id=gr.gen_id "
@@ -366,6 +367,106 @@ class TestEpochFlow(CoreFixture):
             "SELECT run_dir FROM runs WHERE run_id=?", (epoch["run_id"],)
         ).fetchone()[0]).glob("champion-gen*.dck"))
         self.assertEqual(len(champ_decks), 1)
+
+    def test_existing_epoch_without_fitness_model_keeps_legacy_scoring(self):
+        epoch_id = self.state.create_epoch(self.small_config())["epoch_id"]
+        row = self.state.conn.execute(
+            "SELECT config_json FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()
+        config = json.loads(row[0])
+        self.assertEqual(config.pop("fitness_model"), "downside")
+        self.state.conn.execute("UPDATE epochs SET config_json=? WHERE epoch_id=?",
+                                (json.dumps(config), epoch_id))
+        self.state.conn.commit()
+        drain_epoch(self.state, winner=lambda cand: False)
+        fitness = self.state.conn.execute(
+            "SELECT fitness FROM candidates WHERE run_id=(SELECT run_id FROM epochs "
+            "WHERE epoch_id=?)", (epoch_id,)).fetchall()
+        self.assertTrue(all(value == 0.0 for (value,) in fitness))
+
+    def test_candidate_rank_prioritizes_complete_evaluations(self):
+        import admin_api
+
+        epoch_id = self.state.create_epoch(self.small_config())["epoch_id"]
+        drain_epoch(self.state)
+        candidates = dict(self.state.conn.execute(
+            "SELECT name, cand_id FROM candidates WHERE run_id="
+            "(SELECT run_id FROM epochs WHERE epoch_id=?)", (epoch_id,)).fetchall())
+        self.state.conn.execute("UPDATE candidates SET fitness=1, incomplete=1 WHERE cand_id=?",
+                                (candidates["g0_c00"],))
+        self.state.conn.execute("UPDATE candidates SET fitness=0, incomplete=0 WHERE cand_id=?",
+                                (candidates["g0_c01"],))
+        self.state.conn.commit()
+        complete = admin_api.candidate(self.state, candidates["g0_c01"])
+        self.assertEqual(complete["candidate"]["fitness_model"], "downside")
+        self.assertEqual(complete["gen_rank"], 1)
+
+    def test_automatic_holdout_is_atomic_and_retries(self):
+        hdir = self.state.data_dir / "holdout_decks"
+        hdir.mkdir(parents=True)
+        for i in range(4):
+            write_dck(hdir / f"hold{i}.dck", f"hold{i}", {
+                "Lightning Bolt": 4, "Lightning Strike": 4, "Giant Growth": 4,
+                "Mountain": 16 + i, "Forest": 32 - i,
+            })
+        shutil.copyfile(self.pool[0], hdir / "hold-copy.dck")
+        epoch_id = self.state.create_epoch(
+            self.small_config(max_generations=11, elites=1))["epoch_id"]
+        drain_epoch(self.state)
+        schedule = self.state.holdout_status(epoch_id)["automatic"]
+        self.assertEqual([(s["generation"], s["status"]) for s in schedule], [(10, "pending")])
+        training_games = self.state.conn.execute("SELECT COUNT(*) FROM games").fetchone()[0]
+        original_create = self.state.create_match
+        calls = 0
+
+        def fail_second(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise C2Error("temporary holdout error")
+            return original_create(*args, **kwargs)
+
+        with patch.object(self.state, "create_match", side_effect=fail_second):
+            self.state.tick()
+        self.assertEqual(self.state.conn.execute(
+            "SELECT COUNT(*) FROM holdout_runs").fetchone()[0], 0)
+        self.assertEqual(self.state.conn.execute(
+            "SELECT COUNT(*) FROM user_matches WHERE kind='holdout'").fetchone()[0], 0)
+        pending = self.state.holdout_status(epoch_id)["automatic"][0]
+        self.assertIn("temporary holdout error", pending["error"])
+        self.state.conn.execute("UPDATE holdout_schedules SET next_attempt=0")
+        self.state.conn.commit()
+
+        self.state.tick()
+        self.state.tick()
+        status = self.state.holdout_status(epoch_id)
+        self.assertEqual(status["automatic"][0]["status"], "queued")
+        self.assertEqual(len(status["candidates"]), 1)
+        self.assertEqual(len(status["candidates"][0]["runs"]), 4)
+        self.assertEqual(status["holdout_decks"], [f"hold{i}" for i in range(4)])
+        champion_id = self.state.conn.execute(
+            "SELECT cand_id FROM champion_events ORDER BY fitness DESC, rowid LIMIT 1").fetchone()[0]
+        self.assertEqual(status["candidates"][0]["cand_id"], champion_id)
+        self.assertTrue(all(r["generation"] == 10 for r in status["candidates"][0]["runs"]))
+        self.assertEqual(self.state.conn.execute(
+            "SELECT COUNT(*) FROM match_games").fetchone()[0], 16)
+        self.assertEqual(self.state.conn.execute("SELECT COUNT(*) FROM games").fetchone()[0],
+                         training_games)
+        self.assertIsNone(status["automatic"][0]["holdout_score"])
+        while units := self.state.assign_work("holdout-test", 16):
+            for unit in units:
+                self.state.submit_result(unit["game_id"], "holdout-test", fake_row(unit, 0))
+        automatic = self.state.holdout_status(epoch_id)["automatic"][0]
+        self.assertEqual(automatic["holdout_score"], 0.5)
+        self.assertEqual(automatic["training_score"], 1.0)
+        self.assertEqual(automatic["gap"], -0.5)
+        self.state.conn.execute(
+            "UPDATE match_games SET row_text='invalid' WHERE game_id=(SELECT MIN(game_id) "
+            "FROM match_games)")
+        self.state.conn.commit()
+        automatic = self.state.holdout_status(epoch_id)["automatic"][0]
+        self.assertIsNone(automatic["holdout_score"])
+        self.assertEqual(automatic["invalid"], 1)
+        self.assertEqual(automatic["wins"] + automatic["losses"] + automatic["draws"], 15)
 
     def test_second_generation_breeds_from_results(self):
         # population 3 with 1 elite forces the crossover-children path (the
@@ -2083,10 +2184,10 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         hdir.mkdir(parents=True, exist_ok=True)
         (hdir / "HoldoutA.dck").write_text(
             "[metadata]\nName=HoldoutA\n\n[Main]\n4 Lightning Bolt\n"
-            "4 Lightning Strike\n4 Giant Growth\n20 Mountain\n28 Forest\n")
+            "4 Lightning Strike\n3 Giant Growth\n21 Mountain\n28 Forest\n")
         (hdir / "HoldoutB.dck").write_text(
             "[metadata]\nName=HoldoutB\n\n[Main]\n4 Counterspell\n"
-            "4 Mind Rot\n4 Giant Growth\n24 Island\n24 Plains\n")
+            "4 Mind Rot\n3 Giant Growth\n25 Island\n24 Plains\n")
 
         result = self.state.create_holdout(epoch_id, top_n=2, games=2, decks=2)
         self.assertEqual(result["runs"], 4)   # 2 candidates x 2 decks

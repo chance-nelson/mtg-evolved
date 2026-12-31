@@ -133,6 +133,25 @@ CREATE INDEX IF NOT EXISTS idx_wu_done_client
 -- the epoch-scoped client-work-stats watermark scan (epoch_id, completed_at).
 CREATE INDEX IF NOT EXISTS idx_wu_epoch_state ON work_units(epoch_id, state);
 CREATE INDEX IF NOT EXISTS idx_wu_epoch_done ON work_units(epoch_id, completed_at);
+CREATE INDEX IF NOT EXISTS idx_wu_matchup
+    ON work_units(epoch_id, generation, candidate, opp_name, state);
+
+CREATE TABLE IF NOT EXISTS matchup_races (
+  epoch_id      INTEGER NOT NULL REFERENCES epochs(epoch_id),
+  generation    INTEGER NOT NULL,
+  candidate     TEXT NOT NULL,
+  opp_name      TEXT NOT NULL,
+  opp_index     INTEGER NOT NULL,
+  queued        INTEGER NOT NULL,
+  status        TEXT NOT NULL,
+  reason        TEXT,
+  mean          REAL,
+  lower_bound   REAL,
+  upper_bound   REAL,
+  PRIMARY KEY (epoch_id, generation, candidate, opp_name)
+);
+CREATE INDEX IF NOT EXISTS idx_matchup_races_active
+    ON matchup_races(epoch_id, generation, status);
 
 CREATE TABLE IF NOT EXISTS api_keys (
   key_id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -202,7 +221,18 @@ CREATE TABLE IF NOT EXISTS holdout_runs (
   holdout_name TEXT NOT NULL,
   match_id     INTEGER NOT NULL REFERENCES user_matches(match_id),
   games        INTEGER NOT NULL,
+  auto_generation INTEGER,
   created_at   TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS holdout_schedules (
+  epoch_id     INTEGER NOT NULL REFERENCES epochs(epoch_id),
+  generation   INTEGER NOT NULL,
+  cand_id      INTEGER NOT NULL REFERENCES candidates(cand_id),
+  status       TEXT NOT NULL DEFAULT 'pending',
+  error        TEXT,
+  next_attempt REAL NOT NULL DEFAULT 0,
+  PRIMARY KEY (epoch_id, generation)
 );
 
 CREATE TABLE IF NOT EXISTS tournaments (
@@ -348,6 +378,7 @@ class EpochConfig:
     seed_strategy: str = "files"       # "files" (read .dck) | "tiers" (seeding.py)
     funnel: dict | None = None         # staged-evaluation knobs, or None (off)
     fitness_lambda: float = 0.35       # consistency penalty (PLAN.md §3.2)
+    fitness_model: str | None = None  # absent in existing epochs: legacy scoring
     size_penalty_k: float = 0.0        # deck-size pressure: F -= k*max(0, size-target); 0 = off
     size_penalty_target: int = 70      # deck size (cards, lands incl.) above which the penalty starts
     min_games_per_gen: int = 0         # adaptive game floor (spec mode): breed extra candidates while
@@ -359,6 +390,8 @@ class EpochConfig:
     name: str | None = None
 
     def validate(self) -> None:
+        if self.fitness_model not in (None, "legacy", "downside"):
+            raise C2Error("fitness_model must be 'legacy' or 'downside'")
         if not self.seed_decks:
             raise C2Error("epoch needs at least one seed deck")
         if not self.pool:
@@ -398,6 +431,27 @@ class EpochConfig:
                 raise C2Error("spec and funnel are mutually exclusive")
             if self.breed_strategy != "mesb-lexicase":
                 raise C2Error("spec requires breed_strategy='mesb-lexicase'")
+            if "matchup_racing" in self.spec and not isinstance(self.spec["matchup_racing"], bool):
+                raise C2Error("spec.matchup_racing must be a boolean")
+            for key, low, high in (("matchup_confidence", 0.0, 1.0),
+                                   ("matchup_advantage", 0.0, 0.5)):
+                if key not in self.spec:
+                    continue
+                value = self.spec[key]
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise C2Error(f"invalid spec.{key}")
+                valid_lower = value > low if key == "matchup_confidence" else value >= low
+                if not valid_lower or not value < high:
+                    raise C2Error(f"invalid spec.{key}")
+            for key in ("matchup_min_games", "matchup_max_games", "matchup_batch_games"):
+                if key not in self.spec:
+                    continue
+                value = self.spec[key]
+                if (isinstance(value, bool) or not isinstance(value, int)
+                        or value < 2 or value % 2):
+                    raise C2Error(f"spec.{key} must be a positive even integer")
+            if self.spec.get("matchup_min_games", 16) > self.spec.get("matchup_max_games", 100):
+                raise C2Error("spec.matchup_min_games cannot exceed matchup_max_games")
         for p in self.seed_decks + self.pool:
             if not Path(p).is_file():
                 raise C2Error(f"deck file not found: {p}")
@@ -586,6 +640,9 @@ class C2State:
         if "kind" not in um_cols:
             self.conn.execute(
                 "ALTER TABLE user_matches ADD COLUMN kind TEXT NOT NULL DEFAULT 'user'")
+        holdout_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(holdout_runs)")}
+        if "auto_generation" not in holdout_cols:
+            self.conn.execute("ALTER TABLE holdout_runs ADD COLUMN auto_generation INTEGER")
         cand_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(candidates)")}
         for col, decl in (("behavior_x", "REAL"), ("behavior_y", "REAL"),
                           ("behavior_z", "REAL"),
@@ -1277,7 +1334,7 @@ class C2State:
                 self._advance_tournaments_for_match(tourney_match_id)
             if epoch_id is not None:
                 self._ingest_game(epoch_id, row)
-                self.check_generations(epoch_id, candidate=candidate)
+                self.check_generations(epoch_id, candidate=candidate, opponent=opp_name)
         return {"accepted": True, "reason": "ok"}
 
     def _ga(self) -> "GARunDB":
@@ -1374,6 +1431,8 @@ class C2State:
     # -- epochs -------------------------------------------------------------------
 
     def create_epoch(self, config: EpochConfig) -> dict:
+        if config.fitness_model is None:
+            config.fitness_model = "downside"
         config.validate()
         # Seed and pool decks must be playable: resolve DFC names, reject the rest
         # before any work is queued.
@@ -1456,14 +1515,20 @@ class C2State:
     #: Spec-profile knobs that may be changed live; they live in `config.spec`.
     LIVE_SPEC_PARAMS = {
         "stage1_batch": lambda v: isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= 1000,
+        "matchup_racing": lambda v: isinstance(v, bool),
+        "matchup_min_games": lambda v: isinstance(v, int) and not isinstance(v, bool)
+                                        and 2 <= v <= 10000 and v % 2 == 0,
+        "matchup_max_games": lambda v: isinstance(v, int) and not isinstance(v, bool)
+                                        and 2 <= v <= 10000 and v % 2 == 0,
+        "matchup_batch_games": lambda v: isinstance(v, int) and not isinstance(v, bool)
+                                          and 2 <= v <= 10000 and v % 2 == 0,
     }
 
     def update_breed_params(self, epoch_id: int, params: dict) -> dict:
         """Merge `params` into a running epoch's `breed_params`; a null value
-        removes the key. Takes effect at the next breeding (config is re-read
-        each time). Only the knobs in LIVE_BREED_PARAMS are accepted, plus
-        `stage1_batch` (candidates per generation), which is stored in the
-        spec profile and only valid for spec-mode epochs."""
+        removes the key. Breeding changes apply to the next generation;
+        matchup controls apply at the next batch. Spec-profile controls
+        require a spec-mode epoch."""
         if not isinstance(params, dict) or not params:
             raise C2Error("params must be a non-empty JSON object")
         for k, v in params.items():
@@ -1491,6 +1556,8 @@ class C2State:
                     raise C2Error(f"epoch {epoch_id} is not a spec-mode epoch; "
                                   f"{sorted(spec_vals)} cannot be changed", 409)
                 cfg["spec"] = {**cfg["spec"], **spec_vals}
+                if cfg["spec"].get("matchup_min_games", 16) > cfg["spec"].get("matchup_max_games", 100):
+                    raise C2Error("matchup_min_games cannot exceed matchup_max_games")
             for k, v in params.items():
                 if k in self.LIVE_SPEC_PARAMS:
                     continue
@@ -1501,6 +1568,21 @@ class C2State:
             cfg["breed_params"] = merged
             self.conn.execute("UPDATE epochs SET config_json=? WHERE epoch_id=?",
                               (json.dumps(cfg), epoch_id))
+            if "matchup_max_games" in spec_vals:
+                self.conn.execute(
+                    """UPDATE matchup_races SET status='running', reason=NULL
+                       WHERE epoch_id=? AND generation=(
+                           SELECT current_generation FROM epochs WHERE epoch_id=?)
+                         AND status='inconclusive' AND reason='game_limit' AND queued<?""",
+                    (epoch_id, epoch_id, spec_vals["matchup_max_games"]))
+            if "matchup_min_games" in spec_vals:
+                self.conn.execute(
+                    """UPDATE matchup_races SET status='running', reason=NULL
+                       WHERE epoch_id=? AND generation=(
+                           SELECT current_generation FROM epochs WHERE epoch_id=?)
+                         AND status IN ('advantage','disadvantage')
+                         AND queued<?""",
+                    (epoch_id, epoch_id, spec_vals["matchup_min_games"]))
             self.conn.commit()
         return {"ok": True, "breed_params": merged, "spec": cfg.get("spec")}
 
@@ -1560,8 +1642,8 @@ class C2State:
                 (next_gen, epoch_id))
             self.conn.commit()
             if prebred:
-                # Its stage-1 games may already be done: judge them now.
-                self._spec_flow(epoch_id, next_gen, config)
+                # Its games may already be done: judge its own recorded phase.
+                self._check_spec_generation(epoch_id, next_gen, config)
             return
 
         population = self._population_for(epoch_id, run_id, config, current_gen, next_gen)
@@ -1804,7 +1886,8 @@ class C2State:
         finally:
             db.close()
 
-    def check_generations(self, epoch_id: int, candidate: str | None = None) -> None:
+    def check_generations(self, epoch_id: int, candidate: str | None = None,
+                          opponent: str | None = None) -> None:
         """If the current generation has no unsettled units left, finish it
         (fitness, champion, breed) — which enqueues the next generation.
 
@@ -1821,7 +1904,7 @@ class C2State:
         gen = epoch[1]
         config = EpochConfig(**json.loads(epoch[2]))
         if self._use_spec(config):
-            self._check_spec_generation(epoch_id, gen, config, candidate)
+            self._check_spec_generation(epoch_id, gen, config, candidate, opponent)
             return
         if self._use_funnel(config):
             self._check_funnel_generation(epoch_id, gen, config)
@@ -1915,7 +1998,8 @@ class C2State:
         stats = deck_ga.fitness_from_rows_detailed(
             rows, names, expected_per_candidate=self._stage1_games(config) * len(config.pool),
             decks=decks, card_meta=self.card_meta, lambda_consistency=config.fitness_lambda,
-            size_penalty_k=config.size_penalty_k, size_penalty_target=config.size_penalty_target)
+            size_penalty_k=config.size_penalty_k, size_penalty_target=config.size_penalty_target,
+            fitness_model=config.fitness_model)
         archive = self._load_archive(epoch_id, config)
         confidence = self._ucb_confidence(config)
         survivors = []
@@ -2016,6 +2100,151 @@ class C2State:
         finally:
             db.close()
 
+    def _insert_matchup_batch(self, epoch_id: int, gen: int, candidate: str,
+                              opponent: str, opp_index: int,
+                              offset: int, count: int, config: EpochConfig,
+                              cand_json: str, opp_json: str) -> None:
+        now = deck_ga_db._now()
+        units = []
+        for game in range(offset, offset + count):
+            seed = secrets.randbits(63)
+            deck_a, deck_b = ((cand_json, opp_json) if game % 2 == 0
+                              else (opp_json, cand_json))
+            units.append((f"e{epoch_id}-g{gen}-{candidate}-r{opp_index}-{game}",
+                          epoch_id, gen, candidate, opponent, seed, deck_a, deck_b,
+                          config.agent, config.max_turns, config.timeout_sec,
+                          1 if offset == 0 else 2, now))
+        self.conn.executemany(
+            """INSERT INTO work_units(game_id, epoch_id, generation, candidate,
+                   opp_name, seed, deck_a_json, deck_b_json, agent, max_turns,
+                   timeout_sec, stage, created_at)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""", units)
+
+    def _start_matchup_racing(self, epoch_id: int, gen: int, names: list[str],
+                              config: EpochConfig, mgr, profile) -> None:
+        """Queue balanced, independently seeded matches for every candidate."""
+        opponents = self._gauntlet_opponents(config, mgr)
+        run_id = self.conn.execute(
+            "SELECT run_id FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()[0]
+        decks = self._candidate_decks(run_id, gen, names)
+        batch = int(profile["matchup_min_games"])
+        opp_jsons = [json.dumps(opp) for opp in opponents]
+
+        with self.conn:
+            for name in names:
+                cand_json = json.dumps({"name": name, "cards": decks[name]})
+                for index, (opp, opp_json) in enumerate(zip(opponents, opp_jsons)):
+                    self.conn.execute(
+                        """INSERT INTO matchup_races(epoch_id, generation, candidate, opp_name,
+                               opp_index, queued, status)
+                           VALUES(?,?,?,?,?,?, 'running')""",
+                        (epoch_id, gen, name, opp["name"], index, batch))
+                    self._insert_matchup_batch(epoch_id, gen, name, opp["name"], index,
+                                               0, batch, config, cand_json, opp_json)
+            self.conn.execute(
+                """INSERT OR REPLACE INTO generation_funnel(epoch_id, generation, phase)
+                   VALUES(?,?,'matchup')""", (epoch_id, gen))
+
+    def _matchup_flow(self, epoch_id: int, gen: int, config: EpochConfig,
+                      candidate: str | None = None, opponent: str | None = None) -> None:
+        """Advance settled matchup batches without waiting on other opponents."""
+        if candidate is not None and opponent is not None:
+            matchups = self.conn.execute(
+                """SELECT candidate, opp_name, opp_index, queued
+                   FROM matchup_races WHERE epoch_id=? AND generation=?
+                     AND candidate=? AND opp_name=? AND status='running'""",
+                (epoch_id, gen, candidate, opponent)).fetchall()
+        else:
+            matchups = self.conn.execute(
+                """SELECT r.candidate, r.opp_name, r.opp_index, r.queued
+                   FROM matchup_races r
+                   WHERE r.epoch_id=? AND r.generation=? AND r.status='running'
+                     AND NOT EXISTS (
+                       SELECT 1 FROM work_units w
+                       WHERE w.epoch_id=r.epoch_id AND w.generation=r.generation
+                         AND w.candidate=r.candidate AND w.opp_name=r.opp_name
+                         AND w.state IN ('pending','assigned'))""",
+                (epoch_id, gen)).fetchall()
+
+        for name, opp, index, queued in matchups:
+            self._judge_matchup(epoch_id, gen, config, name, opp, index, queued)
+
+        remaining = self.conn.execute(
+            """SELECT 1 FROM matchup_races
+               WHERE epoch_id=? AND generation=? AND status='running' LIMIT 1""",
+            (epoch_id, gen)).fetchone()
+        if remaining is None and self._unsettled(epoch_id, gen) == 0:
+            targets = dict(self.conn.execute(
+                """SELECT candidate, SUM(queued) + SUM(
+                       CASE WHEN reason IN ('game_failure', 'invalid_result', 'unfinished_game')
+                            THEN 1 ELSE 0 END) FROM matchup_races
+                   WHERE epoch_id=? AND generation=? GROUP BY candidate""",
+                (epoch_id, gen)).fetchall())
+            self._spec_meta_put(epoch_id, gen, "race", {"targets": targets, "active": []})
+            self._settle_spec_generation(epoch_id, gen, config)
+
+    def _judge_matchup(self, epoch_id: int, gen: int, config: EpochConfig,
+                       candidate: str, opponent: str, opp_index: int,
+                       queued: int) -> None:
+        from matchup_stats import matchup_confidence
+
+        units = self.conn.execute(
+            """SELECT game_id, state, row_text, deck_a_json, deck_b_json
+               FROM work_units WHERE epoch_id=? AND generation=?
+                 AND candidate=? AND opp_name=? ORDER BY work_id""",
+            (epoch_id, gen, candidate, opponent)).fetchall()
+        if any(unit[1] in ("pending", "assigned") for unit in units):
+            return
+
+        scores = []
+        reason = None
+        if len(units) != queued or any(unit[1] != "done" for unit in units):
+            reason = "game_failure"
+        else:
+            for index, (game_id, _, text, _, _) in enumerate(units):
+                result = deck_ga_db.parse_result_row(text or "")
+                if (game_id.rsplit("-", 1)[-1] != str(index) or result is None or
+                        result["seat0Bot"] != (candidate if index % 2 == 0 else opponent) or
+                        result["seat1Bot"] != (opponent if index % 2 == 0 else candidate) or
+                        result["winnerBot"] not in ("", candidate, opponent)):
+                    reason = "invalid_result"
+                    break
+                if result["completed"].lower() != "true" or result["exception"]:
+                    reason = "unfinished_game"
+                    break
+                scores.append(0.5 if not result["winnerBot"]
+                              else float(result["winnerBot"] == candidate))
+
+        profile = self._spec_profile(config)
+        estimate = None
+        if reason is None:
+            pairs = [(scores[i] + scores[i + 1]) / 2.0 for i in range(0, len(scores), 2)]
+            estimate = matchup_confidence(pairs, float(profile["matchup_confidence"]),
+                                          float(profile["matchup_advantage"]))
+            minimum = int(profile["matchup_min_games"])
+            status = estimate["status"] if queued >= minimum else "inconclusive"
+            if status == "inconclusive" and queued >= int(profile["matchup_max_games"]):
+                reason = "game_limit"
+            elif status == "inconclusive":
+                count = min(max(int(profile["matchup_batch_games"]), minimum - queued),
+                            int(profile["matchup_max_games"]) - queued)
+                self._insert_matchup_batch(epoch_id, gen, candidate, opponent, opp_index,
+                                           queued, count, config, units[0][3],
+                                           units[0][4])
+                queued += count
+                status = "running"
+        else:
+            status = "inconclusive"
+
+        self.conn.execute(
+            """UPDATE matchup_races SET queued=?, status=?, reason=?,
+                   mean=?, lower_bound=?, upper_bound=?
+               WHERE epoch_id=? AND generation=? AND candidate=? AND opp_name=?""",
+            (queued, status, reason, estimate["mean"] if estimate else None,
+             estimate["lower"] if estimate else None, estimate["upper"] if estimate else None,
+             epoch_id, gen, candidate, opponent))
+        self.conn.commit()
+
     def _advance_spec_generation(self, epoch_id: int, current_gen: int, next_gen: int,
                                  config: EpochConfig, run_id: int, cand_dir: Path) -> None:
         """Plan + enqueue one spec-mode generation.
@@ -2053,7 +2282,9 @@ class C2State:
             db.finish_generation(gen_id)
         finally:
             db.close()
-        if next_gen == 0:
+        if profile["matchup_racing"]:
+            self._start_matchup_racing(epoch_id, next_gen, names, config, mgr, profile)
+        elif next_gen == 0:
             self._enqueue_spec_gen0(epoch_id, 0, names, config, mgr, profile)
             self._set_funnel_phase(epoch_id, 0, "gen0")
         else:
@@ -2157,13 +2388,22 @@ class C2State:
         return out
 
     def _check_spec_generation(self, epoch_id: int, gen: int, config: EpochConfig,
-                               candidate: str | None = None) -> None:
+                               candidate: str | None = None,
+                               opponent: str | None = None) -> None:
         """Drive a spec-mode generation through its phase state machine. Caller
         holds no lock (same contract as `_check_funnel_generation`)."""
         phase = self.conn.execute(
             "SELECT phase FROM generation_funnel WHERE epoch_id=? AND generation=?",
             (epoch_id, gen)).fetchone()
         phase = phase[0] if phase else "stage1"
+        if phase == "matchup":
+            with self._lock:
+                row = self.conn.execute(
+                    "SELECT status, current_generation FROM epochs WHERE epoch_id=?",
+                    (epoch_id,)).fetchone()
+                if row is not None and row[0] == "running" and row[1] == gen:
+                    self._matchup_flow(epoch_id, gen, config, candidate, opponent)
+            return
         if phase == "flow":
             with self._lock:
                 row = self.conn.execute(
@@ -2326,6 +2566,7 @@ class C2State:
         low_water = int(profile["prebreed_low_water"])
         nxt = gen + 1
         if (low_water <= 0 or nxt >= config.max_generations
+                or profile["matchup_racing"]
                 or any(c["st"] == "s1" for c in state["cands"].values())
                 or (gen > 0 and gen % int(profile["hof_interval"]) == 0)
                 or self._spec_meta_get(epoch_id, nxt, "prebred") is not None):
@@ -2364,7 +2605,7 @@ class C2State:
             decks=self._candidate_decks(run_id, gen, [name]),
             card_meta=self.card_meta, lambda_consistency=config.fitness_lambda,
             size_penalty_k=config.size_penalty_k,
-            size_penalty_target=config.size_penalty_target)
+            size_penalty_target=config.size_penalty_target, fitness_model=config.fitness_model)
         s = stats[name]
         archive = self._load_archive(epoch_id, config)
         coords = archive.coords_from(s)
@@ -2442,7 +2683,8 @@ class C2State:
         stats = deck_ga.fitness_from_rows_detailed(
             rows, names, expected_per_candidate=0, decks=decks,
             card_meta=self.card_meta, lambda_consistency=config.fitness_lambda,
-            size_penalty_k=config.size_penalty_k, size_penalty_target=config.size_penalty_target)
+            size_penalty_k=config.size_penalty_k, size_penalty_target=config.size_penalty_target,
+            fitness_model=config.fitness_model)
         archive = self._load_archive(epoch_id, config)
         a = max(1, len(mgr.active()))
         step_per_opp = max(1, int(profile["race_step"]) // a)
@@ -2530,7 +2772,8 @@ class C2State:
         stats = deck_ga.fitness_from_rows_detailed(
             rows, active, expected_per_candidate=0, decks=decks,
             card_meta=self.card_meta, lambda_consistency=config.fitness_lambda,
-            size_penalty_k=config.size_penalty_k, size_penalty_target=config.size_penalty_target)
+            size_penalty_k=config.size_penalty_k, size_penalty_target=config.size_penalty_target,
+            fitness_model=config.fitness_model)
         archive = self._load_archive(epoch_id, config)
         racing: list[str] = []
         for name in active:
@@ -2711,7 +2954,8 @@ class C2State:
                 [r for rows in recal.values() for r in rows], names,
                 expected_per_candidate=0, decks=decks, card_meta=self.card_meta,
                 lambda_consistency=config.fitness_lambda,
-                size_penalty_k=config.size_penalty_k, size_penalty_target=config.size_penalty_target)
+                size_penalty_k=config.size_penalty_k, size_penalty_target=config.size_penalty_target,
+                fitness_model=config.fitness_model)
             for name, s in stats.items():
                 for _cell, inc in archive.cells.items():
                     if inc["name"] != name:
@@ -2776,15 +3020,24 @@ class C2State:
             "WHERE g.run_id=? AND g.idx=? ORDER BY c.name", (run_id, gen),
         ).fetchall()]
         new_pipeline = self._use_new_pipeline(config)
-        if new_pipeline:
+        matchup_mode = self.conn.execute(
+            """SELECT 1 FROM matchup_races WHERE epoch_id=? AND generation=? LIMIT 1""",
+            (epoch_id, gen)).fetchone() is not None
+        if new_pipeline or config.fitness_model == "downside":
             decks = self._candidate_decks(run_id, gen, names)
             stats = deck_ga.fitness_from_rows_detailed(
                 rows, names, expected_per_candidate=expected, decks=decks,
-                card_meta=self.card_meta, lambda_consistency=config.fitness_lambda,
-                size_penalty_k=config.size_penalty_k, size_penalty_target=config.size_penalty_target)
+                card_meta=self.card_meta if new_pipeline else None,
+                lambda_consistency=config.fitness_lambda,
+                size_penalty_k=config.size_penalty_k, size_penalty_target=config.size_penalty_target,
+                fitness_model=config.fitness_model)
             if race_targets is not None:
                 for n in names:
                     stats[n]["incomplete"] = stats[n]["games"] < race_targets.get(n, 0)
+                    if (matchup_mode and config.fitness_model != "downside"
+                            and stats[n]["win_rate_per_opp"]):
+                        rates = stats[n]["win_rate_per_opp"].values()
+                        stats[n]["fitness"] = sum(rates) / len(rates)
         else:
             stats = deck_ga.fitness_from_rows(rows, names, expected_per_candidate=expected)
 
@@ -2802,7 +3055,10 @@ class C2State:
                 db.record_evaluation(name_to_cand[name], stats[name])
             if new_pipeline:
                 self._store_pipeline_eval(db, epoch_id, config, gen_id, gen, name_to_cand, stats)
-            ranked = sorted(names, key=lambda n: (-stats[n]["fitness"], n))
+            ranked = sorted(names, key=lambda n: (
+                bool(stats[n]["incomplete"])
+                if matchup_mode or config.fitness_model == "downside" else False,
+                -stats[n]["fitness"], n))
             db.set_gen_best(gen_id, name_to_cand[ranked[0]])
 
             # Champion: strict improvement over the run's best so far.
@@ -2810,8 +3066,10 @@ class C2State:
             champ_row = db.conn.execute(
                 "SELECT MAX(fitness) FROM champion_events WHERE run_id=?", (run_id,)
             ).fetchone()
-            champ_fitness = champ_row[0] if champ_row[0] is not None else -1.0
-            if stats[best]["fitness"] > champ_fitness:
+            champ_fitness = champ_row[0] if champ_row[0] is not None else float("-inf")
+            if (not ((matchup_mode or config.fitness_model == "downside")
+                     and stats[best]["incomplete"])
+                    and stats[best]["fitness"] > champ_fitness):
                 db.add_champion_event(gen_id, name_to_cand[best], stats[best]["fitness"])
                 run_dir.mkdir(parents=True, exist_ok=True)
                 counts = dict(db.conn.execute(
@@ -2835,6 +3093,16 @@ class C2State:
                                 s["games"], s["incomplete"]])
         finally:
             db.close()
+
+        if config.fitness_model == "downside" and gen > 0 and gen % 10 == 0:
+            champion = self.conn.execute(
+                """SELECT cand_id FROM champion_events WHERE run_id=?
+                   ORDER BY fitness DESC, rowid ASC LIMIT 1""", (run_id,)).fetchone()
+            if champion:
+                self.conn.execute(
+                    """INSERT OR IGNORE INTO holdout_schedules(epoch_id, generation, cand_id)
+                       VALUES(?,?,?)""", (epoch_id, gen, champion[0]))
+                self.conn.commit()
 
         if not advance:
             return
@@ -2918,6 +3186,7 @@ class C2State:
             ).fetchone()[0]
             if after != before:
                 advanced.append(epoch_id)
+        self._process_holdout_schedules()
         return {"released": released, "advanced": advanced}
 
     # -- user matches (on-demand deck-vs-deck series) --------------------------
@@ -3104,7 +3373,8 @@ class C2State:
 
     # -- holdout generalization eval (top decks vs non-pool decks) -----------
 
-    def _holdout_decks(self, config: dict, decks: int) -> list[tuple[str, dict]]:
+    def _holdout_decks(self, config: dict, decks: int, *,
+                       excluded_cards: list[dict] | None = None) -> list[tuple[str, dict]]:
         """(name, cards) holdout decks, isolated from fitness tracking.
 
         Source 1: real .dck files the admin placed in data_dir/holdout_decks
@@ -3114,6 +3384,11 @@ class C2State:
         pool, which is what "generalization" needs to test.
         """
         pool_basenames = {Path(x).name for x in (config.get("pool") or [])}
+        excluded = set()
+        for path in (config.get("pool") or []) + (config.get("seed_decks") or []):
+            _, cards = deck_ga.read_dck(Path(path), self.implemented)
+            excluded.add(tuple(sorted(cards.items())))
+        excluded.update(tuple(sorted(cards.items())) for cards in (excluded_cards or []))
         picked: list[tuple[str, dict]] = []
         d = Path(self.data_dir) / "holdout_decks"
         if d.is_dir():
@@ -3131,24 +3406,34 @@ class C2State:
                            not in self.implemented]
                 if unknown:
                     continue
+                identity = tuple(sorted(counts.items()))
+                if identity in excluded:
+                    continue
+                excluded.add(identity)
                 picked.append((path.stem, counts))
                 if len(picked) >= decks:
                     return picked
         from seeding import generate_seeds
         rng = random.Random(int(config.get("seed") or 0) + 9999)
         try:
-            pairs = generate_seeds(decks, self.card_meta, self.graph, rng,
+            pairs = generate_seeds(decks * 4, self.card_meta, self.graph, rng,
                                    seed_genomes=None, allowed=self.implemented)
         except ValueError as exc:
             raise C2Error(f"synthetic holdout generation failed: {exc}")
-        out = []
         for i, (genome, tier) in enumerate(pairs):
             counts = self.solver.build_60(genome, self.card_meta)
-            out.append((f"Holdout-{i + 1} (tier {tier})", counts))
-        return out
+            identity = tuple(sorted(counts.items()))
+            if identity in excluded:
+                continue
+            excluded.add(identity)
+            picked.append((f"Holdout-{i + 1} (tier {tier})", counts))
+            if len(picked) >= decks:
+                return picked
+        raise C2Error(f"could not produce {decks} distinct non-pool holdout decks")
 
     def create_holdout(self, epoch_id: int, top_n: int = 10, games: int = 4,
-                       decks: int = 8) -> dict:
+                       decks: int = 8, *, _candidate_id: int | None = None,
+                       _generation: int | None = None) -> dict:
         """Queue top_n candidates against `decks` non-pool holdout decks.
 
         The series run through the match lane (kind='holdout'), which never
@@ -3172,34 +3457,84 @@ class C2State:
             run_id, cfg_json = erow
             config = json.loads(cfg_json)
             agent = config.get("agent") or MATCH_AGENT
-            ranked = self.conn.execute(
-                """SELECT cand_id, name FROM candidates
-                   WHERE run_id=? AND fitness IS NOT NULL
-                   ORDER BY fitness DESC, cand_id ASC LIMIT ?""",
-                (run_id, top_n)).fetchall()
+            if _candidate_id is None:
+                ranked = self.conn.execute(
+                    """SELECT cand_id, name FROM candidates
+                       WHERE run_id=? AND fitness IS NOT NULL
+                       ORDER BY fitness DESC, cand_id ASC LIMIT ?""",
+                    (run_id, top_n)).fetchall()
+            else:
+                ranked = self.conn.execute(
+                    """SELECT cand_id, name FROM candidates
+                       WHERE run_id=? AND cand_id=? AND fitness IS NOT NULL""",
+                    (run_id, _candidate_id)).fetchall()
             if not ranked:
                 raise C2Error(f"epoch {epoch_id} has no ranked candidates yet")
-            holdouts = self._holdout_decks(config, decks)
+            excluded_ids = {cand_id for cand_id, _ in ranked}
+            gauntlet = self.conn.execute(
+                "SELECT state_json FROM gauntlet_state WHERE epoch_id=?", (epoch_id,)).fetchone()
+            if gauntlet:
+                members = json.loads(gauntlet[0]).get("members", {})
+                for name in members:
+                    row = self.conn.execute(
+                        "SELECT cand_id FROM candidates WHERE run_id=? AND name=?",
+                        (run_id, name)).fetchone()
+                    if row:
+                        excluded_ids.add(row[0])
+            excluded_cards = [dict(self.conn.execute(
+                "SELECT card_name, count FROM cards WHERE cand_id=?", (cand_id,)).fetchall())
+                for cand_id in excluded_ids]
+            holdouts = self._holdout_decks(config, decks, excluded_cards=excluded_cards)
             if not holdouts:
                 raise C2Error("no holdout decks available")
             n_runs = 0
-            for cand_id, cand_name in ranked:
-                for hname, hcards in holdouts:
-                    m = self.create_match(
-                        None,
-                        {"epoch_id": epoch_id, "candidate": cand_name},
-                        {"name": hname, "cards": hcards},
-                        games, kind="holdout", agent=agent)
+            self.conn.execute("SAVEPOINT queue_holdout")
+            try:
+                for cand_id, cand_name in ranked:
+                    for hname, hcards in holdouts:
+                        cards = dict(self.conn.execute(
+                            "SELECT card_name, count FROM cards WHERE cand_id=?",
+                            (cand_id,)).fetchall())
+                        m = self.create_match(
+                            None, {"name": cand_name, "cards": cards},
+                            {"name": hname, "cards": hcards},
+                            games, kind="holdout", agent=agent, _commit=False)
+                        self.conn.execute(
+                            """INSERT INTO holdout_runs(epoch_id, cand_id, holdout_name,
+                                  match_id, games, auto_generation, created_at)
+                               VALUES(?,?,?,?,?,?,?)""",
+                            (epoch_id, cand_id, hname, m["match_id"], games,
+                             _generation, deck_ga_db._now()))
+                        n_runs += 1
+                if _generation is not None:
                     self.conn.execute(
-                        """INSERT INTO holdout_runs(epoch_id, cand_id, holdout_name,
-                              match_id, games, created_at)
-                           VALUES(?,?,?,?,?,?)""",
-                        (epoch_id, cand_id, hname, m["match_id"], games,
-                         deck_ga_db._now()))
-                    n_runs += 1
-            self.conn.commit()
+                        """UPDATE holdout_schedules SET status='queued', error=NULL
+                           WHERE epoch_id=? AND generation=?""", (epoch_id, _generation))
+                self.conn.execute("RELEASE SAVEPOINT queue_holdout")
+                self.conn.commit()
+            except Exception:
+                self.conn.execute("ROLLBACK TO SAVEPOINT queue_holdout")
+                self.conn.execute("RELEASE SAVEPOINT queue_holdout")
+                raise
         return {"runs": n_runs, "candidates": len(ranked),
                 "holdout_decks": [n for n, _ in holdouts]}
+
+    def _process_holdout_schedules(self) -> None:
+        with self._lock:
+            pending = self.conn.execute(
+                """SELECT epoch_id, generation, cand_id FROM holdout_schedules
+                   WHERE status='pending' AND next_attempt<=?
+                   ORDER BY epoch_id, generation""", (time.time(),)).fetchall()
+            for epoch_id, generation, cand_id in pending:
+                try:
+                    self.create_holdout(epoch_id, top_n=1, games=4, decks=4,
+                                        _candidate_id=cand_id, _generation=generation)
+                except Exception as exc:
+                    self.conn.execute(
+                        """UPDATE holdout_schedules SET error=?, next_attempt=?
+                           WHERE epoch_id=? AND generation=?""",
+                        (str(exc), time.time() + 60, epoch_id, generation))
+                    self.conn.commit()
 
     def holdout_status(self, epoch_id: int) -> dict:
         """Holdout eval state for an epoch: per candidate, the pool record
@@ -3212,7 +3547,8 @@ class C2State:
             runs = self.conn.execute(
                 """SELECT h.run_row_id, h.cand_id, h.holdout_name, h.match_id,
                           COALESCE(SUM(g.state='done'), 0),
-                          COALESCE(SUM(g.state='failed'), 0), COUNT(g.game_id)
+                          COALESCE(SUM(g.state='failed'), 0), COUNT(g.game_id),
+                          h.auto_generation
                    FROM holdout_runs h
                    LEFT JOIN match_games g ON g.match_id = h.match_id
                    WHERE h.epoch_id=?
@@ -3228,12 +3564,15 @@ class C2State:
                               AND row_text IS NOT NULL""", match_ids):
                     done_rows[mid].append(row_text)
             by_cand: dict[int, dict] = {}
-            for run_row_id, cand_id, hname, mid, done, failed, total in runs:
+            by_match: dict[int, dict] = {}
+            for run_row_id, cand_id, hname, mid, done, failed, total, generation in runs:
                 entry = by_cand.setdefault(cand_id, {"wins": 0, "losses": 0,
                                                      "draws": 0, "runs": []})
-                entry["runs"].append({"holdout_name": hname, "match_id": mid,
-                                      "done": done, "failed": failed,
-                                      "total": total})
+                series = {"holdout_name": hname, "match_id": mid,
+                          "done": done, "failed": failed, "total": total,
+                          "generation": generation, "wins": 0, "losses": 0, "draws": 0}
+                entry["runs"].append(series)
+                by_match[mid] = series
             if by_cand:
                 q = ",".join("?" * len(by_cand))
                 for cand_id, name, fitness, wins, losses, draws, games in self.conn.execute(
@@ -3245,21 +3584,26 @@ class C2State:
                              pool_losses=losses, pool_draws=draws, pool_games=games)
             # Series winners: winnerBot is the candidate name when the
             # candidate won the game (seat order mirrors, the name does not).
-            for run_row_id, cand_id, hname, mid, done, failed, total in runs:
+            for run_row_id, cand_id, hname, mid, done, failed, total, generation in runs:
                 e = by_cand[cand_id]
                 cname = e.get("name")
                 for row_text in done_rows.get(mid, []):
                     parsed = deck_ga_db.parse_result_row(row_text)
-                    if parsed is None or cname is None:
-                        e["draws"] = e.get("draws", 0) + 1
+                    if (parsed is None or cname is None
+                            or parsed.get("completed", "").lower() != "true"
+                            or parsed.get("exception")
+                            or {parsed.get("seat0Bot"), parsed.get("seat1Bot")} != {cname, hname}
+                            or parsed.get("winnerBot") not in ("", cname, hname)):
                         continue
                     wb = parsed.get("winnerBot")
                     if wb == cname:
-                        e["wins"] += 1
+                        outcome = "wins"
                     elif wb:
-                        e["losses"] += 1
+                        outcome = "losses"
                     else:
-                        e["draws"] += 1
+                        outcome = "draws"
+                    e[outcome] += 1
+                    by_match[mid][outcome] += 1
             out = []
             for cand_id in sorted(by_cand, key=lambda c: -(by_cand[c].get("fitness") or 0)):
                 e = by_cand[cand_id]
@@ -3283,8 +3627,38 @@ class C2State:
                     "runs": e["runs"],
                 })
             deck_names = sorted({r[2] for r in runs})
+            schedules = []
+            for generation, cand_id, status, error, name in self.conn.execute(
+                    """SELECT h.generation, h.cand_id, h.status, h.error, c.name
+                       FROM holdout_schedules h JOIN candidates c ON c.cand_id=h.cand_id
+                       WHERE h.epoch_id=? ORDER BY h.generation DESC""", (epoch_id,)):
+                series = [r for r in by_cand.get(cand_id, {}).get("runs", [])
+                          if r["generation"] == generation]
+                total = sum(r["total"] for r in series)
+                done = sum(r["done"] for r in series)
+                failed = sum(r["failed"] for r in series)
+                wins = sum(r["wins"] for r in series)
+                losses = sum(r["losses"] for r in series)
+                draws = sum(r["draws"] for r in series)
+                valid = wins + losses + draws
+                score = (wins + 0.5 * draws) / valid if total and valid == total else None
+                train_rows = self.conn.execute(
+                    """SELECT opp_name, SUM(CASE outcome WHEN 'win' THEN 1.0
+                           WHEN 'draw' THEN 0.5 ELSE 0 END), COUNT(*)
+                       FROM games WHERE cand_id=? AND outcome IN ('win','loss','draw')
+                       GROUP BY opp_name""", (cand_id,)).fetchall()
+                training = (sum(points / n for _, points, n in train_rows) / len(train_rows)
+                            if train_rows else None)
+                schedules.append({
+                    "generation": generation, "cand_id": cand_id, "name": name,
+                    "status": status, "error": error, "done": done, "failed": failed,
+                    "invalid": done - valid, "total": total,
+                    "wins": wins, "losses": losses, "draws": draws,
+                    "training_score": training, "holdout_score": score,
+                    "gap": score - training if score is not None and training is not None else None,
+                })
         return {"epoch_id": epoch_id, "candidates": out,
-                "holdout_decks": deck_names}
+                "holdout_decks": deck_names, "automatic": schedules}
 
     # -- tournaments (single-elimination brackets over an epoch's top decks) --
 
@@ -3529,7 +3903,8 @@ class C2State:
                       "{{epoch_id, candidate}} | {{name, cards}}")
 
     def create_match(self, key_id: int | None, deck_a_ref, deck_b_ref, games,
-                     kind: str = "user", agent: str | None = None) -> dict:
+                     kind: str = "user", agent: str | None = None, *,
+                     _commit: bool = True) -> dict:
         """Queue an on-demand deck-vs-deck series (1..MAX_MATCH_GAMES games).
 
         Games land in match_games with the same lease/result vocabulary the
@@ -3579,7 +3954,8 @@ class C2State:
                      json.dumps(seat_a), json.dumps(seat_b),
                      agent, MATCH_MAX_TURNS, MATCH_TIMEOUT_SEC, now),
                 )
-            self.conn.commit()
+            if _commit:
+                self.conn.commit()
         return self.match_detail(match_id)
 
     _MATCH_COLS = ("match_id, key_id, deck_a_name, deck_a_json, deck_b_name,"

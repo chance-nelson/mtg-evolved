@@ -45,6 +45,12 @@ SPEC_BASELINE: dict = {
     "prebreed_low_water": 40,       # breed the next gen once this few units are unassigned (0: off)
     "continuous": True,             # per-candidate racing, no phase barriers (False: stage/step barriers)
     "race_margin": 0.05,            # stop racing once the CI on F is within +/- this
+    "matchup_racing": False,        # opt-in: sequential win-rate testing per opponent
+    "matchup_confidence": 0.95,
+    "matchup_advantage": 0.0,
+    "matchup_min_games": 16,        # initial balanced play/draw sample
+    "matchup_max_games": 100,       # per candidate per opponent, including both seats
+    "matchup_batch_games": 10,      # subsequent balanced play/draw increments
     "max_generations": 200,
     "hof_interval": 25,             # Hall-of-Fame injection / Nash re-prune period
     "warmup_gens": 15,              # gens 1..15: no over-generation (§2.1)
