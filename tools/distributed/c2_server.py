@@ -103,7 +103,7 @@ from urllib.parse import parse_qs
 
 import admin_api
 import purge_epochs
-from c2_core import C2Error, C2State, EpochConfig, parse_dck_text
+from c2_core import C2Error, C2State, EpochConfig, activity_hours, parse_dck_text
 
 EPOCH_CONFIG_FIELDS = {
     f for f in EpochConfig.__dataclass_fields__
@@ -280,6 +280,14 @@ class Handler(BaseHTTPRequestHandler):
 
     # -- routes -------------------------------------------------------------------
 
+    def _activity_hours(self) -> int:
+        query = parse_qs(self.path.partition("?")[2], keep_blank_values=True)
+        try:
+            hours = int(query.get("hours", ["0"])[0])
+        except ValueError:
+            raise C2Error("hours must be 0 (all time), 1, 24, 168, or 720") from None
+        return activity_hours(hours)
+
     def do_GET(self):
         path = self.path.split("?")[0].rstrip("/") or "/"
         if path == "/api/health":
@@ -337,7 +345,10 @@ class Handler(BaseHTTPRequestHandler):
                           admin=True)
             return
         if path == "/admin/api/leaderboard":
-            self._guarded(lambda: self._send(200, {"leaderboard": self.state.leaderboard()}))
+            def leaderboard():
+                hours = self._activity_hours()
+                self._send(200, {"hours": hours, "leaderboard": self.state.leaderboard(hours)})
+            self._guarded(leaderboard)
             return
         if path == "/admin/api/favorites":
             self._guarded(lambda: self._send(200, admin_api.favorites(self.state)))
@@ -471,7 +482,8 @@ class Handler(BaseHTTPRequestHandler):
             ident = path.rsplit("/", 1)[1]
             if ident.isdigit():
                 self._guarded(lambda i=int(ident):
-                              self._send(200, admin_api.epoch_detail(self.state, i)))
+                              self._send(200, admin_api.epoch_detail(
+                                  self.state, i, self._activity_hours())))
                 return
         if path.startswith("/admin/api/run/") and path.endswith("/lineage"):
             ident = path.split("/")[4]

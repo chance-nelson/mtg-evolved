@@ -11,7 +11,7 @@ import json
 import sqlite3
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from itertools import combinations
 from pathlib import Path
 
@@ -25,7 +25,7 @@ if str(TOOLS) not in sys.path:
 
 import deck_ga
 from mana_solver import ManaBaseSolver, SpellGenome, parse_mana_cost
-from c2_core import C2Error
+from c2_core import C2Error, activity_hours, activity_rate
 
 
 def _rows(conn: sqlite3.Connection, sql: str, args=()) -> list[dict]:
@@ -278,10 +278,51 @@ def _gen_pairsim(state, gen_ids: list[int]) -> dict[int, float | None]:
     return out
 
 
-def epoch_detail(state, epoch_id: int) -> dict:
+def _window_client_work_stats(state, epoch_id: int, hours: int) -> dict:
+    if not hours:
+        return _client_work_stats(state, " AND epoch_id=?", (epoch_id,))
+    cache = _cache(state).setdefault("window_workstats", {})
+    key = (epoch_id, hours)
+    now = time.time()
+    hit = cache.get(key)
+    if hit is not None and hit[0] > now:
+        return hit[1]
+    cutoff = datetime.fromtimestamp(
+        now - hours * 3600, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    work = {}
+    for row in _rows(state.conn,
+                     "SELECT client_id,row_text,metadata_json FROM work_units "
+                     "WHERE epoch_id=? AND state='done' AND completed_at>=? "
+                     "AND client_id IS NOT NULL", (epoch_id, cutoff)):
+        worker = work.setdefault(row["client_id"],
+                                 {"games": 0, "ms_sum": 0, "engines": set(), "hosts": set()})
+        worker["games"] += 1
+        try:
+            worker["ms_sum"] += int(row["row_text"].split(",")[9])
+        except (AttributeError, IndexError, TypeError, ValueError):
+            pass
+        try:
+            metadata = json.loads(row["metadata_json"] or "{}")
+            if metadata.get("engine_commit"):
+                worker["engines"].add(str(metadata["engine_commit"]))
+            if metadata.get("hostname"):
+                worker["hosts"].add(str(metadata["hostname"]))
+        except (AttributeError, TypeError, ValueError):
+            pass
+    result = {
+        client: {"games": worker["games"],
+                 "avg_game_ms": round(worker["ms_sum"] / worker["games"]),
+                 "engines": sorted(worker["engines"]), "hosts": sorted(worker["hosts"])}
+        for client, worker in work.items()}
+    cache[key] = (now + _WORKSTATS_TTL, result)
+    return result
+
+
+def epoch_detail(state, epoch_id: int, hours: int = 0) -> dict:
     """One epoch: config, per-generation progress + fitness + diversity,
     champion track, per-client work stats, problem units, run metadata,
     and the seed/pool decklists."""
+    hours = activity_hours(hours)
     with state._lock:
         row = _rows(state.conn,
                     "SELECT epoch_id, run_id, name, status, current_generation, "
@@ -344,7 +385,7 @@ def epoch_detail(state, epoch_id: int) -> dict:
                       "wins": r["wins"], "losses": r["losses"],
                       "draws": r["draws"], "games": r["games"]}
                      for r in ranked[:k_top]]
-        work = _client_work_stats(state, " AND epoch_id=?", (epoch_id,))
+        work = _window_client_work_stats(state, epoch_id, hours)
         problem = _rows(state.conn,
                         """SELECT game_id, generation, candidate, opp_name, state,
                                   client_id, attempts, error, lease_until
@@ -465,8 +506,18 @@ def epoch_detail(state, epoch_id: int) -> dict:
         "top_decks": top_decks,
         "top_decks_total": len(ranked),
         "top_decks_cutoff": top_decks[-1]["fitness"] if top_decks else None,
-        "client_stats": [{"client_id": cid, **stats}
-                         for cid, stats in sorted(work.items())],
+        "activity_hours": hours,
+        "completion": {
+            "games": sum(stats["games"] for stats in work.values()),
+            "rate_per_h": activity_rate(sum(stats["games"] for stats in work.values()),
+                                       hours, e["started_at"] or e["created_at"],
+                                       e["finished_at"]),
+        },
+        "client_stats": [
+            {"client_id": cid, **stats,
+             "rate_per_h": activity_rate(stats["games"], hours,
+                                        e["started_at"] or e["created_at"], e["finished_at"])}
+            for cid, stats in sorted(work.items(), key=lambda item: (-item[1]["games"], item[0]))],
         "problem_units": problem,
         "seed_decklists": seed_decklists,
         "pool_decklists": pool_decklists,

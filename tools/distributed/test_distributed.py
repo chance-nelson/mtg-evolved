@@ -1694,6 +1694,21 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         status, _ = self._get("/admin/api/pool_deck?epoch=x&ref=ref0")
         self.assertEqual(status, 400)
 
+    def test_activity_window_http_validation(self):
+        status, epoch = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "population": 1, "games_per_matchup": 1, "max_generations": 1})
+        self.assertEqual(status, 200)
+        paths = ("/admin/api/leaderboard", f"/admin/api/epoch/{epoch['epoch_id']}")
+        for path in paths:
+            for hours in (0, 1, 24, 168, 720):
+                status, body = self._get(f"{path}?hours={hours}")
+                self.assertEqual(status, 200, body)
+                field = "hours" if path.endswith("leaderboard") else "activity_hours"
+                self.assertEqual(body[field], hours)
+            for invalid in ("", "invalid", "2", "-1"):
+                self.assertEqual(self._get(f"{path}?hours={invalid}")[0], 400)
+
     def test_feed_series_window_aggregation(self):
         # Series endpoint: SQL-bucketed throughput over a selectable window,
         # client stats, and a parsed rolling win-rate series — including the
@@ -2681,6 +2696,101 @@ class TestAPIKeys(_ServerFixture, unittest.TestCase):
         self.assertEqual(kids, {key["key_id"]})
 
 
+class TestActivityWindows(CoreFixture):
+    def _fixture(self):
+        self.epoch_id = self.state.create_epoch(self.small_config())["epoch_id"]
+        self.alice = self.state.create_api_key("window-alice")
+        self.bob = self.state.create_api_key("window-bob")
+        self.state.heartbeat("alice-pc", 2, "engine-test", "host capacity=13")
+        now = time.time()
+        for key, client, ages in ((self.alice, "alice-pc", (7200, 8 * 86400, 31 * 86400)),
+                                  (self.bob, "bob-pc", (1800, 1200))):
+            units = self.state.assign_work(client, len(ages), key_id=key["key_id"])
+            self.assertEqual(len(units), len(ages))
+            for unit, age in zip(units, ages):
+                self.state.submit_result(
+                    unit["game_id"], client, self.fake_row(unit),
+                    {"hostname": "reported-host", "engine_commit": "result-engine",
+                     "wall_ms": 1234, "custom": {"hardware": "<custom-value>"}})
+                self.state.conn.execute(
+                    "UPDATE work_units SET completed_at=? WHERE game_id=?",
+                    (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - age)),
+                     unit["game_id"]))
+        self.state.assign_work("alice-pc", 1, key_id=self.alice["key_id"])
+        self.state.conn.commit()
+
+    def test_period_counts_and_ranking(self):
+        self._fixture()
+        for hours, alice_count in ((1, 0), (24, 1), (168, 1), (720, 2), (0, 3)):
+            rows = self.state.leaderboard(hours)
+            teams = {row["name"]: row for row in rows}
+            self.assertEqual(teams["window-alice"]["games_done"], alice_count)
+            self.assertEqual(teams["window-bob"]["games_done"], 2)
+            self.assertEqual(teams["window-alice"]["games_in_progress"], 1)
+            if hours:
+                self.assertEqual(teams["window-bob"]["rate_per_h"], round(2 / hours, 1))
+        self.assertEqual(self.state.leaderboard(1)[0]["name"], "window-bob")
+        self.assertEqual(self.state.leaderboard()[0]["name"], "window-alice")
+
+    def test_worker_registration_and_latest_metadata_are_preserved(self):
+        self._fixture()
+        team = next(row for row in self.state.leaderboard(1)
+                    if row["key_id"] == self.alice["key_id"])
+        worker = team["clients"][0]
+        self.assertEqual(worker["registration"]["info"], "host capacity=13")
+        self.assertEqual(worker["registration"]["capacity"], 2)
+        self.assertEqual(worker["registration"]["engine_commit"], "engine-test")
+        self.assertIsNotNone(worker["registration"]["last_heartbeat"])
+        self.assertEqual(worker["last_game"]["metadata"]["custom"],
+                         {"hardware": "<custom-value>"})
+        self.assertEqual(worker["last_game"]["metadata"]["wall_ms"], 1234)
+        self.assertEqual(worker["last_game"]["source"], "epoch")
+
+    def test_match_completion_and_live_assignment_are_included(self):
+        self._fixture()
+        names = [row[0] for row in self.state.conn.execute(
+            """SELECT c.name FROM candidates c JOIN generations g ON g.gen_id=c.gen_id
+               JOIN epochs e ON e.run_id=g.run_id WHERE e.epoch_id=? ORDER BY c.name LIMIT 2""",
+            (self.epoch_id,))]
+        refs = [{"epoch_id": self.epoch_id, "candidate": name} for name in names]
+        self.state.create_match(self.alice["key_id"], refs[0], refs[1], 2)
+        unit = self.state.assign_work("alice-pc", 1, key_id=self.alice["key_id"])[0]
+        self.state.submit_result(unit["game_id"], "alice-pc", self.fake_row(unit),
+                                 {"hardware": {"threads": 16}})
+        self.state.assign_work("alice-pc", 1, key_id=self.alice["key_id"])
+        team = next(row for row in self.state.leaderboard(1)
+                    if row["key_id"] == self.alice["key_id"])
+        self.assertEqual(team["games_done"], 1)
+        self.assertEqual(team["games_in_progress"], 2)
+        self.assertEqual(team["clients"][0]["last_game"]["source"], "match")
+        self.assertEqual(team["clients"][0]["last_game"]["metadata"],
+                         {"hardware": {"threads": 16}})
+
+    def test_epoch_window_is_scoped_and_expires_old_games(self):
+        import admin_api
+
+        self._fixture()
+        other = self.state.create_epoch(self.small_config())["epoch_id"]
+        row = self.state.conn.execute(
+            "SELECT row_text FROM work_units WHERE epoch_id=? AND state='done' LIMIT 1",
+            (self.epoch_id,)).fetchone()[0]
+        self.state.conn.execute(
+            """UPDATE work_units SET state='done',client_id='other-epoch-worker',
+                   completed_at=?,row_text=? WHERE work_id=(
+                   SELECT MIN(work_id) FROM work_units WHERE epoch_id=?)""",
+            (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), row, other))
+        self.state.conn.commit()
+        detail = admin_api.epoch_detail(self.state, self.epoch_id, 1)
+        self.assertEqual(detail["completion"], {"games": 2, "rate_per_h": 2.0})
+        self.assertEqual([row["client_id"] for row in detail["client_stats"]], ["bob-pc"])
+        self.assertEqual(admin_api.epoch_detail(
+            self.state, self.epoch_id)["completion"]["games"], 5)
+        with patch("admin_api.time.time", return_value=time.time() + 7200):
+            expired = admin_api.epoch_detail(self.state, self.epoch_id, 1)
+        self.assertEqual(expired["completion"]["games"], 0)
+        self.assertFalse(expired["client_stats"])
+
+
 class TestLeaderboard(CoreFixture):
     """Per-key / per-worker contribution attribution (schema v5)."""
 
@@ -2792,6 +2902,78 @@ class TestLeaderboard(CoreFixture):
 
 @unittest.skipUnless(shutil.which("node"), "Node.js is required for panel rendering tests")
 class TestLeaderboardPanel(unittest.TestCase):
+    def test_window_selection_persistence_and_worker_metadata(self):
+        html = (Path(__file__).parent / "admin.html").read_text()
+        script = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const html = fs.readFileSync(0, "utf8");
+const leaderboard = html.split("// ---------- leaderboard ----------")[1]
+                        .split("// ---------- epoch detail ----------")[0];
+const epoch = html.split("async function openEpoch(id, keepDrawer) {")[1]
+                  .split("// Live breeding and evaluation controls.")[0];
+const age = html.match(/function ageIso\(iso\) \{[\s\S]*?\n\}/)[0];
+const storage = new Map([["mtgLeaderboardWindow", "24"], ["mtgEpochWindow", "720"]]);
+const calls = [];
+const main = {innerHTML: ""};
+const worker = {
+  client_id: "worker", first_seen: "2026-12-31T00:00:00Z",
+  last_seen: new Date().toISOString(), games_done: 8, rate_per_h: 8,
+  requests: 12, games_failed: 0, registration: {info: "host capacity=13"},
+  last_game: {metadata: {custom: "<custom-value>", wall_ms: 1234}},
+};
+const fixture = [{
+  key_id: 1, name: "team", clients: [worker], games_done: 8, rate_per_h: 8,
+  requests: 12, last_seen: worker.last_seen,
+}];
+const payload = {
+  epoch_id: 7, run_id: 7, name: "epoch", status: "complete", config: {},
+  seed_decks: [], pool: [], generations: [], completion: {games: 8, rate_per_h: 1.3},
+  client_stats: [{client_id: "worker", games: 8, rate_per_h: 1.3}],
+};
+const context = vm.createContext({
+  localStorage: {getItem: k => storage.get(k), setItem: (k, v) => storage.set(k, v)},
+  $: () => main, fixture, NAV_GEN: 0, VIEW: {kind: "leaderboard"},
+  EPOCH_CACHE_ID: null, EPOCH_CACHE_JSON: null, USAGE_HTML: {}, _arch3dOn: false,
+  api: async url => { calls.push(url); return url.includes("leaderboard")
+                     ? {leaderboard: fixture} : payload; },
+  esc: v => String(v ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;")
+                           .replace(/>/g, "&gt;").replace(/"/g, "&quot;"),
+  relSec: String, fmtMs: String, renderSidebar: () => {}, syncHash: () => {},
+  breedControlsHtml: () => "", trajectorySvg: () => "", championChipsHtml: () => "",
+  topDecksHtml: () => "", patchUsageCard: () => {}, detailsKey: () => "",
+  document: {querySelectorAll: () => []}, window: {scrollY: 0, scrollTo: () => {}},
+});
+vm.runInContext(age + leaderboard + "\nasync function openEpoch(id, keepDrawer) {" + epoch, context);
+(async () => {
+  vm.runInContext("LB = fixture; LB_EXPANDED.add(1); renderLeaderboard();", context);
+  assert.match(main.innerHTML, /value="24" selected/);
+  assert.match(main.innerHTML, /host capacity=13/);
+  assert.match(main.innerHTML, /&lt;custom-value&gt;/);
+  assert.ok(!main.innerHTML.includes("<custom-value>"));
+  for (const label of ["Last hour", "Last 24h", "Last 7 days", "Last 30 days", "All time"])
+    assert.ok(main.innerHTML.includes(label));
+  await vm.runInContext("setLeaderboardWindow('1')", context);
+  assert.equal(calls.at(-1), "/admin/api/leaderboard?hours=1");
+  assert.equal(storage.get("mtgLeaderboardWindow"), "1");
+  assert.match(main.innerHTML, /value="1" selected/);
+  vm.runInContext("setWorkerMetadataOpen('1:worker', true); renderLeaderboard();", context);
+  assert.match(main.innerHTML, /data-worker="1:worker" open/);
+  await vm.runInContext("VIEW = {kind: 'epoch', id: 7}; setEpochWindow(7, '168')", context);
+  assert.equal(calls.at(-1), "/admin/api/epoch/7?hours=168");
+  assert.equal(storage.get("mtgEpochWindow"), "168");
+  assert.match(main.innerHTML, /value="168" selected/);
+  assert.match(main.innerHTML, /completion rate 1.3\/h/);
+  assert.match(main.innerHTML, /Worker stats \(this epoch\)/);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        result = subprocess.run(
+            ["node", "-e", script], input=html, text=True, capture_output=True,
+            timeout=15, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_stale_worker_filter_and_toggle(self):
         html = (Path(__file__).parent / "admin.html").read_text()
         script = r"""
@@ -2828,7 +3010,7 @@ vm.runInContext(ageSource + "\n" + source, context);
 vm.runInContext("LB = fixture; LB_EXPANDED.add(1); renderLeaderboard();", context);
 const workerCount = () => {
   const row = main.innerHTML.match(/<tr class="clickable"[^>]*>([\s\S]*?)<\/tr>/)[1];
-  return [...row.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)][5][1].trim();
+  return [...row.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)][6][1].trim();
 };
 assert.match(main.innerHTML, /recent-worker/);
 for (const name of ["boundary-worker", "old-worker", "unseen-worker", "invalid-worker"])

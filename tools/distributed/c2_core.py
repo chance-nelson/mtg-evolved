@@ -38,7 +38,7 @@ import sqlite3
 import sys
 import time
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from statistics import NormalDist
 
 # Game action streams (jsonl) are stored as files under data_dir/streams/, not
@@ -346,6 +346,31 @@ class C2Error(Exception):
         self.status = status
 
 
+ACTIVITY_HOURS = (0, 1, 24, 168, 720)
+
+
+def activity_hours(value: int = 0) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value not in ACTIVITY_HOURS:
+        raise C2Error("hours must be 0 (all time), 1, 24, 168, or 720")
+    return value
+
+
+def activity_rate(games: int, hours: int, started: str | None,
+                  finished: str | None = None) -> float | None:
+    if not games:
+        return 0.0
+    if not hours:
+        try:
+            start = datetime.fromisoformat(started)
+            end = datetime.fromisoformat(finished) if finished else datetime.now(UTC)
+            start = start.replace(tzinfo=start.tzinfo or UTC)
+            end = end.replace(tzinfo=end.tzinfo or UTC)
+            hours = max(1.0, (end - start).total_seconds()) / 3600
+        except (AttributeError, TypeError, ValueError):
+            return None
+    return round(games / hours, 1)
+
+
 def _bracket_seed_order(size: int) -> list[int]:
     """Standard single-elimination seed order: order(2)=[1,2],
     order(2n)=[s, 2n+1-s for s in order(n)] — top seeds meet late.
@@ -639,6 +664,10 @@ class C2State:
                 "ALTER TABLE work_units ADD COLUMN stage INTEGER NOT NULL DEFAULT 1")
         if "key_id" not in wu_cols:
             self.conn.execute("ALTER TABLE work_units ADD COLUMN key_id INTEGER")
+        for table in ("work_units", "match_games"):
+            self.conn.execute(
+                f"CREATE INDEX IF NOT EXISTS idx_{table}_key_client_done "
+                f"ON {table}(key_id,client_id,completed_at) WHERE state='done'")
         um_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(user_matches)")}
         if "kind" not in um_cols:
             self.conn.execute(
@@ -910,7 +939,11 @@ class C2State:
                   {column} = {column} + 1, last_seen = excluded.last_seen""",
             (key_id, client_id, now, now))
 
-    def leaderboard(self) -> list[dict]:
+    def leaderboard(self, hours: int = 0) -> list[dict]:
+        with self._lock:
+            return self._leaderboard(activity_hours(hours))
+
+    def _leaderboard(self, hours: int) -> list[dict]:
         """Per-api-key contribution stats, ranked by games done, each carrying
         the individual workers (client_ids) that ran under it with their own
         counters. Units leased without a key (shared server token) are not
@@ -924,17 +957,40 @@ class C2State:
                 "requests": row[4], "games_done": row[5], "games_failed": row[6],
                 "games_in_progress": 0,
             }
+        if hours:
+            cutoff = datetime.fromtimestamp(
+                time.time() - hours * 3600, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+            for worker in stats.values():
+                worker["games_done"] = 0
+            for table in ("work_units", "match_games"):
+                for key_id, client_id, count in self.conn.execute(
+                        f"SELECT key_id,client_id,COUNT(*) FROM {table} "
+                        "WHERE state='done' AND completed_at>=? AND key_id IS NOT NULL "
+                        "AND client_id IS NOT NULL GROUP BY key_id,client_id", (cutoff,)):
+                    pair = stats.setdefault(
+                        (key_id, client_id),
+                        {"client_id": client_id, "first_seen": None, "last_seen": None,
+                         "requests": 0, "games_done": 0, "games_failed": 0,
+                         "games_in_progress": 0})
+                    pair["games_done"] += count
         # Live queue: units currently assigned, per (key, client).
-        for key_id, client_id, n in self.conn.execute(
-                "SELECT key_id, client_id, COUNT(*) FROM work_units"
-                " WHERE state='assigned' AND key_id IS NOT NULL"
-                " GROUP BY key_id, client_id"):
-            pair = stats.setdefault(
-                (key_id, client_id),
-                {"client_id": client_id, "first_seen": None, "last_seen": None,
-                 "requests": 0, "games_done": 0, "games_failed": 0,
-                 "games_in_progress": 0})
-            pair["games_in_progress"] = n
+        for table in ("work_units", "match_games"):
+            for key_id, client_id, n in self.conn.execute(
+                    f"SELECT key_id, client_id, COUNT(*) FROM {table}"
+                    " WHERE state='assigned' AND key_id IS NOT NULL"
+                    " GROUP BY key_id, client_id"):
+                pair = stats.setdefault(
+                    (key_id, client_id),
+                    {"client_id": client_id, "first_seen": None, "last_seen": None,
+                     "requests": 0, "games_done": 0, "games_failed": 0,
+                     "games_in_progress": 0})
+                pair["games_in_progress"] += n
+        columns = ("client_id", "first_seen", "last_heartbeat", "capacity",
+                   "engine_commit", "info")
+        registrations = {
+            row[0]: dict(zip(columns, row)) for row in self.conn.execute(
+                "SELECT client_id,first_seen,last_heartbeat,capacity,engine_commit,info "
+                "FROM clients")}
         out = []
         for k in self.list_api_keys():
             workers = sorted(
@@ -943,6 +999,9 @@ class C2State:
             agg = {"games_done": 0, "games_failed": 0, "games_in_progress": 0,
                    "requests": 0, "last_seen": None}
             for w in workers:
+                w["rate_per_h"] = activity_rate(w["games_done"], hours, w["first_seen"])
+                w["registration"] = registrations.get(w["client_id"], {})
+                w["last_game"] = self._worker_last_game(k["key_id"], w["client_id"])
                 for col in ("games_done", "games_failed", "games_in_progress", "requests"):
                     agg[col] += w[col]
                 if w["last_seen"] and (agg["last_seen"] is None
@@ -950,9 +1009,27 @@ class C2State:
                     agg["last_seen"] = w["last_seen"]
             out.append({"key_id": k["key_id"], "name": k["name"],
                         "revoked": bool(k["revoked_at"]), "workers": len(workers),
+                        "rate_per_h": activity_rate(agg["games_done"], hours, k["created_at"]),
                         **agg, "clients": workers})
         out.sort(key=lambda r: (-r["games_done"], -r["requests"], r["key_id"]))
         return out
+
+    def _worker_last_game(self, key_id: int, client_id: str) -> dict | None:
+        latest = None
+        for table, source in (("work_units", "epoch"), ("match_games", "match")):
+            row = self.conn.execute(
+                f"SELECT game_id,completed_at,metadata_json FROM {table} "
+                "WHERE key_id=? AND client_id=? AND state='done' "
+                "ORDER BY completed_at DESC LIMIT 1", (key_id, client_id)).fetchone()
+            if row is None or (latest and (row[1] or "") <= (latest["completed_at"] or "")):
+                continue
+            try:
+                metadata = json.loads(row[2]) if row[2] else {}
+            except (TypeError, ValueError):
+                metadata = row[2]
+            latest = {"game_id": row[0], "source": source,
+                      "completed_at": row[1], "metadata": metadata}
+        return latest
 
     # -- PLAN.md new pipeline: helpers ----------------------------------------
 

@@ -1800,7 +1800,44 @@ async function saveRename(id) {
 function copyText(t) { if (navigator.clipboard) navigator.clipboard.writeText(t); }
 
 // ---------- leaderboard ----------
+const ACTIVITY_WINDOWS = [[1, "Last hour"], [24, "Last 24h"], [168, "Last 7 days"],
+                          [720, "Last 30 days"], [0, "All time"]];
+
+function readActivityWindow(key) {
+  try {
+    const hours = Number(localStorage.getItem(key) || 0);
+    if (ACTIVITY_WINDOWS.some(([h]) => h === hours)) return hours;
+  } catch (e) {}
+  return 0;
+}
+
+function activityWindowSelect(hours, change, id) {
+  return `<label>Time period <select id="${id}" aria-label="Time period" onchange="${change}">
+    ${ACTIVITY_WINDOWS.map(([h, label]) =>
+      `<option value="${h}"${h === hours ? " selected" : ""}>${label}</option>`).join("")}
+  </select></label>`;
+}
+
+function activityRateHtml(rate) {
+  return rate != null ? Number(rate).toFixed(1) + "/h" : "&mdash;";
+}
+
+function workerMetadataHtml(worker, keyId) {
+  const id = keyId + ":" + worker.client_id;
+  return `<details data-worker="${esc(id)}"${LB_METADATA_OPEN.has(id) ? " open" : ""}
+    ontoggle="setWorkerMetadataOpen(this.dataset.worker,this.open)">
+    <summary>Metadata</summary><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(JSON.stringify(worker, null, 2))}</pre></details>`;
+}
+
+function setWorkerMetadataOpen(id, open) {
+  if (open) LB_METADATA_OPEN.add(id);
+  else LB_METADATA_OPEN.delete(id);
+}
+
 let LB = null;
+let LB_METADATA_OPEN = new Set();
+let LB_HOURS = readActivityWindow("mtgLeaderboardWindow");
+let EPOCH_HOURS = readActivityWindow("mtgEpochWindow");
 let LB_EXPANDED = new Set();   // key ids whose worker table is open (survives refresh)
 let LB_HIDE_STALE = true;
 const LB_STALE_SEC = 30 * 60;
@@ -1814,11 +1851,30 @@ async function openLeaderboard() {
 
 async function loadLeaderboard() {
   const gen = ++NAV_GEN;
+  const hours = LB_HOURS;
   try {
-    LB = (await api("/admin/api/leaderboard")).leaderboard;
-    if (gen !== NAV_GEN) return;
+    const data = await api(`/admin/api/leaderboard?hours=${hours}`);
+    if (gen !== NAV_GEN || hours !== LB_HOURS) return;
+    LB = data.leaderboard;
     if (VIEW && VIEW.kind === "leaderboard") renderLeaderboard();
   } catch (e) { $("statusdot").innerHTML = `<span class="err">${esc(e.message)}</span>`; }
+}
+
+async function setLeaderboardWindow(value) {
+  const hours = Number(value);
+  if (!ACTIVITY_WINDOWS.some(([h]) => h === hours)) return;
+  LB_HOURS = hours;
+  try { localStorage.setItem("mtgLeaderboardWindow", String(hours)); } catch (e) {}
+  await loadLeaderboard();
+}
+
+function setEpochWindow(id, value) {
+  const hours = Number(value);
+  if (!ACTIVITY_WINDOWS.some(([h]) => h === hours)) return;
+  EPOCH_HOURS = hours;
+  try { localStorage.setItem("mtgEpochWindow", String(hours)); } catch (e) {}
+  EPOCH_CACHE_JSON = null;
+  return openEpoch(id, true);
 }
 
 function toggleKeyRow(keyId) {
@@ -1836,7 +1892,7 @@ function renderLeaderboard() {
   const rows = LB.map((k, i) => {
     const open = LB_EXPANDED.has(k.key_id);
     const workers = k.clients.filter((w) => {
-      const age = ageIso(w.last_seen);
+      const age = ageIso(w.registration?.last_heartbeat || w.last_seen);
       return !LB_HIDE_STALE || (age != null && age < LB_STALE_SEC);
     });
     const main = `
@@ -1845,6 +1901,7 @@ function renderLeaderboard() {
       <td>${open ? "&#9662;" : "&#9656;"} ${esc(k.name)}
           ${k.revoked ? '<span class="badge stopped">revoked</span>' : ""}</td>
       <td class="fit" style="color:var(--green);font-weight:bold">${k.games_done}</td>
+      <td>${activityRateHtml(k.rate_per_h)}</td>
       <td>${k.games_failed ? `<span class="loss">&#10007;${k.games_failed}</span>` : "0"}</td>
       <td>${k.games_in_progress ? `<span class="badge running">${k.games_in_progress}</span>` : "0"}</td>
       <td>${workers.length}</td>
@@ -1852,18 +1909,20 @@ function renderLeaderboard() {
       <td class="muted">${k.last_seen ? relSec(ageIso(k.last_seen)) : "never"}</td>
     </tr>`;
     const sub = open ? `
-    <tr><td colspan="8" style="background:#0d1117;padding:8px 28px">
+    <tr><td colspan="9" style="background:#0d1117;padding:8px 28px">
       ${workers.length ? `<table style="font-size:11px">
-        <tr><th>worker</th><th>games done</th><th>failed</th><th>in progress</th>
-            <th>requests</th><th>first seen</th><th>last seen</th></tr>
+        <tr><th>worker</th><th>games done</th><th>rate</th><th>failed (all time)</th><th>in progress</th>
+            <th>requests (all time)</th><th>first seen</th><th>last seen</th><th>metadata</th></tr>
         ${workers.map((w) => `
         <tr><td>${esc(w.client_id)}</td>
             <td class="fit" style="color:var(--green)">${w.games_done}</td>
+            <td>${activityRateHtml(w.rate_per_h)}</td>
             <td>${w.games_failed ? `<span class="loss">&#10007;${w.games_failed}</span>` : "0"}</td>
             <td>${w.games_in_progress || 0}</td>
             <td class="muted">${w.requests}</td>
             <td class="muted">${w.first_seen ? esc(w.first_seen.replace("T", " ").slice(5, 16)) : "—"}</td>
-            <td class="muted">${w.last_seen ? relSec(ageIso(w.last_seen)) : "—"}</td></tr>`).join("")}
+            <td class="muted">${w.last_seen ? relSec(ageIso(w.last_seen)) : "—"}</td>
+            <td>${workerMetadataHtml(w, k.key_id)}</td></tr>`).join("")}
       </table>` : `<span class="muted">${LB_HIDE_STALE && k.clients.length
           ? "No recent worker activity; stale workers are hidden."
           : "No worker activity recorded under this key yet."}</span>`}
@@ -1874,16 +1933,21 @@ function renderLeaderboard() {
     <div class="card">
       <h3>Contribution leaderboard
           <span class="muted" style="font-weight:normal">(per api key — click a row to expand its workers)</span></h3>
+      <div style="margin-bottom:8px">${activityWindowSelect(
+        LB_HOURS, "setLeaderboardWindow(this.value)", "leaderboardWindow")}</div>
       <label style="display:block;margin-bottom:8px"><input type="checkbox"
           ${LB_HIDE_STALE ? "checked" : ""} onchange="setLeaderboardHideStale(this.checked)">
           Hide stale workers <span class="muted">(inactive for 30+ min)</span></label>
       ${LB.length ? `<table>
-        <tr><th>#</th><th>api key</th><th>games done</th><th>failed</th>
-            <th>in progress</th><th>workers</th><th>requests</th><th>last seen</th></tr>
+        <tr><th>#</th><th>api key</th><th>games done</th><th>rate</th><th>failed (all time)</th>
+            <th>in progress</th><th>workers</th><th>requests (all time)</th><th>last seen</th></tr>
         ${rows}
       </table>` : `<div class="muted">No api keys yet — create one under API keys.</div>`}
       <div class="muted" style="margin-top:8px">Counters start from the key-attribution deploy;
-        games played under the shared server token are not attributed to any key.</div>
+        games played under the shared server token are not attributed to any key.
+        Games and rates use the selected period; failures and requests are lifetime totals.
+        In-progress counts are live. Registration capacity is the latest refill request;
+        the registration info field reports configured capacity.</div>
     </div>`;
 }
 
@@ -1952,7 +2016,7 @@ async function openEpoch(id, keepDrawer) {
   let savedScroll = -1, savedDetails = null, savedInner = null;
   if (!wasCurrent) $("main").innerHTML = loadingCard(`epoch #${id}`);
   try {
-    const d = await api(`/admin/api/epoch/${id}`);
+    const d = await api(`/admin/api/epoch/${id}?hours=${EPOCH_HOURS}`);
     if (gen !== NAV_GEN) return;  // a newer navigation won — don't stomp it
     const payload = JSON.stringify(d);
     if (keepDrawer && wasCurrent && EPOCH_CACHE_ID === id && EPOCH_CACHE_JSON === payload) return;
@@ -2031,14 +2095,19 @@ async function openEpoch(id, keepDrawer) {
         <h3>MESB archive <span class="muted" style="font-weight:normal">(${d.archive.size} incumbents · ${d.archive.grid_shape.join("×")} · X = mean turns → · Y = non-creature ratio ↑${archIs3d(d.archive) ? " · Z = color entropy" : ""})</span>${archIs3d(d.archive) ? ` <button id="arch3dbtn" style="float:right" onclick="toggleArch3d()" title="toggle a rotatable 3D scatter of all incumbents">${_arch3dOn ? "2D grid" : "3D view"}</button>` : ""}</h3>
         <div id="archview">${archViewHtml(d.archive)}</div>
       </div>` : ""}
-      ${(d.client_stats || []).length ? `<div class="card">
+      <div class="card">
         <h3>Worker stats (this epoch)</h3>
-        <table><tr><th>client</th><th>games</th><th>avg game</th><th>engine</th><th>hosts</th></tr>
+        ${activityWindowSelect(EPOCH_HOURS, `setEpochWindow(${d.epoch_id},this.value)`, "epochWindow")}
+        <p class="muted">${d.completion?.games ?? 0} games &middot;
+          completion rate ${activityRateHtml(d.completion?.rate_per_h)}</p>
+        ${(d.client_stats || []).length ? `<table><tr><th>client</th><th>games</th><th>rate</th><th>avg game</th><th>engine</th><th>hosts</th></tr>
         ${d.client_stats.map((c) => `<tr><td>${esc(c.client_id)}</td><td>${c.games}</td>
+          <td>${activityRateHtml(c.rate_per_h)}</td>
           <td>${fmtMs(c.avg_game_ms)}</td>
           <td class="muted">${(c.engines || []).map((e) => esc(e.slice(0, 9))).join(", ") || "?"}</td>
           <td class="muted">${(c.hosts || []).map(esc).join(", ") || "—"}</td></tr>`).join("")}
-        </table></div>` : ""}
+        </table>` : `<div class="muted">No completed games in this period.</div>`}
+      </div>
       ${(d.problem_units || []).length ? `<div class="card">
         <h3>Failed / in-flight units</h3>
         <table><tr><th>game</th><th>gen</th><th>candidate</th><th>opp</th><th>state</th><th>client</th><th>tries</th><th>error</th></tr>

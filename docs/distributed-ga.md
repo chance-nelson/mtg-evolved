@@ -156,6 +156,18 @@ What it shows:
   (drag to orbit, scroll to zoom, click a sphere to open the candidate).
   Auto-refresh preserves the selected band, the 3D camera, scroll position,
   open decklist blocks, and any open candidate drawer or full-screen view.
+- **Contribution leaderboard and epoch worker rates** — select the last hour,
+  24 hours, 7 days, 30 days, or all time. Selections survive reloads.
+  Game totals, games/hour, and worker/contributor ranking use the selected
+  period; epoch worker statistics include only that epoch. All-time rates
+  average over the recorded lifetime, rather than extrapolating the latest
+  games. Contributor failures and request counts remain explicitly labeled
+  lifetime totals, while in-progress counts are live. Period counts use
+  retained game records, including on-demand matches on the leaderboard.
+  Stale workers are hidden by default. Expand a worker's **Metadata** block
+  to see its complete registration and latest game metadata; open blocks
+  survive refreshes. The registration `capacity` is the latest refill request,
+  not configured concurrency; configured capacity appears in `info`.
 - **Lineage** — an SVG family tree per run, laid out so each child sits under
   the branch it came from: one row per generation growing top-to-bottom
   (generation labels on the left carry that generation's deck diversity),
