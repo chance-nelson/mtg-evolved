@@ -1357,15 +1357,26 @@ class MESBArchive:
         so none are lost under the new edges."""
         if not points:
             return
-        self.bounds = [
-            np.percentile(np.array([p[d] for p in points], dtype=float),
-                          np.linspace(0, 100, self.grid_shape[d] + 1)).tolist()
-            for d in range(self.n_dim)
-        ]
+        self.bounds = self._calibrated_bounds(points)
         incumbents = list(self.cells.values())
         self.cells = {}
         for inc in incumbents:
             self._place(inc)
+
+    def _calibrated_bounds(self, points: list[tuple[float, ...]]) -> list[list[float]]:
+        return [
+            np.percentile(np.array([p[d] for p in points], dtype=float),
+                          np.linspace(0, 100, self.grid_shape[d] + 1)).tolist()
+            for d in range(self.n_dim)
+        ]
+
+    def preview_recalibration(self, points: list[tuple[float, ...]]) -> MESBArchive:
+        """Project occupied cells under new boundaries without changing this archive."""
+        preview = MESBArchive(self.grid_shape)
+        preview.bounds = self._calibrated_bounds(points)
+        for inc in self.incumbents():
+            preview._place(inc)
+        return preview
 
     def locate_cell(self, *coords: float) -> tuple[int, ...] | None:
         """Grid coordinates of a descriptor under the current bounds; None

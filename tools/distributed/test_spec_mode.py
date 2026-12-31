@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from c2_core import C2Error, EpochConfig
 
-from test_distributed import CoreFixture, _ServerFixture, drain_epoch
+from test_distributed import CoreFixture, _ServerFixture, drain_epoch, fake_row
 
 # A small spec profile with the same shape as the baseline: 2-deck gauntlet
 # (the fixture pool), tiny batches, and a Hall-of-Fame event every generation
@@ -73,6 +73,205 @@ class SpecFixture(CoreFixture):
             "SELECT value FROM meta WHERE key=?",
             (f"spec_{kind}_{epoch_id}_{gen}",)).fetchone()
         return json.loads(row[0]) if row else None
+
+
+class TestArchiveReevaluation(SpecFixture):
+    def _start(self, hof_interval=99, max_generations=2):
+        self.config = self.spec_config(
+            fitness_model="downside", population=1, max_generations=max_generations,
+            spec_over={"grid": [1, 1], "num_seeds": 1, "matchup_racing": True,
+                       "matchup_min_games": 4, "matchup_max_games": 4,
+                       "matchup_batch_games": 2, "hof_interval": hof_interval})
+        self.epoch_id = self.state.create_epoch(self.config)["epoch_id"]
+
+    def _submit(self, where, win=lambda game_id: True):
+        rows = self.state.conn.execute(
+            f"""SELECT game_id,candidate,deck_a_json,deck_b_json,seed FROM work_units
+                WHERE epoch_id=? AND state='pending' AND {where} ORDER BY work_id""",
+            (self.epoch_id,)).fetchall()
+        for game_id, candidate, deck_a, deck_b, seed in rows:
+            unit = {"game_id": game_id, "seed": seed,
+                    "deck_a": json.loads(deck_a), "deck_b": json.loads(deck_b)}
+            seat = 0 if unit["deck_a"]["name"] == candidate else 1
+            self.state.submit_result(
+                game_id, "archive-test", fake_row(unit, seat if win(game_id) else 1 - seat))
+
+    def _incumbent(self):
+        return self.state._load_archive(self.epoch_id, self.config).incumbents()[0]
+
+    def test_challenger_waits_for_recheck_and_can_replace_lucky_incumbent(self):
+        self._start()
+        self._submit("generation=0")
+        incumbent = self._incumbent()
+        self._submit("generation=1 AND stage IN (1,2)",
+                     lambda game_id: int(game_id.rsplit("-", 1)[1]) != 3)
+        self.assertEqual(self._phase(self.epoch_id, 1), "archive")
+        self.assertEqual(self._incumbent()["name"], incumbent["name"])
+        self.assertEqual(self._count(
+            "SELECT COUNT(*) FROM work_units WHERE epoch_id=? AND stage=5", self.epoch_id), 8)
+
+        self.state.conn.close()
+        self.state = self.make_state()
+        self.state.tick()
+        self.assertEqual(self._count(
+            "SELECT COUNT(*) FROM work_units WHERE epoch_id=? AND stage=5", self.epoch_id), 8)
+        last = self.state.conn.execute(
+            "SELECT MAX(work_id) FROM work_units WHERE epoch_id=? AND stage=5",
+            (self.epoch_id,)).fetchone()[0]
+        self._submit(f"stage=5 AND work_id!={last}", lambda _: False)
+        self.assertEqual(self._incumbent()["name"], incumbent["name"])
+        self._submit(f"work_id={last}", lambda _: False)
+        self.assertNotEqual(self._incumbent()["name"], incumbent["name"])
+        games, fitness = self.state.conn.execute(
+            "SELECT games,fitness_F FROM candidates WHERE cand_id=?",
+            (incumbent["meta"]["cand_id"],)).fetchone()
+        self.assertEqual(games, 16)
+        self.assertEqual(self._count(
+            "SELECT COUNT(*) FROM games WHERE cand_id=?", incumbent["meta"]["cand_id"]), 16)
+        self.assertAlmostEqual(fitness, 0.5)
+        self.assertEqual(self._phase(self.epoch_id, 1), "done")
+
+    def test_hof_results_accumulate_instead_of_overwriting_history(self):
+        self._start(hof_interval=1)
+        self._submit("generation=0")
+        incumbent = self._incumbent()
+        self._submit("generation=1 AND stage IN (1,2)")
+        self._submit("stage=5")
+        self.assertEqual(self._phase(self.epoch_id, 1), "hof")
+        self._submit("stage=3", lambda _: False)
+        self._submit("stage=4")
+        refreshed = self._incumbent()
+        self.assertEqual(refreshed["name"], incumbent["name"])
+        self.assertEqual(refreshed["meta"]["games"], 20)
+        self.assertAlmostEqual(refreshed["F"], 0.8)
+        games, wins, losses = self.state.conn.execute(
+            "SELECT games,wins,losses FROM candidates WHERE cand_id=?",
+            (incumbent["meta"]["cand_id"],)).fetchone()
+        self.assertEqual((games, wins, losses), (20, 16, 4))
+        self.assertEqual(self._count(
+            "SELECT COUNT(*) FROM games WHERE cand_id=?", incumbent["meta"]["cand_id"]), 20)
+        for opponent in ("ref0", "ref1"):
+            seats = self.state.conn.execute(
+                """SELECT deck_a_json FROM work_units WHERE epoch_id=?
+                   AND stage=3 AND opp_name=?""", (self.epoch_id, opponent)).fetchall()
+            self.assertEqual(sum(json.loads(row[0])["name"] == incumbent["name"]
+                                 for row in seats), len(seats) // 2)
+
+    def test_rebinning_rechecks_newly_exposed_incumbent_only_once(self):
+        self.config = self.spec_config(
+            fitness_model="downside",
+            spec_over={"grid": [1, 2], "num_seeds": 2, "matchup_racing": True,
+                       "matchup_min_games": 4, "matchup_max_games": 4,
+                       "matchup_batch_games": 2, "hof_interval": 99})
+        self.epoch_id = self.state.create_epoch(self.config)["epoch_id"]
+        self._submit("generation=0")
+        seeds = self.state.conn.execute(
+            """SELECT c.name,c.cand_id FROM candidates c
+               JOIN generations g ON g.gen_id=c.gen_id
+               WHERE g.run_id=(SELECT run_id FROM epochs WHERE epoch_id=?) AND g.idx=0
+               ORDER BY c.name""", (self.epoch_id,)).fetchall()
+        archive = self.state._load_archive(self.epoch_id, self.config)
+        archive.bounds = [[0, 1], [0, 0.3, 1]]
+        archive.cells = {}
+        for (name, cand_id), fitness, coordinate in zip(seeds, (1.0, 0.9), (0.2, 0.4)):
+            archive.try_insert(name, fitness, 0.1, coordinate,
+                               meta={"cand_id": cand_id, "games": 8})
+        self.state._save_archive(self.epoch_id, archive)
+        prior = self.state._archive_history_stats(
+            self.epoch_id, self.config, [seeds[0][0]])[seeds[0][0]]
+        stats = {
+            "challenger-low": dict(prior, F=0.75, behavior_x=0.1, behavior_y=0.5),
+            "challenger-high": dict(prior, F=0.75, behavior_x=0.1, behavior_y=0.8),
+        }
+        self.assertTrue(self.state._prepare_archive_recheck(
+            self.epoch_id, 1, self.config, stats, {}))
+        self.assertEqual(self._meta(self.epoch_id, 1, "archive_recheck")["incumbents"],
+                         [seeds[0][0]])
+        self._submit("stage=5", lambda _: False)
+        self.assertTrue(self.state._prepare_archive_recheck(
+            self.epoch_id, 1, self.config, stats, {}))
+        self.assertEqual(self._meta(self.epoch_id, 1, "archive_recheck")["incumbents"],
+                         [name for name, _ in seeds])
+        self._submit("stage=5", lambda _: False)
+        self.assertFalse(self.state._prepare_archive_recheck(
+            self.epoch_id, 1, self.config, stats, {}))
+        self.assertEqual(self._count(
+            "SELECT COUNT(*) FROM work_units WHERE epoch_id=? AND stage=5", self.epoch_id), 16)
+        self.assertEqual(len(self.state._load_archive(
+            self.epoch_id, self.config).incumbents()), 2)
+
+    def test_history_deduplicates_seeds_and_retains_inactive_opponents(self):
+        import deck_ga
+
+        self._start(max_generations=1)
+        balanced = lambda game_id: int(game_id.rsplit("-", 1)[1]) % 2 == 0
+        self._submit("generation=0", balanced)
+        incumbent = self._incumbent()
+        names = [incumbent["name"]]
+        before = self.state._archive_history_stats(self.epoch_id, self.config, names)[names[0]]
+        opponents = self.state._archive_opponents(self.epoch_id, self.config)
+        with self.state.conn:
+            self.state._enqueue_archive_measurements(
+                self.epoch_id, 1, self.config, [incumbent], opponents, 4, 3, "recal-test")
+        self._submit("stage=3", balanced)
+        after = self.state._archive_history_stats(self.epoch_id, self.config, names)[names[0]]
+        self.assertEqual((before["games"], after["games"]), (8, 16))
+        self.assertLess(deck_ga.f_estimate(after, 0.35)[1],
+                        deck_ga.f_estimate(before, 0.35)[1])
+        with self.state.conn:
+            self.state.conn.execute(
+                """INSERT INTO work_units(game_id,epoch_id,generation,candidate,opp_name,
+                       seed,deck_a_json,deck_b_json,agent,max_turns,timeout_sec,stage,
+                       state,row_text,created_at)
+                   SELECT 'duplicate-'||game_id,epoch_id,1,candidate,opp_name,seed,
+                          deck_a_json,deck_b_json,agent,max_turns,timeout_sec,3,
+                          state,row_text,created_at FROM work_units
+                   WHERE epoch_id=? AND stage=1""", (self.epoch_id,))
+        deduplicated = self.state._archive_history_stats(
+            self.epoch_id, self.config, names)[names[0]]
+        self.assertEqual(deduplicated["games"], 16)
+        active_only = self.state._archive_history_stats(
+            self.epoch_id, self.config, names, opponents[:1])[names[0]]
+        self.assertEqual(active_only["games"], 8)
+        self.assertEqual(self.state._archive_history_stats(
+            self.epoch_id, self.config, names)[names[0]]["games"], 16)
+
+    def test_failed_recheck_does_not_replace_incumbent_or_stall_generation(self):
+        self._start()
+        self._submit("generation=0")
+        incumbent = self._incumbent()
+        self._submit("generation=1 AND stage IN (1,2)",
+                     lambda game_id: int(game_id.rsplit("-", 1)[1]) != 3)
+        failed = self.state.conn.execute(
+            "SELECT MIN(work_id) FROM work_units WHERE epoch_id=? AND stage=5",
+            (self.epoch_id,)).fetchone()[0]
+        with self.state.conn:
+            self.state.conn.execute("UPDATE work_units SET state='failed' WHERE work_id=?",
+                                    (failed,))
+        self._submit("stage=5", lambda _: False)
+        self.assertEqual(self._incumbent()["name"], incumbent["name"])
+        self.assertEqual(self._phase(self.epoch_id, 1), "done")
+
+    def test_mismatched_stored_recheck_seats_preserve_incumbent(self):
+        self._start()
+        self._submit("generation=0")
+        incumbent = self._incumbent()
+        self._submit("generation=1 AND stage IN (1,2)",
+                     lambda game_id: int(game_id.rsplit("-", 1)[1]) != 3)
+        game_id, opponent, deck_a, deck_b, seed = self.state.conn.execute(
+            """SELECT game_id,opp_name,deck_a_json,deck_b_json,seed FROM work_units
+               WHERE epoch_id=? AND stage=5 ORDER BY work_id LIMIT 1""",
+            (self.epoch_id,)).fetchone()
+        unit = {"game_id": game_id, "seed": seed,
+                "deck_a": json.loads(deck_a), "deck_b": json.loads(deck_b)}
+        seat = 0 if unit["deck_a"]["name"] == incumbent["name"] else 1
+        row = fake_row(unit, seat).replace(opponent, "wrong-opponent")
+        with self.state.conn:
+            self.state.conn.execute(
+                "UPDATE work_units SET state='done',row_text=? WHERE game_id=?", (row, game_id))
+        self._submit("stage=5", lambda _: False)
+        self.assertEqual(self._incumbent()["name"], incumbent["name"])
+        self.assertEqual(self._phase(self.epoch_id, 1), "done")
 
 
 class TestSpecGen0(SpecFixture):

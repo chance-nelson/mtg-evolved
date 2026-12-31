@@ -39,6 +39,7 @@ import sys
 import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
+from statistics import NormalDist
 
 # Game action streams (jsonl) are stored as files under data_dir/streams/, not
 # in the DB. Uploads above the cap are skipped (the result is still accepted).
@@ -114,6 +115,8 @@ CREATE TABLE IF NOT EXISTS work_units (
 );
 CREATE INDEX IF NOT EXISTS idx_wu_state ON work_units(state, work_id);
 CREATE INDEX IF NOT EXISTS idx_wu_epoch_gen ON work_units(epoch_id, generation, state);
+CREATE INDEX IF NOT EXISTS idx_wu_candidate_history
+  ON work_units(epoch_id, candidate, work_id) WHERE state='done';
 -- Partial index for the admin live feed: the newest-done query filters on
 -- exactly these predicates and orders by completed_at, so it becomes an
 -- index scan instead of a sort over ~200k rows (~2s -> ~1ms). recent_feed
@@ -1333,7 +1336,7 @@ class C2State:
                 # A finished series game may complete a tournament matchup.
                 self._advance_tournaments_for_match(tourney_match_id)
             if epoch_id is not None:
-                self._ingest_game(epoch_id, row)
+                self._ingest_game(epoch_id, row, game_id)
                 self.check_generations(epoch_id, candidate=candidate, opponent=opp_name)
         return {"accepted": True, "reason": "ok"}
 
@@ -1358,12 +1361,14 @@ class C2State:
             self._ga_db = GARunDB(self.db_path, conn=self.conn)
         return self._ga_db
 
-    def _ingest_game(self, epoch_id: int, row: str) -> None:
+    def _ingest_game(self, epoch_id: int, row: str, game_id: str) -> None:
         """Feed one finished game into the tracking tables (candidates/games)."""
         epoch = self.conn.execute(
-            "SELECT run_id, current_generation FROM epochs WHERE epoch_id=?", (epoch_id,)
+            """SELECT e.run_id,w.generation,w.candidate FROM epochs e
+               JOIN work_units w ON w.epoch_id=e.epoch_id
+               WHERE e.epoch_id=? AND w.game_id=?""", (epoch_id, game_id)
         ).fetchone()
-        run_id, generation = epoch
+        run_id, generation, candidate = epoch
         db = self._ga()  # single shared connection — see _ga()
         try:
             db.bind(run_id)
@@ -1374,7 +1379,9 @@ class C2State:
                 return  # generation not planned through the tracking db yet (should not happen)
             gen_id = gen_row[0]
             cands = dict(db.conn.execute(
-                "SELECT name, cand_id FROM candidates WHERE gen_id=?", (gen_id,)
+                """SELECT c.name,c.cand_id FROM candidates c
+                   JOIN generations g ON g.gen_id=c.gen_id
+                   WHERE g.run_id=? AND c.name=?""", (run_id, candidate)
             ).fetchall())
             config = json.loads(self.conn.execute(
                 "SELECT config_json FROM epochs WHERE epoch_id=?", (epoch_id,)
@@ -1977,7 +1984,7 @@ class C2State:
                 else:
                     self._set_funnel_phase(epoch_id, gen, "done")
                     self._finish_generation(epoch_id, gen)
-            elif phase == "stage2":
+            elif phase in ("stage2", "archive"):
                 self._set_funnel_phase(epoch_id, gen, "done")
                 self._finish_generation(epoch_id, gen)
 
@@ -2430,6 +2437,11 @@ class C2State:
                 self._spec_race_checkpoint(epoch_id, gen, config, int(phase[5:]))
             elif phase == "hof":
                 self._spec_hof_complete(epoch_id, gen, config)
+            elif phase == "archive":
+                recheck = self._spec_meta_get(epoch_id, gen, "archive_recheck")
+                if self._finish_generation(
+                        epoch_id, gen, race_targets=recheck["targets"], advance=False):
+                    self._spec_after_evaluation(epoch_id, gen, config)
 
     def _spec_gen0_complete(self, epoch_id: int, gen: int, config: EpochConfig) -> None:
         """Gen 0 settled: record fitness, fill the archive, calibrate the cell
@@ -2437,8 +2449,8 @@ class C2State:
         enq = dict(self.conn.execute(
             "SELECT candidate, COUNT(*) FROM work_units WHERE epoch_id=? AND generation=? "
             "GROUP BY candidate", (epoch_id, gen)).fetchall())
-        self._finish_generation(epoch_id, gen, race_targets=enq, advance=False)
-        self._spec_post_advance(epoch_id, gen, config)
+        if self._finish_generation(epoch_id, gen, race_targets=enq, advance=False):
+            self._spec_post_advance(epoch_id, gen, config)
 
     def _spec_breed_topup(self, epoch_id: int, gen: int, config: EpochConfig,
                           n: int, run_id: int) -> list[str]:
@@ -2813,10 +2825,14 @@ class C2State:
         enq = dict(self.conn.execute(
             "SELECT candidate, COUNT(*) FROM work_units WHERE epoch_id=? AND generation=? "
             "GROUP BY candidate", (epoch_id, gen)).fetchall())
-        self._finish_generation(
+        if not self._finish_generation(
             epoch_id, gen,
             race_targets={n: targets.get(n, c) for n, c in enq.items()},
-            advance=False)
+            advance=False):
+            return
+        self._spec_after_evaluation(epoch_id, gen, config)
+
+    def _spec_after_evaluation(self, epoch_id: int, gen: int, config: EpochConfig) -> None:
         profile = self._spec_profile(config)
         if gen > 0 and gen % int(profile["hof_interval"]) == 0:
             self._start_hof_event(epoch_id, gen, config)
@@ -2867,30 +2883,9 @@ class C2State:
         now_iso = deck_ga_db._now()
         inserted = 0
         with self._lock:
-            # Recalibration: every occupied incumbent re-measured on the new
-            # gauntlet, so archive F values stay comparable across events.
-            for i, inc in enumerate(archive.incumbents()):
-                cand_id = (inc.get("meta") or {}).get("cand_id")
-                if cand_id is None:
-                    continue
-                cards = dict(self.conn.execute(
-                    "SELECT card_name, count FROM cards WHERE cand_id=?", (cand_id,)).fetchall())
-                side = {"name": inc["name"], "cards": cards}
-                for g in range(int(profile["hof_recal_games"])):
-                    opp = opps[g % a]
-                    cand_seat0 = (g % 2 == 0)
-                    self.conn.execute(
-                        """INSERT INTO work_units(game_id, epoch_id, generation, candidate,
-                              opp_name, seed, deck_a_json, deck_b_json, agent, max_turns,
-                              timeout_sec, stage, created_at)
-                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                        (f"e{epoch_id}-g{gen}-recal-{i:03d}-{g}", epoch_id, gen,
-                         inc["name"], opp["name"], pool_seed_for(config.seed, 500 + i, g),
-                         json.dumps(side if cand_seat0 else opp),
-                         json.dumps(opp if cand_seat0 else side), config.agent,
-                         config.max_turns, config.timeout_sec, 3, now_iso),
-                    )
-                    inserted += 1
+            per_opp = max(2, 2 * ((int(profile["hof_recal_games"]) + 2 * a - 1) // (2 * a)))
+            inserted += self._enqueue_archive_measurements(
+                epoch_id, gen, config, archive.incumbents(), opps, per_opp, 3, "recal")
             # Payoff matrix: round-robin the active gauntlet, seats alternating.
             pairs = [(i, j) for i in range(a) for j in range(i + 1, a)]
             for pi, (i, j) in enumerate(pairs):
@@ -2935,64 +2930,186 @@ class C2State:
                 ent[0] += 1.0
             elif not winner:
                 ent[0] += 0.5
-        if recal:
-            run_id = self.conn.execute(
-                "SELECT run_id FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()[0]
-            archive = self._load_archive(epoch_id, config)
-            names = list(recal)
-            decks: dict[str, dict] = {}
-            for name in names:
-                row = self.conn.execute(
-                    """SELECT c.cand_id FROM candidates c JOIN generations g
-                       ON g.gen_id=c.gen_id WHERE g.run_id=? AND c.name=?
-                       ORDER BY g.idx LIMIT 1""", (run_id, name)).fetchone()
-                if row:
-                    decks[name] = dict(self.conn.execute(
-                        "SELECT card_name, count FROM cards WHERE cand_id=?",
-                        (row[0],)).fetchall())
-            stats = deck_ga.fitness_from_rows_detailed(
-                [r for rows in recal.values() for r in rows], names,
-                expected_per_candidate=0, decks=decks, card_meta=self.card_meta,
-                lambda_consistency=config.fitness_lambda,
-                size_penalty_k=config.size_penalty_k, size_penalty_target=config.size_penalty_target,
-                fitness_model=config.fitness_model)
-            for name, s in stats.items():
-                for _cell, inc in archive.cells.items():
-                    if inc["name"] != name:
-                        continue
-                    # F is re-measured on the new gauntlet; the behavioural
-                    # coordinates (and so the cell) stay as first observed.
-                    inc["F"] = s["F"]
-                    cand_id = (inc.get("meta") or {}).get("cand_id")
-                    if cand_id is not None:
-                        self.conn.execute(
-                            """UPDATE candidates SET fitness_F=?, opp_scores_json=?
-                               WHERE cand_id=?""",
-                            (s["F"], json.dumps(s["s_per_opp"]), cand_id))
-            self.conn.commit()
-            self._save_archive(epoch_id, archive)
         matrix = {(x, y): w / g for (x, y), (w, g) in payoff.items() if g}
         mgr = self._load_gauntlet(epoch_id, config)
         before = mgr.active()
         mgr.recompute_nash(matrix)
         self._save_gauntlet(epoch_id, mgr)
         after = mgr.active()
+        if recal:
+            archive = self._load_archive(epoch_id, config)
+            self._refresh_archive_history(
+                epoch_id, config, archive, [inc["name"] for inc in archive.incumbents()])
+            self._save_archive(epoch_id, archive)
         hof_meta = self._spec_meta_get(epoch_id, gen, "hof") or {}
         hof_meta["pruned"] = [n for n in before if n not in after]
         hof_meta["nash"] = {n: mgr.members[n]["nash_weight"] for n in after}
         self._spec_meta_put(epoch_id, gen, "hof", hof_meta)
         self._spec_post_advance(epoch_id, gen, config)
 
+    def _archive_opponents(self, epoch_id: int, config: EpochConfig) -> list[dict]:
+        if self._use_spec(config):
+            return self._gauntlet_opponents(config, self._load_gauntlet(epoch_id, config))
+        return [{"name": f"ref{i}", "cards": deck_ga.read_dck(Path(p), self.implemented)[1]}
+                for i, p in enumerate(config.pool)]
+
+    def _archive_history_stats(self, epoch_id: int, config: EpochConfig,
+                               names: list[str], opponents: list[dict] | None = None) -> dict:
+        """Combine independent, completed training games against the active corpus."""
+        if not names:
+            return {}
+        opponents = self._archive_opponents(epoch_id, config) if opponents is None else opponents
+        active = {opp["name"] for opp in opponents}
+        placeholders = ",".join("?" for _ in names)
+        units = self.conn.execute(
+            f"""SELECT candidate, opp_name, seed, row_text FROM work_units
+                WHERE epoch_id=? AND candidate IN ({placeholders}) AND state='done'
+                  AND stage IN (1,2,3,5) AND agent=? AND max_turns=? AND timeout_sec=?
+                ORDER BY work_id""",
+            (epoch_id, *names, config.agent, config.max_turns, config.timeout_sec)).fetchall()
+        seen = set()
+        rows = []
+        for name, opp, seed, text in units:
+            result = deck_ga_db.parse_result_row(text or "")
+            if (opp not in active or result is None or result["completed"].lower() != "true"
+                    or result["exception"] or result["winnerBot"] not in ("", name, opp)):
+                continue
+            seat0 = result["seat0Bot"] == name
+            if ((result["seat1Bot"] if seat0 else result["seat0Bot"]) != opp
+                    or (not seat0 and result["seat1Bot"] != name)):
+                continue
+            key = (name, opp, seed, seat0)
+            if key not in seen:
+                seen.add(key)
+                rows.append(text)
+        run_id = self.conn.execute(
+            "SELECT run_id FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()[0]
+        decks = {name: {} for name in names}
+        for name, card, count in self.conn.execute(
+                f"""SELECT c.name, a.card_name, a.count FROM cards a
+                    JOIN candidates c ON c.cand_id=a.cand_id
+                    JOIN generations g ON g.gen_id=c.gen_id
+                    WHERE g.run_id=? AND c.name IN ({placeholders})""", (run_id, *names)):
+            decks[name][card] = count
+        stats = deck_ga.fitness_from_rows_detailed(
+            rows, names, expected_per_candidate=0, decks=decks, card_meta=self.card_meta,
+            lambda_consistency=config.fitness_lambda, size_penalty_k=config.size_penalty_k,
+            size_penalty_target=config.size_penalty_target, fitness_model=config.fitness_model)
+        for stat in stats.values():
+            stat["incomplete"] = set(stat["s_n_per_opp"]) != active
+        return stats
+
+    def _refresh_archive_history(self, epoch_id: int, config: EpochConfig,
+                                 archive, names: list[str]) -> None:
+        stats = self._archive_history_stats(epoch_id, config, names)
+        for inc in archive.incumbents():
+            stat = stats.get(inc["name"])
+            if stat is None or stat["incomplete"] or not stat["games"]:
+                continue
+            inc["F"] = stat["F"]
+            inc["meta"]["games"] = stat["games"]
+            self.conn.execute(
+                """UPDATE candidates SET fitness=?, fitness_F=?, opp_scores_json=?,
+                       wins=?, losses=?, draws=?, games=? WHERE cand_id=?""",
+                (stat["fitness"], stat["F"], json.dumps(stat["s_per_opp"]), stat["wins"],
+                 stat["losses"], stat["draws"], stat["games"], inc["meta"].get("cand_id")))
+        self.conn.commit()
+
+    def _enqueue_archive_measurements(self, epoch_id: int, gen: int, config: EpochConfig,
+                                      incumbents: list[dict], opponents: list[dict],
+                                      count: int, stage: int, tag: str) -> int:
+        inserted = 0
+        now = deck_ga_db._now()
+        for inc in incumbents:
+            cand_id = inc["meta"].get("cand_id")
+            if cand_id is None:
+                continue
+            cards = dict(self.conn.execute(
+                "SELECT card_name, count FROM cards WHERE cand_id=?", (cand_id,)).fetchall())
+            side = json.dumps({"name": inc["name"], "cards": cards})
+            for index, opponent in enumerate(opponents):
+                opp = json.dumps(opponent)
+                for game in range(count):
+                    deck_a, deck_b = (side, opp) if game % 2 == 0 else (opp, side)
+                    self.conn.execute(
+                        """INSERT INTO work_units(game_id, epoch_id, generation, candidate,
+                               opp_name, seed, deck_a_json, deck_b_json, agent, max_turns,
+                               timeout_sec, stage, created_at)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (f"e{epoch_id}-g{gen}-{tag}-{cand_id}-{index}-{game}", epoch_id, gen,
+                         inc["name"], opponent["name"], secrets.randbits(63), deck_a, deck_b,
+                         config.agent, config.max_turns, config.timeout_sec, stage, now))
+                    inserted += 1
+        return inserted
+
+    def _prepare_archive_recheck(self, epoch_id: int, gen: int, config: EpochConfig,
+                                 stats: dict, targets: dict | None) -> bool:
+        """Re-measure each competitively challenged incumbent once before replacement."""
+        recheck = self._spec_meta_get(epoch_id, gen, "archive_recheck") or {}
+        checked = recheck.get("incumbents", [])
+        archive = self._load_archive(epoch_id, config)
+        complete = {name: stat for name, stat in stats.items()
+                    if not stat["incomplete"] and archive.coords_from(stat) is not None}
+        if not archive.cells or not complete:
+            return False
+        opponents = self._archive_opponents(epoch_id, config)
+        refreshed = self._archive_history_stats(epoch_id, config, checked, opponents)
+        for inc in archive.incumbents():
+            prior = refreshed.get(inc["name"])
+            if prior is not None and not prior["incomplete"]:
+                inc["F"] = prior["F"]
+        if gen % config.boundary_recalibrate_every == 0:
+            archive = archive.preview_recalibration(
+                [archive.coords_from(stat) for stat in complete.values()])
+        challengers = {}
+        for name, stat in complete.items():
+            cell = archive.locate_cell(*archive.coords_from(stat))
+            incumbent = archive.cells.get(cell)
+            if incumbent is None or incumbent["name"] == name or incumbent["name"] in checked:
+                continue
+            if cell not in challengers or stat["F"] > challengers[cell][1]["F"]:
+                challengers[cell] = (name, stat)
+        names = [archive.cells[cell]["name"] for cell in challengers]
+        history = self._archive_history_stats(epoch_id, config, names, opponents)
+        z = NormalDist().inv_cdf(0.975)
+        incumbents = []
+        for cell, (_, challenger) in challengers.items():
+            inc = archive.cells[cell]
+            prior = history[inc["name"]]
+            _, candidate_se = deck_ga.f_estimate(challenger, config.fitness_lambda)
+            _, incumbent_se = deck_ga.f_estimate(prior, config.fitness_lambda)
+            fitness = prior["F"] if not prior["incomplete"] else inc["F"]
+            if (prior["incomplete"]
+                    or challenger["F"] + z * candidate_se >= fitness - z * incumbent_se):
+                incumbents.append(inc)
+        if not incumbents:
+            return False
+        count = (int(self._spec_profile(config)["matchup_min_games"])
+                 if self._use_spec(config) else config.games_per_matchup)
+        count = max(2, count + count % 2)
+        with self.conn:
+            self._enqueue_archive_measurements(
+                epoch_id, gen, config, incumbents, opponents, count, 5, "archive")
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+                (f"spec_archive_recheck_{epoch_id}_{gen}",
+                 json.dumps({"targets": targets, "incumbents": checked + [i["name"] for i in incumbents]})))
+            self.conn.execute(
+                """INSERT OR REPLACE INTO generation_funnel(epoch_id,generation,phase)
+                   VALUES(?,?,'archive')""", (epoch_id, gen))
+        return True
+
     def _finish_generation(self, epoch_id: int, gen: int,
                            race_targets: dict[str, int] | None = None,
-                           advance: bool = True) -> None:
+                           advance: bool = True) -> bool:
         """Settle one generation: fitness, champion, archive, breed the next.
 
         `race_targets` (spec mode) overrides the completeness judgment: a
         candidate is incomplete when it played fewer games than its own racing
         budget (culled racers), not one shared expected count. `advance=False`
         defers the finish-or-breed epilogue to the caller (spec mode runs the
-        Hall-of-Fame event in between)."""
+        Hall-of-Fame event in between). Returns False while an archive recheck
+        is pending, otherwise True after recording the generation."""
         epoch = self.conn.execute(
             "SELECT run_id, config_json FROM epochs WHERE epoch_id=?", (epoch_id,)
         ).fetchone()
@@ -3002,7 +3119,8 @@ class C2State:
             "SELECT run_dir FROM runs WHERE run_id=?", (run_id,)).fetchone()[0])
         rows = [r[0] for r in self.conn.execute(
             """SELECT row_text FROM work_units
-               WHERE epoch_id=? AND generation=? AND state='done' AND row_text IS NOT NULL""",
+               WHERE epoch_id=? AND generation=? AND stage IN (1,2)
+                 AND state='done' AND row_text IS NOT NULL""",
             (epoch_id, gen),
         ).fetchall()]
         if race_targets is not None:
@@ -3040,6 +3158,10 @@ class C2State:
                         stats[n]["fitness"] = sum(rates) / len(rates)
         else:
             stats = deck_ga.fitness_from_rows(rows, names, expected_per_candidate=expected)
+
+        if new_pipeline and self._prepare_archive_recheck(
+                epoch_id, gen, config, stats, race_targets):
+            return False
 
         db = self._ga()
         try:
@@ -3105,11 +3227,12 @@ class C2State:
                 self.conn.commit()
 
         if not advance:
-            return
+            return True
         if gen + 1 >= config.max_generations:
             self._finish_epoch(epoch_id, run_id, "complete")
         else:
             self.advance_generation(epoch_id)
+        return True
 
     def _store_pipeline_eval(self, db, epoch_id: int, config: EpochConfig, gen_id: int,
                              gen: int, name_to_cand: dict, stats: dict) -> None:
@@ -3128,6 +3251,20 @@ class C2State:
                  json.dumps(s["s_per_opp"]), cand_id))
         db.conn.commit()
         archive = self._load_archive(epoch_id, config)
+        recheck = self._spec_meta_get(epoch_id, gen, "archive_recheck") or {}
+        blocked = set()
+        if recheck:
+            self._refresh_archive_history(epoch_id, config, archive, recheck["incumbents"])
+            for name, opponent, state, text in self.conn.execute(
+                    """SELECT candidate,opp_name,state,row_text FROM work_units
+                       WHERE epoch_id=? AND generation=? AND stage=5""", (epoch_id, gen)):
+                result = deck_ga_db.parse_result_row(text or "")
+                if (state != "done" or result is None
+                        or result["completed"].lower() != "true" or result["exception"]
+                        or result["winnerBot"] not in ("", name, opponent)
+                        or (result["seat0Bot"], result["seat1Bot"])
+                        not in ((name, opponent), (opponent, name))):
+                    blocked.add(name)
         # A candidate is archivable only if every axis this archive bins on is
         # measured (coords_from returns None when an axis is missing).
         complete = [n for n in stats if not stats[n]["incomplete"]
@@ -3144,6 +3281,11 @@ class C2State:
                 coords = archive.coords_from(stats[n])
                 cell = archive.locate_cell(*coords)
                 if cell is None:
+                    continue
+                incumbent = archive.cells.get(cell)
+                if incumbent is not None and incumbent["name"] in blocked:
+                    continue
+                if incumbent is not None and incumbent["name"] == n:
                     continue
                 archive.try_insert(n, stats[n]["F"], *coords,
                                    meta={"cand_id": name_to_cand[n], "games": stats[n]["games"]})

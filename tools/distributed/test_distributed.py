@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -2305,7 +2306,7 @@ class TestNewPipeline(CoreFixture):
         # Gen 1 was bred from the persisted archive (2 candidates).
         self.assertEqual(
             self._count("SELECT COUNT(DISTINCT candidate) FROM work_units "
-                        "WHERE epoch_id=? AND generation=1", epoch_id), 2)
+                        "WHERE epoch_id=? AND generation=1 AND stage IN (1,2)", epoch_id), 2)
         # The archive persisted incumbents and the detailed fitness fields were
         # stored, including the per-opponent scores lexicase selects on.
         self.assertGreaterEqual(
@@ -2787,6 +2788,69 @@ class TestLeaderboard(CoreFixture):
         self.assertEqual(len(lb), 1)
         self.assertTrue(lb[0]["revoked"])
         self.assertEqual(lb[0]["games_done"], 1)
+
+
+@unittest.skipUnless(shutil.which("node"), "Node.js is required for panel rendering tests")
+class TestLeaderboardPanel(unittest.TestCase):
+    def test_stale_worker_filter_and_toggle(self):
+        html = (Path(__file__).parent / "admin.html").read_text()
+        script = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const html = fs.readFileSync(0, "utf8");
+const source = html.split("// ---------- leaderboard ----------")[1]
+                   .split("// ---------- epoch detail ----------")[0];
+const ageSource = html.match(/function ageIso\(iso\) \{[\s\S]*?\n\}/)[0];
+const now = Date.parse("2026-12-31T16:00:00Z");
+const main = {innerHTML: ""};
+const workers = [
+  ["recent-worker", new Date(now - 1000).toISOString()],
+  ["boundary-worker", new Date(now - 1800000).toISOString()],
+  ["old-worker", new Date(now - 1801000).toISOString()],
+  ["unseen-worker", null],
+  ["invalid-worker", "invalid"],
+].map(([client_id, last_seen]) => ({
+  client_id, last_seen, first_seen: null, games_done: 10,
+  games_failed: 0, games_in_progress: 0, requests: 1,
+}));
+const fixture = [{
+  key_id: 1, name: "team", workers: workers.length, clients: workers,
+  games_done: 999, games_failed: 7, games_in_progress: 3,
+  requests: 101, last_seen: workers[0].last_seen,
+}];
+const original = JSON.stringify(fixture);
+const context = vm.createContext({
+  Date: class extends Date { static now() { return now; } },
+  esc: String, relSec: String, $: () => main, fixture,
+});
+vm.runInContext(ageSource + "\n" + source, context);
+vm.runInContext("LB = fixture; LB_EXPANDED.add(1); renderLeaderboard();", context);
+const workerCount = () => {
+  const row = main.innerHTML.match(/<tr class="clickable"[^>]*>([\s\S]*?)<\/tr>/)[1];
+  return [...row.matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)][5][1].trim();
+};
+assert.match(main.innerHTML, /recent-worker/);
+for (const name of ["boundary-worker", "old-worker", "unseen-worker", "invalid-worker"])
+  assert.ok(!main.innerHTML.includes(name), name + " should be hidden");
+assert.equal(workerCount(), "1");
+assert.match(main.innerHTML, /type="checkbox"\s+checked/);
+assert.match(main.innerHTML, /999/);
+assert.equal(JSON.stringify(fixture), original);
+vm.runInContext("setLeaderboardHideStale(false); renderLeaderboard();", context);
+for (const worker of workers) assert.ok(main.innerHTML.includes(worker.client_id));
+assert.equal(workerCount(), "5");
+assert.doesNotMatch(main.innerHTML, /type="checkbox"\s+checked/);
+vm.runInContext("setLeaderboardHideStale(true); LB[0].clients = LB[0].clients.slice(1); renderLeaderboard();", context);
+assert.equal(workerCount(), "0");
+assert.match(main.innerHTML, /No recent worker activity; stale workers are hidden/);
+assert.match(main.innerHTML, /999/);
+"""
+        result = subprocess.run(
+            ["node", "-e", script], input=html, text=True, capture_output=True,
+            timeout=15, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 class TestAdminCache(CoreFixture):

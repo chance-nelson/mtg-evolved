@@ -374,6 +374,32 @@ server restarts and feeds the next generation's selection pool. The admin
 panel draws it as a heatmap on the epoch page, with a band slider for the
 colour-entropy axis and an optional 3D scatter of the incumbents.
 
+Before replacing an occupied cell, a competitive challenger triggers an
+incumbent re-evaluation. Competition includes overlapping approximate 95%
+fitness intervals, so a noisy high estimate does not automatically exclude a
+better-tested challenger. Each challenged incumbent receives one balanced
+batch per active opponent, at most once per generation. Spec epochs reuse
+`matchup_min_games`; other MESB epochs use `games_per_matchup`, rounded up to
+an even count of at least two. The generation waits in the `archive` phase
+until these games settle, then compares fitness again. A failed recheck keeps
+the incumbent without indefinitely blocking the generation.
+
+Re-evaluation and Hall-of-Fame recalibration **append evidence**, rather than
+replacing the incumbent's earlier sample. Fitness and opponent scores are
+recomputed from its completed, independent training games against the current
+active corpus, with the epoch's agent and game limits. Repeated seeds in the
+same matchup and seat count only once. Results against inactive opponents
+remain stored and become usable again if those opponents return. The
+incumbent's behavioural coordinates stay fixed while its fitness and sample
+count are refreshed; its fitness can decrease.
+
+Hall-of-Fame recalibration now uses fresh seeds and balanced play/draw pairs
+against every active opponent. Its total game budget is rounded up to a full
+balanced round, with at least two games per opponent. Holdout games are not
+mixed into training history. Confidence intervals determine which incumbents
+need rechecking; replacement still uses observed fitness, not a requirement
+for statistically significant superiority over the incumbent.
+
 **ε-lexicase selection.** Each gauntlet opponent is a test case: shuffle
 opponents, keep only candidates within `lexicase_epsilon` (default 0.04)
 of the best against the current one. A deck that is merely average overall
