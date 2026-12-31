@@ -2766,6 +2766,23 @@ class TestActivityWindows(CoreFixture):
         self.assertEqual(team["clients"][0]["last_game"]["metadata"],
                          {"hardware": {"threads": 16}})
 
+    def test_request_only_cross_key_records_do_not_create_workers(self):
+        self._fixture()
+        self.state.heartbeat("bob-pc", 4, "engine-bob", "bob-host capacity=4")
+        self.state.record_key_use(self.alice["key_id"], "bob-pc")
+        self.state.record_key_use(self.bob["key_id"], "alice-pc")
+        for hours in (0, 1, 24, 168, 720):
+            teams = {row["name"]: row for row in self.state.leaderboard(hours)}
+            for name, worker in (("window-alice", "alice-pc"), ("window-bob", "bob-pc")):
+                self.assertEqual([w["client_id"] for w in teams[name]["clients"]], [worker])
+                self.assertEqual(teams[name]["workers"], 1)
+                self.assertEqual(teams[name]["requests"], 1)
+        unit = self.state.assign_work("alice-pc", 1, key_id=self.bob["key_id"])[0]
+        self.state.submit_result(unit["game_id"], "alice-pc", self.fake_row(unit))
+        bob = next(row for row in self.state.leaderboard()
+                   if row["key_id"] == self.bob["key_id"])
+        self.assertEqual({w["client_id"] for w in bob["clients"]}, {"alice-pc", "bob-pc"})
+
     def test_epoch_window_is_scoped_and_expires_old_games(self):
         import admin_api
 
@@ -2995,6 +3012,7 @@ const workers = [
 ].map(([client_id, last_seen]) => ({
   client_id, last_seen, first_seen: null, games_done: 10,
   games_failed: 0, games_in_progress: 0, requests: 1,
+  registration: {last_heartbeat: new Date(now).toISOString()},
 }));
 const fixture = [{
   key_id: 1, name: "team", workers: workers.length, clients: workers,

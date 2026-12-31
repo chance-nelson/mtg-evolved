@@ -164,7 +164,10 @@ What it shows:
   games. Contributor failures and request counts remain explicitly labeled
   lifetime totals, while in-progress counts are live. Period counts use
   retained game records, including on-demand matches on the leaderboard.
-  Stale workers are hidden by default. Expand a worker's **Metadata** block
+  Only workers with games or assigned work under a key appear in its list;
+  request-only records do not establish a worker association. Stale workers
+  are hidden by default based on activity under that key, not their global
+  heartbeat. Expand a worker's **Metadata** block
   to see its complete registration and latest game metadata; open blocks
   survive refreshes. The registration `capacity` is the latest refill request,
   not configured concurrency; configured capacity appears in `info`.

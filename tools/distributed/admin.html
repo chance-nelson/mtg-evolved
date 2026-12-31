@@ -1892,7 +1892,7 @@ function renderLeaderboard() {
   const rows = LB.map((k, i) => {
     const open = LB_EXPANDED.has(k.key_id);
     const workers = k.clients.filter((w) => {
-      const age = ageIso(w.registration?.last_heartbeat || w.last_seen);
+      const age = ageIso(w.last_seen);
       return !LB_HIDE_STALE || (age != null && age < LB_STALE_SEC);
     });
     const main = `
@@ -1937,7 +1937,7 @@ function renderLeaderboard() {
         LB_HOURS, "setLeaderboardWindow(this.value)", "leaderboardWindow")}</div>
       <label style="display:block;margin-bottom:8px"><input type="checkbox"
           ${LB_HIDE_STALE ? "checked" : ""} onchange="setLeaderboardHideStale(this.checked)">
-          Hide stale workers <span class="muted">(inactive for 30+ min)</span></label>
+          Hide stale workers <span class="muted">(inactive under this key for 30+ min)</span></label>
       ${LB.length ? `<table>
         <tr><th>#</th><th>api key</th><th>games done</th><th>rate</th><th>failed (all time)</th>
             <th>in progress</th><th>workers</th><th>requests (all time)</th><th>last seen</th></tr>

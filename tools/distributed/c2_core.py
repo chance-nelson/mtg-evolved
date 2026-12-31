@@ -949,6 +949,7 @@ class C2State:
         counters. Units leased without a key (shared server token) are not
         attributed; counters start from the v5 deploy."""
         stats: dict[tuple[int, str], dict] = {}
+        work_pairs = set()
         for row in self.conn.execute(
                 "SELECT key_id, client_id, first_seen, last_seen, requests,"
                 " games_done, games_failed FROM key_client_stats"):
@@ -957,6 +958,8 @@ class C2State:
                 "requests": row[4], "games_done": row[5], "games_failed": row[6],
                 "games_in_progress": 0,
             }
+            if row[5] or row[6]:
+                work_pairs.add((row[0], row[1]))
         if hours:
             cutoff = datetime.fromtimestamp(
                 time.time() - hours * 3600, UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -973,6 +976,7 @@ class C2State:
                          "requests": 0, "games_done": 0, "games_failed": 0,
                          "games_in_progress": 0})
                     pair["games_done"] += count
+                    work_pairs.add((key_id, client_id))
         # Live queue: units currently assigned, per (key, client).
         for table in ("work_units", "match_games"):
             for key_id, client_id, n in self.conn.execute(
@@ -985,6 +989,7 @@ class C2State:
                      "requests": 0, "games_done": 0, "games_failed": 0,
                      "games_in_progress": 0})
                 pair["games_in_progress"] += n
+                work_pairs.add((key_id, client_id))
         columns = ("client_id", "first_seen", "last_heartbeat", "capacity",
                    "engine_commit", "info")
         registrations = {
@@ -993,20 +998,24 @@ class C2State:
                 "FROM clients")}
         out = []
         for k in self.list_api_keys():
-            workers = sorted(
+            activity = sorted(
                 (s for (kid, _), s in stats.items() if kid == k["key_id"]),
                 key=lambda s: (-s["games_done"], s["client_id"]))
+            workers = []
             agg = {"games_done": 0, "games_failed": 0, "games_in_progress": 0,
                    "requests": 0, "last_seen": None}
-            for w in workers:
-                w["rate_per_h"] = activity_rate(w["games_done"], hours, w["first_seen"])
-                w["registration"] = registrations.get(w["client_id"], {})
-                w["last_game"] = self._worker_last_game(k["key_id"], w["client_id"])
+            for w in activity:
                 for col in ("games_done", "games_failed", "games_in_progress", "requests"):
                     agg[col] += w[col]
                 if w["last_seen"] and (agg["last_seen"] is None
                                        or w["last_seen"] > agg["last_seen"]):
                     agg["last_seen"] = w["last_seen"]
+                if (k["key_id"], w["client_id"]) not in work_pairs:
+                    continue
+                w["rate_per_h"] = activity_rate(w["games_done"], hours, w["first_seen"])
+                w["registration"] = registrations.get(w["client_id"], {})
+                w["last_game"] = self._worker_last_game(k["key_id"], w["client_id"])
+                workers.append(w)
             out.append({"key_id": k["key_id"], "name": k["name"],
                         "revoked": bool(k["revoked_at"]), "workers": len(workers),
                         "rate_per_h": activity_rate(agg["games_done"], hours, k["created_at"]),
