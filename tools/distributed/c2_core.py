@@ -41,6 +41,7 @@ import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, timezone
+from functools import wraps
 from statistics import NormalDist
 
 # Game action streams (jsonl) are stored as files under data_dir/streams/, not
@@ -536,6 +537,17 @@ class EpochConfig:
                 raise C2Error(f"deck file not found: {p}")
 
 
+def _locked(method):
+    """Hold the state lock for the whole call. Request threads share one sqlite
+    connection, so unlocked queries can corrupt each other's results."""
+    @wraps(method)
+    def wrapper(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+
+    return wrapper
+
+
 class C2State:
     """The server's state: queue, clients, epochs, and the GA results DB."""
 
@@ -876,15 +888,17 @@ class C2State:
                 "INSERT INTO api_keys(name, token, created_at) VALUES (?, ?, ?)",
                 (name, token, deck_ga_db._now()))
             self.conn.commit()
-        return self._api_key_dict(self.conn.execute(
-            f"SELECT {self._API_KEY_COLS} FROM api_keys WHERE token = ?",
-            (token,)).fetchone())
+            return self._api_key_dict(self.conn.execute(
+                f"SELECT {self._API_KEY_COLS} FROM api_keys WHERE token = ?",
+                (token,)).fetchone())
 
+    @_locked
     def list_api_keys(self) -> list[dict]:
         rows = self.conn.execute(
             f"SELECT {self._API_KEY_COLS} FROM api_keys ORDER BY key_id").fetchall()
         return [self._api_key_dict(r) for r in rows]
 
+    @_locked
     def authenticate_api_key(self, token: str) -> dict | None:
         """The row for a valid, unrevoked key, else None."""
         row = self.conn.execute(
@@ -892,6 +906,7 @@ class C2State:
             " WHERE token = ? AND revoked_at IS NULL", (token,)).fetchone()
         return self._api_key_dict(row) if row else None
 
+    @_locked
     def _api_key_or_404(self, key_id: int) -> dict:
         row = self.conn.execute(
             f"SELECT {self._API_KEY_COLS} FROM api_keys WHERE key_id = ?",
@@ -1947,6 +1962,7 @@ class C2State:
         self.advance_generation(epoch_id)
         return {"epoch_id": epoch_id, "run_id": run_id, "run_dir": str(run_dir)}
 
+    @_locked
     def epoch(self, epoch_id: int) -> dict | None:
         row = self.conn.execute(
             """SELECT epoch_id, run_id, name, status, current_generation, max_generations,
@@ -1967,6 +1983,7 @@ class C2State:
             "queue": counts,
         }
 
+    @_locked
     def list_epochs(self) -> list[dict]:
         rows = self.conn.execute(
             "SELECT epoch_id FROM epochs ORDER BY epoch_id"
@@ -4039,6 +4056,7 @@ class C2State:
         d["cards"] = json.loads(d.pop("cards_json"))
         return d
 
+    @_locked
     def list_decks(self) -> list[dict]:
         rows = self.conn.execute(
             """SELECT d.deck_id, d.key_id, d.name, d.cards_json, d.total_cards,
@@ -4052,6 +4070,7 @@ class C2State:
             out.append(d)
         return out
 
+    @_locked
     def epoch_deck_list(self, epoch_id: int) -> list[dict]:
         """Every candidate of an epoch (newest generation first) — the picker
         source for 'race a deck from one of our epochs'."""
@@ -4665,6 +4684,7 @@ class C2State:
                 out.append(t)
         return out
 
+    @_locked
     def _resolve_match_deck(self, ref, side: str) -> tuple[str, dict]:
         """One side of a match from any of the three reference forms:
         {"upload_id": n} | {"epoch_id": n, "candidate": name} |
@@ -4773,6 +4793,7 @@ class C2State:
             return "running"
         return "queued"
 
+    @_locked
     def list_matches(self) -> list[dict]:
         rows = self.conn.execute(
             f"""SELECT m.{self._MATCH_COLS.replace(', ', ', m.')}, k.name,
@@ -4796,6 +4817,7 @@ class C2State:
             out.append(m)
         return out
 
+    @_locked
     def match_detail(self, match_id: int) -> dict:
         row = self.conn.execute(
             f"SELECT m.{self._MATCH_COLS.replace(', ', ', m.')}, k.name"
@@ -4856,6 +4878,7 @@ class C2State:
                 self.conn.commit()
         return self.match_detail(match_id)
 
+    @_locked
     def queue_summary(self) -> dict:
         counts = dict(self.conn.execute(
             "SELECT state, COUNT(*) FROM work_units GROUP BY state").fetchall())

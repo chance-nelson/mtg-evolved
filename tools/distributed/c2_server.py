@@ -721,9 +721,10 @@ class Handler(BaseHTTPRequestHandler):
         dck = body.get("dck")
         name = str(body.get("name") or "").strip()
         if deck_id is not None:
-            row = self.state.conn.execute(
-                "SELECT name, cards_json FROM user_decks WHERE deck_id=?",
-                (deck_id,)).fetchone()
+            with self.state._lock:
+                row = self.state.conn.execute(
+                    "SELECT name, cards_json FROM user_decks WHERE deck_id=?",
+                    (deck_id,)).fetchone()
             if row is None:
                 raise C2Error(f"no such uploaded deck {deck_id}", 404)
             name, cards = row[0], json.loads(row[1])

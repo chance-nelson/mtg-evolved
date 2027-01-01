@@ -2773,6 +2773,26 @@ class TestAPIKeys(_ServerFixture, unittest.TestCase):
         self.assertEqual(status, 200)
         return body["key"]
 
+    def test_concurrent_key_authentication(self):
+        token = self.state.create_api_key("busy")["token"]
+        results = []
+
+        def authenticate():
+            for _ in range(500):
+                try:
+                    results.append(self.state.authenticate_api_key(token) is not None)
+                except Exception:
+                    results.append(False)
+
+        threads = [threading.Thread(target=authenticate) for _ in range(8)]
+        for thread in threads:
+            thread.start()
+
+        for thread in threads:
+            thread.join()
+
+        self.assertEqual(results.count(True), 4000)
+
     def test_create_requires_name_and_mints_token(self):
         status, _ = self._post("/admin/api/keys", {"name": "   "})
         self.assertEqual(status, 400)

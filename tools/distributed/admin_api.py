@@ -1265,8 +1265,9 @@ def card_types(state, names: list[str]) -> dict:
 # --- deck compare / card usage (epoch analytics) ----------------------------
 
 def _epoch_run_id(state, epoch_id: int) -> int:
-    row = state.conn.execute(
-        "SELECT run_id FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()
+    with state._lock:
+        row = state.conn.execute(
+            "SELECT run_id FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()
     if row is None:
         raise C2Error(f"no such epoch {epoch_id}", 404)
     return row[0]
