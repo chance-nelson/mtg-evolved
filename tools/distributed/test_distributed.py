@@ -1623,6 +1623,38 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
     """Admin panel endpoints against the live server: the page, token auth,
     and the full data path (overview -> epoch -> lineage -> candidate)."""
 
+    def test_recovery_explicitly_requeues_engine_failures(self):
+        status, body = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "population": 1, "games_per_matchup": 2, "max_generations": 1,
+            "elites": 1, "name": "retry-failed"})
+        self.assertEqual(status, 200)
+        epoch_id = body["epoch_id"]
+        before = self.state.conn.execute(
+            "SELECT work_id,seed,deck_a_json,deck_b_json,agent,max_turns,timeout_sec "
+            "FROM work_units WHERE epoch_id=? ORDER BY work_id LIMIT 1", (epoch_id,)).fetchone()
+        self.state.conn.execute(
+            "UPDATE work_units SET state='failed',attempts=3,retries=3,error='engine error: boom' "
+            "WHERE work_id=?", (before[0],))
+        self.state.conn.commit()
+        endpoint = f"/admin/api/epochs/{epoch_id}/recover"
+
+        status, body = self._post(endpoint)
+        self.assertEqual((status, body["requeued"]), (200, 0))
+        status, body = self._post(endpoint, {"retry_failed": "true"})
+        self.assertEqual(status, 400)
+        self.assertIn("boolean", body["error"])
+        status, body = self._post(endpoint, {"retry_failed": True})
+        self.assertEqual((status, body["requeued"]), (200, 1))
+
+        after = self.state.conn.execute(
+            "SELECT work_id,seed,deck_a_json,deck_b_json,agent,max_turns,timeout_sec "
+            "FROM work_units WHERE work_id=?", (before[0],)).fetchone()
+        self.assertEqual(after, before)
+        self.assertEqual(self.state.conn.execute(
+            "SELECT state,attempts,retries FROM work_units WHERE work_id=?",
+            (before[0],)).fetchone(), ("pending", 0, 0))
+
     def test_admin_page_served_without_token(self):
         status, body, ctype = self._get_raw("/admin")
         self.assertEqual(status, 200)

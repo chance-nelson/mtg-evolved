@@ -1397,9 +1397,10 @@ class C2State:
 
         return True
 
-    def recover_bad_games(self, epoch_id: int) -> dict:
+    def recover_bad_games(self, epoch_id: int, *, retry_failed: bool = False) -> dict:
         """Requeue the current generation's retryable games that were already
-        recorded or failed, and reopen the matchups they had stopped."""
+        recorded or failed, and reopen the matchups they had stopped.
+        Explicit failed-game retries reset attempt limits without changing inputs."""
         with self._lock:
             epoch = self.conn.execute(
                 "SELECT run_id, status, current_generation FROM epochs WHERE epoch_id=?",
@@ -1418,7 +1419,23 @@ class C2State:
                      AND state IN ('done','failed')""", (epoch_id, gen)).fetchall()
             for work_id, state, candidate, opponent, seed, text, error in units:
                 if state == "failed":
-                    if (error or "").startswith("lease expired"):
+                    failed_result = deck_ga_db.parse_result_row(text or "") if retry_failed else None
+                    if retry_failed and (not failed_result or not result_counts(failed_result)):
+                        self.conn.execute(
+                            """UPDATE work_units SET state='pending', attempts=0, retries=0,
+                                   client_id=NULL, lease_until=NULL, assigned_at=NULL,
+                                   completed_at=NULL, row_text=NULL, metadata_json=NULL,
+                                   error='requeued: operator requested failed-game retry'
+                               WHERE work_id=?""", (work_id,))
+                        requeued += 1
+                        if text:
+                            self.conn.execute(
+                                """DELETE FROM games WHERE opp_name=? AND seed=? AND cand_id IN (
+                                       SELECT c.cand_id FROM candidates c
+                                       JOIN generations g ON g.gen_id=c.gen_id
+                                       WHERE g.run_id=? AND c.name=?)""",
+                                (opponent, seed, run_id, candidate))
+                    elif (error or "").startswith("lease expired"):
                         requeued += self._retry_unit(work_id, "timeout", "lease expired")
                     continue
 
