@@ -149,6 +149,11 @@ not a proven equivalence to historical timed strength. See engine
 `docs/ai/match-series.md` for per-decision/search accounting, complete
 replay inputs and canonical hash definitions.
 
+All workers in a replay cohort must use the same compiled runtime bundle.
+Independent builds of the same source can have different fingerprints;
+incompatible results are rejected, not combined into fitness data. Engine
+REPLAY-RUNTIME-v1 supports distributing the exact tested classpath.
+
 Explicit effort in the pinned engine uses strict numeric evaluation and
 seeded flip physics. Replay requires the same compiled engine, runtime
 build, card registry and complete specification, not only the seed.
@@ -172,6 +177,21 @@ Submitting the same logical game with identical canonical output is
 idempotent, even if duration changes. Conflicting canonical output is
 rejected, never overwritten or counted twice. These are integrity checks
 over worker-reported proof, not independent re-execution or attestation.
+
+The offline smoke verifier prepares four real C2 leases in a fresh local
+database, then checks engine results, duration-only duplicates and conflicts.
+From the service checkout, set `ENGINE` to the pinned engine checkout and
+`PROOF` to a new absolute output directory:
+
+```bash
+FIXTURE="$ENGINE/ai/src/test/resources/arena/calibration-v1-creature-mirror.json"
+OPENBLAS_NUM_THREADS=1 python -m tools.distributed.replay_smoke prepare "$PROOF" --fixture "$FIXTURE"
+(cd "$ENGINE" && just match-series-batch "$PROOF/batch.json" "$PROOF/engine" 2)
+OPENBLAS_NUM_THREADS=1 python -m tools.distributed.replay_smoke verify "$PROOF" --fixture "$FIXTURE"
+```
+
+Keep the generated spec, logs and `roundtrip-proof.json`. This is protocol
+verification, not a representative throughput or AI-strength benchmark.
 
 ## Admin panel
 
