@@ -70,6 +70,8 @@ Endpoints (all JSON):
          shrink_games, explore, exploit_top, one_child_per_cell; null removes
          a key; applies from the next breeding)
   POST /admin/api/epochs/<id>/rename {name} -> {ok, name}
+  GET  /admin/api/epoch_options     -> {deck_files, defaults, breed_strategies}
+          (server token only; source for the panel's new-epoch form)
   POST /admin/api/epochs/<id>/pause|resume -> {ok, paused}  (stop or restart
          leasing a running epoch's games; leased games still finish)
   POST /admin/api/epochs/<id>/recover  -> {ok, requeued, reopened_matchups}
@@ -488,6 +490,9 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(lambda: self._handle_delete_epoch(preview=True),
                           admin=True)
             return
+        if path == "/admin/api/epoch_options":
+            self._guarded(lambda: self._send(200, admin_api.epoch_options(self.state)), admin=True)
+            return
         if path.startswith("/admin/api/epoch/"):
             ident = path.rsplit("/", 1)[1]
             if ident.isdigit():
@@ -774,7 +779,8 @@ class Handler(BaseHTTPRequestHandler):
             kwargs["pool"] = [str(p) for p in kwargs["pool"]]
         try:
             config = EpochConfig(**kwargs)
-        except TypeError as exc:
+            config.validate()
+        except (TypeError, ValueError) as exc:
             raise C2Error(f"bad epoch config: {exc}")
         result = self.state.create_epoch(config)
         self._send(200, result)
@@ -928,6 +934,9 @@ def build_server(args) -> ThreadingHTTPServer:
                        str(Path(__file__).resolve().parents[2] / "reports/land_table.json")),
         "card_db": ("C2_CARD_DB", args.card_db,
                     str(Path(__file__).resolve().parents[2] / "card_database/atomic_cards.json")),
+        "decks": ("C2_DECK_DIR", None,
+                  "/deck_database" if Path("/deck_database").is_dir()
+                  else str(Path(__file__).resolve().parents[2] / "deck_database")),
     })
     state = C2State(
         Path(args.db), Path(args.data_dir),
@@ -936,6 +945,7 @@ def build_server(args) -> ThreadingHTTPServer:
         implemented_names=_load_card_list(getattr(args, "card_list", None)),
         lease_sec=args.lease_sec, max_attempts=args.max_attempts,
     )
+    state.deck_dir = paths["decks"]
     handler = type("BoundHandler", (Handler,), {"state": state, "token": args.token})
     httpd = ThreadingHTTPServer((args.host, args.port), handler)
     httpd.c2_state = state  # tests inject stub GA machinery through this

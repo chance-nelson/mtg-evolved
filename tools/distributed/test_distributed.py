@@ -888,6 +888,43 @@ class _ServerFixture:
             return exc.code, exc.read().decode(), exc.headers.get("Content-Type", "")
 
 
+class TestNewEpoch(_ServerFixture, unittest.TestCase):
+    """The panel's new-epoch form: its options source and create failures."""
+
+    def _status_of_newest(self):
+        return self._get("/api/epochs")[1]["epochs"][-1]["status"]
+
+    def test_options_list_decks_for_the_server_token_only(self):
+        self.httpd.c2_state.deck_dir = self.tmp / "decks"
+        status, body = self._get("/admin/api/epoch_options")
+        self.assertEqual(status, 200)
+        self.assertLessEqual(set(self.seeds + self.pool), set(body["deck_files"]))
+        self.assertNotIn("seed_decks", body["defaults"])
+        self.assertIn(body["defaults"]["breed_strategy"], body["breed_strategies"])
+
+        key = self._post("/admin/api/keys", {"name": "donor"})[1]["key"]["token"]
+        self.assertEqual(self._get("/admin/api/epoch_options", token=key)[0], 403)
+        self.assertEqual(self._post("/api/epochs", {}, token=key)[0], 403)
+
+    def test_wrong_typed_setting_is_rejected(self):
+        status, body = self._post("/api/epochs", {"seed_decks": self.seeds, "pool": self.pool,
+                                                  "population": "many"})
+        self.assertEqual(status, 400)
+        self.assertIn("bad epoch config", body["error"])
+
+    def test_failed_first_generation_leaves_the_epoch_stopped(self):
+        state = self.httpd.c2_state
+
+        def boom(epoch_id):
+            raise RuntimeError("seeding failed")
+
+        state.advance_generation = boom
+        self.addCleanup(delattr, state, "advance_generation")
+        status, _ = self._post("/api/epochs", {"seed_decks": self.seeds, "pool": self.pool})
+        self.assertEqual(status, 500)
+        self.assertEqual(self._status_of_newest(), "stopped")
+
+
 class TestFairShare(unittest.TestCase):
     def share(self, others=129, since=None):
         f = FairShare(43)   # a quarter of 172 slots
@@ -3358,7 +3395,7 @@ const context = vm.createContext({
   breedControlsHtml: () => "", trajectorySvg: () => "", championChipsHtml: () => "",
   topDecksHtml: () => "", patchUsageCard: () => {}, detailsKey: () => "",
   epochState: e => e.status,
-  fileListHtml: () => "", inFlightHtml: () => "", failedHtml: () => "",
+  fileListHtml: () => "", inFlightHtml: () => "", failedHtml: () => "", IS_ADMIN: false,
   document: {querySelectorAll: () => []}, window: {scrollY: 0, scrollTo: () => {}},
 });
 vm.runInContext(age + leaderboard + "\nasync function openEpoch(id, keepDrawer) {" + epoch, context);
