@@ -35,6 +35,7 @@ services:
       C2_TICK_SEC: "10"
       C2_LEASE_SEC: ${C2_LEASE_SEC:-900}
       C2_MAX_ATTEMPTS: ${C2_MAX_ATTEMPTS:-3}
+      C2_REQUIRED_ENGINE_COMMIT: ${C2_REQUIRED_ENGINE_COMMIT:-}
     volumes:
       - c2-data:/data
       - ${VECTORS_DIR:?set VECTORS_DIR in .env}:/vectors:ro

@@ -103,6 +103,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -189,6 +190,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "c2/1.0"
     state: C2State
     token: str | None = None
+    required_engine_commit: str | None = None
     auth_key: dict | None = None   # set per-request by _authenticate when a key is used
     is_admin: bool = False         # set per-request by _authenticate
 
@@ -606,6 +608,9 @@ class Handler(BaseHTTPRequestHandler):
             raise C2Error("client_id and a positive integer capacity are required")
         if not WORKER_BUCKET.allow(str(client_id)):
             raise C2Error("client rate limit exceeded", 429)
+        if self.required_engine_commit and not _matches_engine_commit(
+                self.required_engine_commit, body.get("engine_commit")):
+            raise C2Error("engine_commit differs from the pinned queue revision", 409)
         self._note_use(client_id)
         self.state.heartbeat(client_id, capacity, body.get("engine_commit"), body.get("info"))
         key_id = self.auth_key["key_id"] if self.auth_key else None
@@ -673,9 +678,15 @@ class Handler(BaseHTTPRequestHandler):
                 rejected.append({"game_id": entry.get("game_id") if isinstance(entry, dict) else None,
                                  "reason": "entry needs game_id and row"})
                 continue
+            metadata = entry.get("metadata")
+            commit = metadata.get("engine_commit") if isinstance(metadata, dict) else None
+            if self.required_engine_commit and not _matches_engine_commit(self.required_engine_commit, commit):
+                rejected.append({"game_id": entry["game_id"],
+                                 "reason": "engine_commit differs from the pinned queue revision"})
+                continue
             try:
                 outcome = self.state.submit_result(entry["game_id"], client_id,
-                                                   entry["row"], entry.get("metadata"))
+                                                   entry["row"], metadata)
             except C2Error as exc:
                 rejected.append({"game_id": entry["game_id"], "reason": str(exc)})
                 continue
@@ -918,7 +929,19 @@ def _load_card_list(path: str | None) -> set[str] | None:
     return {line.strip() for line in Path(path).read_text().splitlines() if line.strip()}
 
 
+def _matches_engine_commit(expected: str, actual) -> bool:
+    if not isinstance(actual, str) or not re.fullmatch(r"[0-9a-fA-F]{12,64}", actual):
+        return False
+    expected, actual = expected.lower(), actual.lower()
+    return expected.startswith(actual) or actual.startswith(expected)
+
+
 def build_server(args) -> ThreadingHTTPServer:
+    required_commit = getattr(args, "required_engine_commit", None) or None
+    if required_commit is not None and (
+            not isinstance(required_commit, str) or not re.fullmatch(r"[0-9a-fA-F]{12,64}", required_commit)):
+        raise ValueError("required engine commit must be 12-64 hexadecimal characters")
+
     paths = _env_paths({
         "vectors": ("C2_VECTORS", args.vectors, str(Path(__file__).resolve().parents[2] / "vectors")),
         "engine": ("C2_ENGINE", args.engine, None),
@@ -936,7 +959,9 @@ def build_server(args) -> ThreadingHTTPServer:
         implemented_names=_load_card_list(getattr(args, "card_list", None)),
         lease_sec=args.lease_sec, max_attempts=args.max_attempts,
     )
-    handler = type("BoundHandler", (Handler,), {"state": state, "token": args.token})
+    handler = type("BoundHandler", (Handler,), {
+        "state": state, "token": args.token, "required_engine_commit": required_commit,
+    })
     httpd = ThreadingHTTPServer((args.host, args.port), handler)
     httpd.c2_state = state  # tests inject stub GA machinery through this
 
@@ -981,6 +1006,8 @@ def main() -> None:
     ap.add_argument("--tick-sec", type=float, default=float(os.environ.get("C2_TICK_SEC", "15")))
     ap.add_argument("--lease-sec", type=float, default=float(os.environ.get("C2_LEASE_SEC", "600")))
     ap.add_argument("--max-attempts", type=int, default=int(os.environ.get("C2_MAX_ATTEMPTS", "3")))
+    ap.add_argument("--required-engine-commit", default=os.environ.get("C2_REQUIRED_ENGINE_COMMIT"),
+                    help="allow work and results only from this engine revision (12-64 hex characters)")
     ap.add_argument("--vectors", default=os.environ.get("C2_VECTORS"))
     ap.add_argument("--engine", default=os.environ.get("C2_ENGINE"),
                     help="engine checkout for implemented-card validation")

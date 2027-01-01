@@ -159,6 +159,16 @@ Independent builds of the same source can have different fingerprints;
 incompatible results are rejected, not combined into fitness data. Engine
 REPLAY-RUNTIME-v1 supports distributing the exact tested classpath.
 
+For an isolated rollout, use a separate C2 and database containing only work
+for the new build. Set `C2_REQUIRED_ENGINE_COMMIT` (or
+`--required-engine-commit`) to its 12–64 digit hexadecimal revision. Work
+requests and results with a missing or different `engine_commit` are rejected;
+unset leaves existing behavior unchanged. This check uses the worker's
+reported revision, not an image attestation: run only the same pinned image
+digest or tested runtime bundle, and keep the old fleet on its own C2.
+Enabling the guard does not change or reclassify work already in the database
+or cancel existing leases.
+
 Explicit effort in the pinned engine uses strict numeric evaluation and
 seeded flip physics. Replay requires the same compiled engine, runtime
 build, card registry and complete specification, not only the seed.
