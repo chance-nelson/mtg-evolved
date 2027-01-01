@@ -76,6 +76,7 @@
   .badge.queued { color: var(--muted); }
   .badge.cancelled { color: var(--muted); }
   .badge.pending { color: var(--muted); }
+  .badge.paused { color: var(--muted); }
   .badge.done { color: var(--green); border-color: var(--green); }
   .badge.assigned { color: var(--accent); border-color: var(--accent); }
   .nmside { display: inline-block; vertical-align: top; width: 48%; margin-right: 2%; }
@@ -968,13 +969,17 @@ function markers(c) {
 // ---------- sidebar / overview ----------
 let OVERVIEW = null;
 
+function epochState(e) {
+  return e.status === "running" && e.paused ? "paused" : e.status;
+}
+
 function renderSidebar() {
   const ov = OVERVIEW;
   $("epochlist").innerHTML = ov.epochs.length ? ov.epochs.map((e) => `
     <div class="sideitem" data-epoch="${e.epoch_id}" onclick="openEpoch(${e.epoch_id})">
       #${e.epoch_id} ${esc(e.name || "(unnamed)")}
       <div class="sub">${esc(e.breed_strategy)} ·
-        <span class="badge ${e.status}">${e.status}</span>
+        <span class="badge ${epochState(e)}">${epochState(e)}</span>
         gen ${e.current_generation < 0 ? "—" : e.current_generation}/${e.max_generations - 1}
       </div>
     </div>`).join("") : `<div class="muted">no epochs</div>`;
@@ -2099,9 +2104,13 @@ async function openEpoch(id, keepDrawer) {
     $("main").innerHTML = `
       <div class="card">
         <h3>Epoch #${d.epoch_id} — ${esc(d.name || "")}
-          <span class="badge ${d.status}">${d.status}</span>
+          <span class="badge ${epochState(d)}">${epochState(d)}</span>
           ${d.status === "running"
-            ? `<button class="danger" style="float:right" onclick="stopEpoch(${d.epoch_id})" title="stop this epoch (final — it cannot be resumed)">Stop</button>`
+            ? `<button class="danger" style="float:right" onclick="stopEpoch(${d.epoch_id})" title="stop this epoch (final — it cannot be resumed)">Stop</button>
+               <button style="float:right" onclick="setEpochPaused(${d.epoch_id}, ${!d.paused})" title="${d.paused
+                 ? "hand out this epoch's games again"
+                 : "stop handing out this epoch's games; games already leased still finish"}">${d.paused ? "Resume" : "Pause"}</button>
+               <button style="float:right" onclick="recoverGames(${d.epoch_id})" title="re-queue the current generation's failed games">Recover failed games</button>`
             : `<button class="danger" style="float:right" onclick="deleteEpoch(${d.epoch_id}, '${esc(d.name || "")}')" title="delete this epoch and all of its data">Delete</button>`}
           <button style="float:right" onclick="location.hash='#holdout/${d.epoch_id}'" title="generalization eval: top decks vs non-pool decks">Generalization ▸</button>
           <button style="float:right" onclick="location.hash='#tournaments/${d.epoch_id}'" title="single-elimination tournament over the top decks">Tournament ▸</button>
@@ -2325,6 +2334,25 @@ async function stopEpoch(id) {
   try {
     await keysFetch(`/api/epochs/${id}/stop`, {});
   } catch (e) { alert("stop failed: " + e.message); }
+}
+
+async function setEpochPaused(id, paused) {
+  try {
+    await keysFetch(`/admin/api/epochs/${id}/${paused ? "pause" : "resume"}`, {});
+    EPOCH_CACHE_JSON = "";
+    await openEpoch(id, true);
+  } catch (e) { alert((paused ? "pause" : "resume") + " failed: " + e.message); }
+}
+
+async function recoverGames(id) {
+  if (!confirm(`Re-queue the failed games of epoch #${id}'s current generation?`)) return;
+
+  try {
+    const r = await keysFetch(`/admin/api/epochs/${id}/recover`, { retry_failed: true });
+    alert(`Re-queued ${r.requeued} games, reopened ${r.reopened_matchups} matchups.`);
+    EPOCH_CACHE_JSON = "";
+    await openEpoch(id, true);
+  } catch (e) { alert("recovery failed: " + e.message); }
 }
 
 async function deleteEpoch(id, name) {

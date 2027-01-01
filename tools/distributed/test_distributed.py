@@ -319,6 +319,25 @@ class TestQueue(CoreFixture):
         self.assertEqual(self.state.release_leases("client-a", ids), 2)
         self.assertEqual([r[0] for r in rows()], ["failed", "failed"])
 
+    def test_paused_epoch_is_not_leased_until_resumed(self):
+        epoch_id = self.state.create_epoch(self.small_config())["epoch_id"]
+        leased = self.state.assign_work("client-a", 1)[0]["game_id"]
+
+        self.state.set_epoch_paused(epoch_id, True)
+        self.assertTrue(self.state.epoch(epoch_id)["paused"])
+        self.assertEqual(self.state.assign_work("client-b", 4), [])
+
+        # A game handed back while paused stays queued.
+        self.assertEqual(self.state.release_leases("client-a", [leased]), 1)
+        self.assertEqual(self.state.assign_work("client-b", 4), [])
+
+        self.state.set_epoch_paused(epoch_id, False)
+        self.assertEqual(self.state.assign_work("client-b", 1)[0]["game_id"], leased)
+
+        self.state.stop_epoch(epoch_id)
+        with self.assertRaises(C2Error):
+            self.state.set_epoch_paused(epoch_id, True)
+
     def test_engine_errors_fail_after_max_attempts_without_retries(self):
         epoch_id = self.state.create_epoch(self.small_config())["epoch_id"]
         bad = self.state.assign_work("client-a", 1)[0]["game_id"]
@@ -3305,6 +3324,7 @@ const context = vm.createContext({
   relSec: String, fmtMs: String, renderSidebar: () => {}, syncHash: () => {},
   breedControlsHtml: () => "", trajectorySvg: () => "", championChipsHtml: () => "",
   topDecksHtml: () => "", patchUsageCard: () => {}, detailsKey: () => "",
+  epochState: e => e.status,
   document: {querySelectorAll: () => []}, window: {scrollY: 0, scrollTo: () => {}},
 });
 vm.runInContext(age + leaderboard + "\nasync function openEpoch(id, keepDrawer) {" + epoch, context);

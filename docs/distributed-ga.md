@@ -106,6 +106,7 @@ api-key management endpoints and epoch mutations reject keys with 403.
 | `POST /api/epochs` | epoch config fields (see `EpochConfig`) | `{epoch_id, run_id, run_dir}` |
 | `GET /api/epochs`, `GET /api/epochs/<id>` | — | status + queue counts per generation |
 | `POST /api/epochs/<id>/stop` | — | `{ok, status}` — pending units dropped, in-flight still accepted |
+| `POST /admin/api/epochs/<id>/pause`, `.../resume` | — | `{ok, paused}` — a paused epoch's games are not leased; leased games still finish (server token only) |
 | `POST /admin/api/epochs/<id>/recover` | — | `{ok, requeued, reopened_matchups}` — applies the game retry rules to results already recorded in the current generation (server token only) |
 | `GET /api/health` | — | queue summary + live client count (credential required) |
 

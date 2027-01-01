@@ -190,7 +190,7 @@ def overview(state) -> dict:
     with state._lock:
         epochs = _rows(state.conn,
                        "SELECT epoch_id, run_id, name, status, current_generation, "
-                       "max_generations, config_json, created_at, started_at, finished_at "
+                       "max_generations, config_json, created_at, started_at, finished_at, paused "
                        "FROM epochs ORDER BY epoch_id")
         clients = _rows(state.conn,
                         "SELECT client_id, capacity, engine_commit, first_seen, "
@@ -208,6 +208,7 @@ def overview(state) -> dict:
         done = u.get("done", 0)
         out_epochs.append({
             **e,
+            "paused": bool(e["paused"]),
             "breed_strategy": cfg.get("breed_strategy") or "elites-plus-crossover",
             "agent": cfg.get("agent", "?"),
             "games_per_matchup": cfg.get("games_per_matchup"),
@@ -327,7 +328,7 @@ def epoch_detail(state, epoch_id: int, hours: int = 0) -> dict:
         row = _rows(state.conn,
                     "SELECT epoch_id, run_id, name, status, current_generation, "
                     "max_generations, config_json, seed_decks_json, pool_json, "
-                    "created_at, started_at, finished_at FROM epochs WHERE epoch_id=?",
+                    "created_at, started_at, finished_at, paused FROM epochs WHERE epoch_id=?",
                     (epoch_id,))
         if not row:
             raise C2Error(f"no such epoch {epoch_id}", 404)
@@ -494,6 +495,7 @@ def epoch_detail(state, epoch_id: int, hours: int = 0) -> dict:
         "status": e["status"], "current_generation": e["current_generation"],
         "max_generations": e["max_generations"], "created_at": e["created_at"],
         "started_at": e["started_at"], "finished_at": e["finished_at"],
+        "paused": bool(e["paused"]),
         "config": cfg,
         "seed_decks": seed_files,
         "pool": pool_files,

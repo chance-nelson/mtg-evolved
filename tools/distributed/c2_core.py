@@ -92,7 +92,8 @@ CREATE TABLE IF NOT EXISTS epochs (
   max_generations    INTEGER NOT NULL,
   created_at         TEXT NOT NULL,
   started_at         TEXT,
-  finished_at        TEXT
+  finished_at        TEXT,
+  paused             INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS work_units (
@@ -710,6 +711,10 @@ class C2State:
         v8 (replay): nullable effort/version on units and series, an enqueue
         stamp for epoch units, and immutable build/card/profile cohort provenance.
         """
+        epoch_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(epochs)")}
+        if "paused" not in epoch_cols:
+            self.conn.execute("ALTER TABLE epochs ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
+
         wu_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(work_units)")}
         if "stage" not in wu_cols:
             self.conn.execute(
@@ -1543,7 +1548,9 @@ class C2State:
                           deck_a_json, deck_b_json, agent, max_turns, timeout_sec,
                           effort, effort_version
                    FROM work_units WHERE state='pending'
-                     AND {eligible} ORDER BY work_id LIMIT ?""",
+                     AND {eligible}
+                     AND epoch_id NOT IN (SELECT epoch_id FROM epochs WHERE paused=1)
+                   ORDER BY work_id LIMIT ?""",
                 (capacity - len(mrows),) if replay_version is None
                 else (replay_version, capacity - len(mrows)),
             ).fetchall()
@@ -1943,7 +1950,7 @@ class C2State:
     def epoch(self, epoch_id: int) -> dict | None:
         row = self.conn.execute(
             """SELECT epoch_id, run_id, name, status, current_generation, max_generations,
-                      created_at, finished_at FROM epochs WHERE epoch_id=?""",
+                      created_at, finished_at, paused FROM epochs WHERE epoch_id=?""",
             (epoch_id,),
         ).fetchone()
         if row is None:
@@ -1956,6 +1963,7 @@ class C2State:
             "epoch_id": row[0], "run_id": row[1], "name": row[2], "status": row[3],
             "current_generation": row[4], "max_generations": row[5],
             "created_at": row[6], "finished_at": row[7],
+            "paused": bool(row[8]),
             "queue": counts,
         }
 
@@ -2050,6 +2058,24 @@ class C2State:
                     (epoch_id, epoch_id, spec_vals["matchup_min_games"]))
             self.conn.commit()
         return {"ok": True, "breed_params": merged, "spec": cfg.get("spec")}
+
+    def set_epoch_paused(self, epoch_id: int, paused: bool) -> dict:
+        """Hold back, or hand out again, a running epoch's games. Games already
+        leased finish and are recorded."""
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT status FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()
+            if row is None:
+                raise C2Error(f"no epoch {epoch_id}", 404)
+
+            if row[0] != "running":
+                raise C2Error(f"epoch {epoch_id} is {row[0]}, not running", 409)
+
+            self.conn.execute(
+                "UPDATE epochs SET paused=? WHERE epoch_id=?", (int(paused), epoch_id))
+            self.conn.commit()
+
+        return {"ok": True, "paused": paused}
 
     def stop_epoch(self, epoch_id: int) -> dict:
         with self._lock:

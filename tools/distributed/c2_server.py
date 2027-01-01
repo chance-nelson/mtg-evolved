@@ -69,6 +69,8 @@ Endpoints (all JSON):
          knobs into a running epoch: epsilon, epsilon_floor, shrink,
          shrink_games, explore, exploit_top, one_child_per_cell; null removes
          a key; applies from the next breeding)
+  POST /admin/api/epochs/<id>/pause|resume -> {ok, paused}  (stop or restart
+         leasing a running epoch's games; leased games still finish)
   POST /admin/api/epochs/<id>/recover  -> {ok, requeued, reopened_matchups}
          (requeue the current generation's timed-out, looping and lease-expired
          games, and reopen the matchups they stopped; optional
@@ -564,6 +566,9 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(self._handle_delete_epoch, admin=True)
         elif path.startswith("/admin/api/epochs/") and path.endswith("/recover"):
             self._guarded(self._handle_recover_games, admin=True)
+        elif path.startswith("/admin/api/epochs/") and path.endswith(("/pause", "/resume")):
+            paused = path.endswith("/pause")
+            self._guarded(lambda: self._handle_pause_epoch(paused), admin=True)
         elif path == "/admin/api/keys":
             self._guarded(self._handle_create_key, admin=True)
         elif path.startswith("/admin/api/keys/") and path.rsplit("/", 1)[1] in (
@@ -794,6 +799,14 @@ class Handler(BaseHTTPRequestHandler):
             raise C2Error("retry_failed must be a boolean")
 
         self._send(200, self.state.recover_bad_games(epoch_id, retry_failed=retry_failed))
+
+    def _handle_pause_epoch(self, paused: bool):
+        try:
+            epoch_id = int(self.path.split("?")[0].split("/")[4])
+        except (ValueError, IndexError):
+            raise C2Error("bad epoch id", 404)
+
+        self._send(200, self.state.set_epoch_paused(epoch_id, paused))
 
     def _handle_delete_epoch(self, preview: bool = False):
         """Delete one epoch and everything it owns; preview=True only counts.
