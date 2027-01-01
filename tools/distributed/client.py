@@ -30,6 +30,15 @@ polls again when the whole batch is finished. Each poll cycle:
    back). Units whose rows are missing (crash, timeout kill) are simply not
    submitted — their leases expire server-side and the work is redone.
 
+In both modes, stopping the client (SIGTERM, as `docker stop` sends, or Ctrl-C)
+hands unfinished games back with POST /api/release, which requeues them at once
+without counting the attempt. A server without that endpoint lets the leases
+expire instead.
+
+Games the engine raises an error on are reported with POST /api/fail, so they
+are not mistaken for a worker dropping out. A server without that endpoint
+again lets the leases expire.
+
 `--dry-run` swaps the engine for a deterministic fake: useful for testing the
 client/server loop and the Docker wiring without the engine, and for CI.
 
@@ -539,6 +548,11 @@ class GameClient:
         games = self._lease(self.capacity)
         if not games:
             return 0
+
+        if self._shutdown.is_set():
+            self._release([g["game_id"] for g in games])
+            return 0
+
         batch_dir = self._new_run_dir()
         self.log(f"leased {len(games)} games -> {batch_dir.name} "
                  f"(lease {self.lease_sec:.0f}s)")
@@ -555,7 +569,7 @@ class GameClient:
             if self.dry_run:
                 rows = self._dry_run_rows(games)
             else:
-                rows = self._run_engine(spec, batch_dir)
+                rows = self._run_engine(spec, batch_dir, games)
         finally:
             self._keeper_stop.set()
             keeper.join(timeout=5)
@@ -587,6 +601,32 @@ class GameClient:
         # batch mid-flight (seen with C2_LEASE_SEC=120 in the docker smoke).
         self.lease_sec = work.get("lease_sec", self.lease_sec)
         return work.get("games", [])
+
+    def _release(self, game_ids: list[str]) -> None:
+        """Hand back games we will not finish. Best effort: whatever the server does
+        not take back is requeued when its lease expires."""
+        if not game_ids:
+            return
+
+        try:
+            # Short: `docker stop` kills us after 10s by default.
+            resp = self._request("/api/release", {"client_id": self.client_id,
+                                                  "game_ids": game_ids}, timeout=5.0)
+        except ClientError as exc:
+            self.log(f"could not release {len(game_ids)} games, "
+                     f"leaving their leases to expire: {exc}")
+            return
+
+        self.log(f"released {resp.get('released', 0)}/{len(game_ids)} unfinished games")
+
+    def _report_errors(self, failures: list[dict]) -> None:
+        """Tell the server which games raised. Best effort, like `_release`."""
+        try:
+            self._request("/api/fail", {"client_id": self.client_id,
+                                        "failures": failures}, timeout=5.0)
+        except ClientError as exc:
+            self.log(f"could not report {len(failures)} failed games, "
+                     f"leaving their leases to expire: {exc}")
 
     def _new_run_dir(self) -> Path:
         self.batch_count += 1
@@ -642,12 +682,29 @@ class GameClient:
             env.setdefault("GRADLE_OPTS", "-Xmx3g")
         return env
 
-    def _run_engine(self, spec_path: Path, batch_dir: Path) -> list[str]:
+    def _run_engine(self, spec_path: Path, batch_dir: Path,
+                    games: list[dict]) -> list[str]:
         out_dir = batch_dir / "out"
-        proc = subprocess.run(self._engine_cmd(spec_path, out_dir), cwd=self.engine_dir,
-                              env=self._engine_env(), capture_output=True, text=True)
-        (batch_dir / "engine.log").write_text(proc.stdout + "\n=== stderr ===\n" + proc.stderr)
-        if proc.returncode != 0:
+
+        with open(batch_dir / "engine.log", "w") as log:
+            proc = subprocess.Popen(self._engine_cmd(spec_path, out_dir), cwd=self.engine_dir,
+                                    env=self._engine_env(), stdout=log,
+                                    stderr=subprocess.STDOUT)
+
+            while proc.poll() is None and not self._shutdown.is_set():
+                self._shutdown.wait(0.25)
+
+        if self._shutdown.is_set():
+            finished = self._match_rows(games, self._read_results(out_dir))
+            self._release([g["game_id"] for g in games if g["game_id"] not in finished])
+            proc.terminate()
+
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        elif proc.returncode != 0:
             # A watchdog halt (exit 3) or a compile failure: rows written before the
             # kill are still in results.csv and will be submitted; the rest requeue.
             self.log(f"engine exited {proc.returncode} — salvaging completed rows "
@@ -689,24 +746,28 @@ class GameClient:
 
     def _submit(self, games: list[dict], rows: list[str], wall_ms: int,
                 games_dir: Path | None = None) -> int:
-        """Map result rows back to game ids by (sorted bot names, seed) and submit."""
+        """Map result rows back to game ids and submit."""
+        results = [self._result(game_id, row, wall_ms)
+                   for game_id, row in self._match_rows(games, rows).items()]
+        return self._post_results(results, games_dir)
+
+    @staticmethod
+    def _match_rows(games: list[dict], rows: list[str]) -> dict[str, str]:
+        """Game id -> result row, matched by (sorted bot names, seed)."""
         by_key = {
             (tuple(sorted([g["deck_a"]["name"], g["deck_b"]["name"]])), g["seed"]): g["game_id"]
             for g in games
         }
-        results = []
-        seen = set()
+        matched = {}
         for row in rows:
             fields = next(csv.reader(io.StringIO(row)))
             if len(fields) < 17:
                 continue
             key = (tuple(sorted([fields[2], fields[3]])), int(fields[4]))
             game_id = by_key.get(key)
-            if game_id is None or game_id in seen:
-                continue
-            seen.add(game_id)
-            results.append(self._result(game_id, row, wall_ms))
-        return self._post_results(results, games_dir)
+            if game_id is not None:
+                matched.setdefault(game_id, row)
+        return matched
 
     def _result(self, game_id: str, row: str, wall_ms: int) -> dict:
         return {
@@ -782,7 +843,7 @@ class GameClient:
                 self.log(f"cycle failed: {exc}")
                 n = 0
             cycles += 1
-            if max_cycles and cycles >= max_cycles:
+            if self._shutdown.is_set() or (max_cycles and cycles >= max_cycles):
                 break
             if n == 0:
                 idle += 1
@@ -863,13 +924,25 @@ class PoolRunner:
             keeper.join(timeout=5)
 
     def _shut_down(self, server: ThreadPoolExecutor) -> None:
-        """Hand in what is finished; the rest is left to its leases, as after a crash."""
+        """Hand in what is finished. When stopped on purpose, release the rest; after
+        an error it is left to its leases, so that attempts still count."""
+        abandoned = False
         try:
             self._collect()
+            abandoned = bool(self.running)
+
+            # First, as a slow delivery must not use up the time we have to stop.
+            if self.c._shutdown.is_set():
+                self._release_unfinished()
+
             if self.exchange is not None:
                 wait([self.exchange], timeout=5)
                 if self.exchange.done():
                     self._finish_exchange()
+
+                    if self.c._shutdown.is_set():
+                        self._release_unfinished()
+
             deadline = time.monotonic() + 8
             # A struggling server is left alone: the results are on disk for next time.
             while (self.results and self.exchange is None and not self.pacer.failures
@@ -885,8 +958,14 @@ class PoolRunner:
         finally:
             server.shutdown(wait=False, cancel_futures=True)
             if self.session is not None:
-                self.session.close(timeout=0 if self.running else 60)
+                self.session.close(timeout=0 if abandoned else 60)
                 self.session = None
+
+    def _release_unfinished(self) -> None:
+        ids = [*(g["game_id"] for g in self.queue), *self.running]
+        self.queue.clear()
+        self.running.clear()
+        self.c._release(ids)
 
     # -- engine ------------------------------------------------------------------
 
@@ -901,6 +980,7 @@ class PoolRunner:
         slot_sec = busy * elapsed if self.session_games else 0.0
         finished = 0
         watchdog_interrupted = False
+        errors = []
         for item in self.session.finished():
             game_id = item["gameId"]
             fed_at = self.running.pop(game_id, None)
@@ -933,8 +1013,10 @@ class PoolRunner:
                         self.c.log(f"retrying {game_id} with its unchanged seed and effort")
                     else:
                         self._forget(game_id)
+                        errors.append({"game_id": game_id, "error": error})
                 else:
                     self._forget(game_id)
+                    errors.append({"game_id": game_id, "error": error})
 
                 if not deterministic:
                     finished += 1
@@ -946,6 +1028,9 @@ class PoolRunner:
             code = self.session.exit_code()
             code = 3 if code is None else code
 
+        # Not to a struggling server: the lease expiring covers a lost report.
+        if errors and not self.pacer.failures:
+            self.c._report_errors(errors)
         if slot_sec or finished:
             self.policy.observe(slot_sec, finished, elapsed)
         if self.running:
@@ -1075,6 +1160,11 @@ class PoolRunner:
                 allowed = self._fair_amount(want, busy, queued) if self.fair else want
                 out["restricted"] = allowed is not None and allowed < want
                 out["games"] = c._lease(allowed) if allowed else []
+
+                # Stopped while asking: the runner may no longer be waiting for us.
+                if out["games"] and c._shutdown.is_set():
+                    c._release([g["game_id"] for g in out["games"]])
+                    out["games"] = []
         except ClientError as exc:
             out["error"] = exc
         out["sec"] = time.monotonic() - started
@@ -1241,9 +1331,14 @@ def main() -> None:
         engine_idle_sec=args.engine_idle_sec, engine_max_age_sec=args.engine_max_age_sec,
         dry_run_game_sec=args.dry_run_game_sec, fair_share=not args.no_fair_share,
     )
-    # `docker stop`: hand in finished games instead of ignoring the signal (we are PID 1).
-    if client._use_pool():
-        signal.signal(signal.SIGTERM, lambda *_: client._shutdown.set())
+    # `docker stop`: release and hand in games instead of ignoring the signal (we are PID 1).
+    def stop(*_):
+        client._shutdown.set()
+        # A second Ctrl-C does not wait for the cleanup.
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
     try:
         client.run_forever(max_cycles=args.max_cycles)
     except KeyboardInterrupt:

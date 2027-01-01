@@ -23,6 +23,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import argentum_coverage
 import deck_ga
 from deck_ga import fitness_from_rows, norm_name, resolve_to_engine
 
@@ -486,6 +487,19 @@ class VariableDeckSizeTest(unittest.TestCase):
         self.assertEqual(d.total(), 61)
         m.shrink(d)
         self.assertEqual(d.total(), 60)
+
+
+class ImplementedNamesTest(unittest.TestCase):
+    def test_attractions_are_not_playable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cards = Path(tmp) / "mtg-sets"
+            cards.mkdir()
+            (cards / "Ride.kt").write_text(
+                'card("Ferris Wheel") {\n    typeLine = "Artifact — Attraction"\n}\n')
+            (cards / "Bear.kt").write_text(
+                'card("Bear") {\n    typeLine = "Creature — Bear"\n}\n')
+
+            self.assertEqual(argentum_coverage.implemented_names(tmp), {"Bear"})
 
 
 if __name__ == "__main__":

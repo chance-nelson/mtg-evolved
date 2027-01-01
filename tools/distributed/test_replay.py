@@ -129,6 +129,38 @@ class TestReplay(CoreFixture):
 
         self.assertEqual(self.state.conn.execute("SELECT COUNT(*) FROM games").fetchone()[0], 1)
 
+    def test_recovery_cannot_reseed_a_completed_replay_or_remove_its_result(self):
+        unit = self.unit()
+        row, metadata = self.proof(unit)
+        fields = row.split(",")
+        fields[12], fields[14] = "false", "maxActions"
+        self.assertTrue(self.state.submit_result(
+            unit["game_id"], "replay-worker", ",".join(fields), metadata,
+        )["accepted"])
+
+        self.assertEqual(self.state.recover_bad_games(unit["epoch_id"])["requeued"], 0)
+        saved = self.state.conn.execute(
+            "SELECT state, seed, retries FROM work_units WHERE game_id=?", (unit["game_id"],),
+        ).fetchone()
+        self.assertEqual(saved, ("done", unit["seed"], 0))
+        self.assertEqual(self.state.conn.execute("SELECT COUNT(*) FROM games").fetchone()[0], 1)
+
+    def test_exhausted_replay_leases_do_not_enter_legacy_retry_recovery(self):
+        unit = self.unit()
+        self.state.conn.execute(
+            "UPDATE work_units SET attempts=? WHERE game_id=?",
+            (self.state.MAX_ATTEMPTS, unit["game_id"]),
+        )
+        self.state.conn.commit()
+        self.state.release_expired_leases(now=time.time() + 1000)
+
+        saved = self.state.conn.execute(
+            "SELECT state, seed, retries, timeout_sec FROM work_units WHERE game_id=?",
+            (unit["game_id"],),
+        ).fetchone()
+        self.assertEqual(saved, ("failed", unit["seed"], 0, unit["timeout_sec"]))
+        self.assertEqual(self.state.conn.execute("SELECT COUNT(*) FROM games").fetchone()[0], 0)
+
     def test_invalid_settings_fail_instead_of_selecting_legacy(self):
         for effort in (0, -1, True, 1025, 1.5, "16"):
             with self.assertRaises(C2Error):
@@ -182,14 +214,17 @@ class TestReplay(CoreFixture):
         unit = self.unit()
         error = "GameAttemptInterrupted: wall-clock timeout: retry the same seed and effort"
         runner = self.runner([unit], error)
-        runner._collect()
-        self.assertIs(runner.queue[0], unit)
-        self.assertEqual(runner.results, [])
-        self.assertEqual(runner.session_games, 0)
-        runner.queue.clear()
-        runner.running[unit["game_id"]] = time.monotonic() - 1
-        runner.session = FakeSession(self.tmp, unit["game_id"], error)
-        runner._collect()
+        with patch.object(runner.c, "_report_errors") as report:
+            runner._collect()
+            report.assert_not_called()
+            self.assertIs(runner.queue[0], unit)
+            self.assertEqual(runner.results, [])
+            self.assertEqual(runner.session_games, 0)
+            runner.queue.clear()
+            runner.running[unit["game_id"]] = time.monotonic() - 1
+            runner.session = FakeSession(self.tmp, unit["game_id"], error)
+            runner._collect()
+            report.assert_called_once_with([{"game_id": unit["game_id"], "error": error}])
         self.assertEqual(list(runner.queue), [])
         self.assertNotIn(unit["game_id"], runner.specs)
         self.assertEqual(runner.results, [])
@@ -200,7 +235,9 @@ class TestReplay(CoreFixture):
         second = self.state.assign_work("replay-worker", 1, replay_version=VERSION)[0]
         runner = self.runner([first, second], "interrupted: watchdog; retry the same seed and effort")
         session = runner.session
-        runner._collect()
+        with patch.object(runner.c, "_report_errors") as report:
+            runner._collect()
+            report.assert_not_called()
         self.assertTrue(session.closed)
         self.assertIsNone(runner.session)
         self.assertEqual({u["game_id"] for u in runner.queue}, {first["game_id"], second["game_id"]})

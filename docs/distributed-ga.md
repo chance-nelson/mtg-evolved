@@ -100,10 +100,13 @@ api-key management endpoints and epoch mutations reject keys with 403.
 | `POST /api/register` / `/api/heartbeat` | `{client_id, capacity, engine_commit?, info?}` | `{ok, lease_sec, max_attempts}` |
 | `POST /api/work` | `{client_id, capacity, replay_version?}` | `{games: [unit...], lease_sec}` — leases compatible units up to `capacity`, FIFO |
 | `POST /api/renew` | `{client_id, game_ids}` | `{renewed}` — extends leases on in-flight units |
+| `POST /api/release` | `{client_id, game_ids}` | `{released}` — requeues the caller's unfinished units without counting the attempt |
+| `POST /api/fail` | `{client_id, failures: [{game_id, error}]}` | `{recorded}` — the engine raised on these units; requeued at once, failed after `max_attempts` |
 | `POST /api/results` | `{client_id, results: [{game_id, row, metadata?}]}` | `{accepted: [...], rejected: [{game_id, reason}]}` |
 | `POST /api/epochs` | epoch config fields (see `EpochConfig`) | `{epoch_id, run_id, run_dir}` |
 | `GET /api/epochs`, `GET /api/epochs/<id>` | — | status + queue counts per generation |
 | `POST /api/epochs/<id>/stop` | — | `{ok, status}` — pending units dropped, in-flight still accepted |
+| `POST /admin/api/epochs/<id>/recover` | — | `{ok, requeued, reopened_matchups}` — applies the game retry rules to results already recorded in the current generation (server token only) |
 | `GET /api/health` | — | queue summary + live client count (credential required) |
 
 A work unit carries everything a game needs — no deck files on the worker:
@@ -203,8 +206,9 @@ verification, not a representative throughput or AI-strength benchmark.
 `GET /admin` serves a single-file web panel (no external dependencies — it
 ships as `tools/distributed/admin.html` and is baked into the `mtg-c2` image).
 Log in with the server token (full access) or any valid API key (read-only:
-the API-keys view and its controls are hidden). The credential is stored in
-`sessionStorage`; the page itself is open, but every data API requires
+the API-keys view and its controls are hidden). The credential is kept in the
+browser's `localStorage` until you press **Logout**, so avoid logging in on
+shared machines; the page itself is open, but every data API requires
 `X-C2-Token`.
 On a remote box, reach it through an SSH tunnel:
 
@@ -350,11 +354,32 @@ no poll until the batch's slowest game is done.
   `lease_until = now + lease_sec`. The client renews (`/api/renew`,
   `/api/heartbeat`) from a background thread every `lease/3`, so batches
   longer than the lease are not requeued mid-flight.
+- **Stopped clients.** On SIGTERM (`docker stop`) or Ctrl-C a client hands its
+  unfinished games back with `POST /api/release`. They requeue at once and the
+  lease does not count towards `max_attempts`; games of a stopped epoch or a
+  cancelled match are dropped. The client releases before delivering finished
+  results, to fit Docker's 10s stop timeout. The endpoint is additive: older
+  clients never call it, and a newer client facing an older server leaves its
+  leases to expire. Update the C2 to get the benefit.
 - **Crashed clients.** A dead client stops renewing; its lease expires and
   the tick thread returns its units to the queue (`release_expired_leases`).
   Any live client picks them up. Units retry up to `max_attempts` (default
-  3), then fail loudly with `error='lease expired after N attempts'` —
+  3). An epoch game is then retried (below); a user-match game fails loudly with
+  `error='lease expired after N attempts'` —
   failures are visible in the DB, never silently dropped.
+- **Errored games.** A worker reports a game the engine raised on with
+  `POST /api/fail`. It is tried again up to `max_attempts` times and then fails
+  with `error='engine error: …'`, without the retries below. Older workers stay
+  silent, so those games still look like an expired lease until they update.
+  Attractions are left out of the card pool: the engine rejects them in a
+  library.
+- **Game retries.** An epoch game that did not finish for a reason other than
+  an engine error is requeued up to 3 times before it counts against its
+  candidate. A wall-clock `timeout(...)` or exhausted lease keeps the seed and
+  doubles `timeout_sec` (at most 3600). A `stuck(...)` or `maxActions(...)`
+  action loop is deterministic, so it gets a new seed. `maxTurns(...)` is a real
+  draw. Engine errors and exceptions are recorded as they are. Once the retries
+  are spent, the row is stored (or the unit fails) as before.
 - **Partial engine death.** If the engine JVM is killed mid-batch (runaway
   watchdog halt, OOM), the client submits the games already finished. In pool
   mode it replays the others itself, once, while it still holds their leases;
@@ -550,7 +575,8 @@ average play/draw win score (draws count as half a win) stops that matchup
 if its interval is entirely above or below 50%. Other matchups for the
 candidate continue independently. Otherwise games continue until
 `matchup_max_games` (default 100) and the result is reported as
-**inconclusive**. Game failures, unfinished games and invalid results are
+**inconclusive**. Game failures, unfinished games and invalid results (after
+any [game retries](#reliability-model)) are
 also inconclusive rather than evidence of a draw. The candidate panel
 displays each matchup's status and confidence interval.
 

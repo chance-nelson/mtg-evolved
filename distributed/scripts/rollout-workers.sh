@@ -15,9 +15,10 @@
 # be exact container names or regexes. Pulls the image and tags it
 # mtg-worker:latest (the fleet convention) before recreating.
 #
-# In-flight games of a running worker are lost to lease expiry and recomputed
-# (self-healing); the pool-mode client keeps undelivered results on disk, so
-# rollouts after this one are lossless for finished games.
+# A stopped worker releases its in-flight games, which are recomputed elsewhere
+# (those of a worker older than that are lost to lease expiry first); the
+# pool-mode client keeps undelivered results on disk, so rollouts are lossless
+# for finished games.
 
 set -euo pipefail
 

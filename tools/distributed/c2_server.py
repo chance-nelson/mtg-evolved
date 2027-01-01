@@ -28,6 +28,9 @@ Endpoints (all JSON):
   POST /api/heartbeat   {client_id, capacity, engine_commit?, info?}
   POST /api/work        {client_id, capacity}      -> {games: [...], lease_sec}
   POST /api/renew       {client_id, game_ids: [...]}  -> {renewed}
+  POST /api/fail        {client_id, failures: [{game_id, error}]}  -> {recorded}
+  POST /api/release     {client_id, game_ids: [...]}  -> {released}  (requeue
+         unfinished games without counting the attempt)
   POST /api/results     {client_id, results: [{game_id, row, metadata?}, ...]}
   GET  /api/health      -> queue summary + client count
   GET  /api/epochs      -> {epochs: [...]}
@@ -66,6 +69,9 @@ Endpoints (all JSON):
          knobs into a running epoch: epsilon, epsilon_floor, shrink,
          shrink_games, explore, exploit_top, one_child_per_cell; null removes
          a key; applies from the next breeding)
+  POST /admin/api/epochs/<id>/recover  -> {ok, requeued, reopened_matchups}
+         (requeue the current generation's timed-out, looping and lease-expired
+         games, and reopen the matchups they stopped)
   POST /admin/api/candidate/<id>/note {nickname?, favorite?}
                                        -> {note}  (panel rename/star; either
          field optional — empty nickname clears it)
@@ -529,6 +535,10 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(self._handle_work)
         elif path == "/api/renew":
             self._guarded(self._handle_renew)
+        elif path == "/api/release":
+            self._guarded(self._handle_release)
+        elif path == "/api/fail":
+            self._guarded(self._handle_fail)
         elif path == "/api/results":
             self._guarded(self._handle_results)
         elif path == "/api/decks":
@@ -551,6 +561,8 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(self._handle_breed_params, admin=True)
         elif path.startswith("/admin/api/epochs/") and path.endswith("/delete"):
             self._guarded(self._handle_delete_epoch, admin=True)
+        elif path.startswith("/admin/api/epochs/") and path.endswith("/recover"):
+            self._guarded(self._handle_recover_games, admin=True)
         elif path == "/admin/api/keys":
             self._guarded(self._handle_create_key, admin=True)
         elif path.startswith("/admin/api/keys/") and path.rsplit("/", 1)[1] in (
@@ -603,6 +615,39 @@ class Handler(BaseHTTPRequestHandler):
         self._note_use(client_id)
         renewed = self.state.renew_leases(client_id, [str(g) for g in game_ids])
         self._send(200, {"renewed": renewed})
+
+    def _handle_release(self):
+        body = self._read_json()
+        client_id = body.get("client_id")
+        game_ids = body.get("game_ids")
+
+        if not client_id or not isinstance(game_ids, list):
+            raise C2Error("client_id and a game_ids list are required")
+
+        if not WORKER_BUCKET.allow(str(client_id)):
+            raise C2Error("client rate limit exceeded", 429)
+
+        self._note_use(client_id)
+        released = self.state.release_leases(client_id, [str(g) for g in game_ids])
+        self._send(200, {"released": released})
+
+    def _handle_fail(self):
+        body = self._read_json()
+        client_id = body.get("client_id")
+        failures = body.get("failures")
+
+        if (not client_id or not isinstance(failures, list)
+                or not all(isinstance(f, dict) for f in failures)):
+            raise C2Error("client_id and a failures list are required")
+
+        if not WORKER_BUCKET.allow(str(client_id)):
+            raise C2Error("client rate limit exceeded", 429)
+
+        self._note_use(client_id)
+        recorded = self.state.fail_leases(
+            client_id,
+            [(str(f.get("game_id")), str(f.get("error"))) for f in failures])
+        self._send(200, {"recorded": recorded})
 
     def _handle_results(self):
         body = self._read_json()
@@ -736,6 +781,13 @@ class Handler(BaseHTTPRequestHandler):
             raise C2Error("bad epoch id", 404)
         body = self._read_json()
         self._send(200, self.state.update_breed_params(epoch_id, body.get("params")))
+
+    def _handle_recover_games(self):
+        try:
+            epoch_id = int(self.path.split("?")[0].split("/")[4])
+        except (ValueError, IndexError):
+            raise C2Error("bad epoch id", 404)
+        self._send(200, self.state.recover_bad_games(epoch_id))
 
     def _handle_delete_epoch(self, preview: bool = False):
         """Delete one epoch and everything it owns; preview=True only counts.
