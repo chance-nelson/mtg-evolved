@@ -2217,7 +2217,7 @@ function bpVal(d, key, fallback) {
   if (BP_DRAFT.id === d.epoch_id && key in BP_DRAFT.v) return BP_DRAFT.v[key];
   const bp = d.config.breed_params || {};
   if (["stage1_batch", "matchup_racing", "matchup_min_games", "matchup_max_games",
-       "matchup_batch_games"].includes(key))
+       "matchup_batch_games", "archive_ci_halfwidth"].includes(key))
     return d.config.spec?.[key] ?? fallback;
   return key in bp ? bp[key] : fallback;
 }
@@ -2269,7 +2269,9 @@ function breedControlsHtml(d) {
           <span class="k" title="Maximum games per candidate per opponent; must be even. Already queued games finish.">games per matchup cap</span>
           <span>${num("matchup_max_games", 100, 2)} <span class="muted">queued games finish</span></span>
           <span class="k" title="Additional games per candidate per opponent between confidence checks; must be even.">games per matchup batch</span>
-          <span>${num("matchup_batch_games", 10, 2, 2)} <span class="muted">applies to the next batch</span></span>` : ""}
+          <span>${num("matchup_batch_games", 10, 2, 2)} <span class="muted">applies to the next batch</span></span>
+          <span class="k" title="The top two decks in an archive cell play more games until their 95% ranges stop overlapping, or each range is within ± this (0.03 = ±3 points); then the higher score wins.">archive contest precision (±)</span>
+          <span>${num("archive_ci_halfwidth", 0.03, 0.005, 0.005)} <span class="muted">applies to the next contest round</span></span>` : ""}
           <span class="k" title="share of children whose parent comes from the frontier (cells beside empty ones); the rest come from the top cells by F">explore ↔ exploit</span>
           <span>
             <label><input type="checkbox" ${explore != null ? "checked" : ""}

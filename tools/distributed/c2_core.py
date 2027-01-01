@@ -31,6 +31,7 @@ which is what the tests drive.
 from __future__ import annotations
 
 import json
+import math
 import random
 import re
 import secrets
@@ -339,6 +340,12 @@ def result_counts(result: dict) -> bool:
                  or result["drawReason"].startswith("maxTurns")))
 
 
+def valid_ci_halfwidth(value) -> bool:
+    # The floor keeps a typo from queueing millions of games per contest.
+    return (isinstance(value, (int, float)) and not isinstance(value, bool)
+            and 0.005 <= value <= 0.5)
+
+
 def parse_dck_text(text: str) -> dict[str, int]:
     """Parse uploaded .dck decklist text into {card name: count}.
 
@@ -511,6 +518,9 @@ class EpochConfig:
                 valid_lower = value > low if key == "matchup_confidence" else value >= low
                 if not valid_lower or not value < high:
                     raise C2Error(f"invalid spec.{key}")
+            if ("archive_ci_halfwidth" in self.spec
+                    and not valid_ci_halfwidth(self.spec["archive_ci_halfwidth"])):
+                raise C2Error("spec.archive_ci_halfwidth must be between 0.005 and 0.5")
             for key in ("matchup_min_games", "matchup_max_games", "matchup_batch_games"):
                 if key not in self.spec:
                     continue
@@ -1959,6 +1969,7 @@ class C2State:
                                         and 2 <= v <= 10000 and v % 2 == 0,
         "matchup_batch_games": lambda v: isinstance(v, int) and not isinstance(v, bool)
                                           and 2 <= v <= 10000 and v % 2 == 0,
+        "archive_ci_halfwidth": valid_ci_halfwidth,
     }
 
     def update_breed_params(self, epoch_id: int, params: dict) -> dict:
@@ -3474,7 +3485,11 @@ class C2State:
 
     def _prepare_archive_recheck(self, epoch_id: int, gen: int, config: EpochConfig,
                                  stats: dict, targets: dict | None) -> bool:
-        """Re-measure each competitively challenged incumbent once before replacement."""
+        """Re-measure each competitively challenged incumbent once before replacement.
+        Spec-mode epochs run full cell contests instead."""
+        if self._use_spec(config):
+            return self._prepare_archive_contest(epoch_id, gen, config, stats, targets)
+
         recheck = self._spec_meta_get(epoch_id, gen, "archive_recheck") or {}
         checked = recheck.get("incumbents", [])
         archive = self._load_archive(epoch_id, config)
@@ -3528,6 +3543,150 @@ class C2State:
                 """INSERT OR REPLACE INTO generation_funnel(epoch_id,generation,phase)
                    VALUES(?,?,'archive')""", (epoch_id, gen))
         return True
+
+    def _prepare_archive_contest(self, epoch_id: int, gen: int, config: EpochConfig,
+                                 stats: dict, targets: dict | None) -> bool:
+        """Queue one more round of games for every cell whose top two decks are
+        still too close to call. Returns False once every cell is decided.
+
+        A cell's contenders are its incumbent (if any) and this generation's
+        candidates. The top two by score play on until their 95% intervals
+        separate, or both are within +/- `archive_ci_halfwidth`; the higher
+        score then takes the cell (a tie keeps the incumbent)."""
+        recheck = self._spec_meta_get(epoch_id, gen, "archive_recheck") or {}
+        archive = self._load_archive(epoch_id, config)
+        complete = {name: stat for name, stat in stats.items()
+                    if not stat["incomplete"] and archive.coords_from(stat) is not None}
+        if not complete:
+            return False
+
+        opponents = self._archive_opponents(epoch_id, config)
+        refreshed = self._archive_history_stats(
+            epoch_id, config, recheck.get("incumbents", []), opponents)
+        for inc in archive.incumbents():
+            prior = refreshed.get(inc["name"])
+            if prior is not None and not prior["incomplete"]:
+                inc["F"] = prior["F"]
+
+        if gen % config.boundary_recalibrate_every == 0:
+            archive = archive.preview_recalibration(
+                [archive.coords_from(stat) for stat in complete.values()])
+
+        cells: dict = {}
+        for name, stat in complete.items():
+            cell = archive.locate_cell(*archive.coords_from(stat))
+            if cell is not None:
+                cells.setdefault(cell, []).append(name)
+        incumbents = {cell: inc for cell, inc in archive.cells.items() if cell in cells}
+        contested = {cell: names for cell, names in cells.items()
+                     if len(names) + (cell in incumbents) > 1}
+        if not contested:
+            return False
+
+        history = self._archive_history_stats(
+            epoch_id, config,
+            sorted({n for names in contested.values() for n in names}
+                   | {incumbents[c]["name"] for c in contested if c in incumbents}),
+            opponents)
+
+        # Drop decks whose last round added no usable game, or still left an
+        # opponent unmeasured, so a failing matchup can't loop forever.
+        stalled = set(recheck.get("stalled", []))
+        stalled.update(
+            name for name, (games, incomplete) in recheck.get("queued", {}).items()
+            if name in history and (history[name]["games"] <= games
+                                    or (incomplete and history[name]["incomplete"])))
+
+        profile = self._spec_profile(config)
+        cap = float(profile["archive_ci_halfwidth"])
+        z = NormalDist().inv_cdf(0.975)
+        cand_ids = dict(self.conn.execute(
+            """SELECT c.name, c.cand_id FROM candidates c
+               JOIN generations g ON g.gen_id=c.gen_id
+               JOIN epochs e ON e.run_id=g.run_id
+               WHERE e.epoch_id=? AND g.idx=?""", (epoch_id, gen)).fetchall())
+
+        needed: dict[str, tuple[int, dict]] = {}
+        for cell, names in contested.items():
+            inc = incumbents.get(cell)
+            holder = inc["name"] if inc else None
+            if holder in stalled:
+                continue
+
+            contenders = [n for n in names if n != holder and n not in stalled]
+            contenders.sort(key=lambda n: (-history[n]["F"], n))
+            if holder is not None:
+                # An incumbent not yet measured against every opponent has no
+                # comparable score, so it stays in the pair until it does.
+                if history[holder]["incomplete"]:
+                    contenders.insert(0, holder)
+                else:
+                    contenders.append(holder)
+                    contenders.sort(key=lambda n: (-history[n]["F"], n != holder))
+            if len(contenders) < 2:
+                continue
+
+            pair = contenders[:2]
+            widths = [z * deck_ga.f_estimate(history[n], config.fitness_lambda)[1]
+                      for n in pair]
+            measured = not any(history[n]["incomplete"] for n in pair)
+            if measured and abs(history[pair[0]]["F"] - history[pair[1]]["F"]) > sum(widths):
+                continue
+
+            for name, width in zip(pair, widths):
+                stat = history[name]
+                if not stat["incomplete"] and width <= cap:
+                    continue
+                games = stat["games"]
+                if stat["incomplete"] or not games:
+                    per_opp = int(profile["matchup_min_games"])
+                else:
+                    # Aim for the cap, but grow by at most half per round so
+                    # a pair that separates early stops early.
+                    wanted = math.ceil(games * ((width / cap) ** 2 - 1) / len(opponents))
+                    ceiling = max(int(profile["matchup_batch_games"]),
+                                  games // (2 * len(opponents)))
+                    per_opp = max(2, min(wanted, ceiling))
+                cand_id = inc["meta"].get("cand_id") if name == holder else cand_ids.get(name)
+                if cand_id is not None:
+                    needed[name] = (per_opp + per_opp % 2,
+                                    {"name": name, "meta": {"cand_id": cand_id}})
+
+        round_no = recheck.get("round", 0) + bool(needed)
+        meta = {
+            "targets": targets,
+            "round": round_no,
+            "incumbents": sorted(set(recheck.get("incumbents", []))
+                                 | {i["name"] for i in incumbents.values()}),
+            "played": sorted(set(recheck.get("played", [])) | set(needed)),
+            "queued": {name: [history[name]["games"], history[name]["incomplete"]]
+                       for name in needed},
+            "stalled": sorted(stalled),
+        }
+        with self.conn:
+            for count, deck in needed.values():
+                self._enqueue_archive_measurements(
+                    epoch_id, gen, config, [deck], opponents, count, 5, f"contest{round_no}")
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+                (f"spec_archive_recheck_{epoch_id}_{gen}", json.dumps(meta)))
+            if needed:
+                self.conn.execute(
+                    """INSERT OR REPLACE INTO generation_funnel(epoch_id,generation,phase)
+                       VALUES(?,?,'archive')""", (epoch_id, gen))
+        return bool(needed)
+
+    def _apply_contest_scores(self, epoch_id: int, gen: int, config: EpochConfig,
+                              stats: dict) -> None:
+        """Score candidates that played contest games on all of their games. Their
+        play-style axes stay as first measured, so they don't change cells."""
+        recheck = self._spec_meta_get(epoch_id, gen, "archive_recheck") or {}
+        names = [n for n in recheck.get("played", []) if n in stats and not stats[n]["incomplete"]]
+        for name, pooled in self._archive_history_stats(epoch_id, config, names).items():
+            if pooled["incomplete"]:
+                continue
+            axes = {k: stats[name][k] for k in ("behavior_x", "behavior_y", "behavior_z")}
+            stats[name] = {**pooled, **axes, "incomplete": False}
 
     def _finish_generation(self, epoch_id: int, gen: int,
                            race_targets: dict[str, int] | None = None,
@@ -3592,6 +3751,9 @@ class C2State:
         if new_pipeline and self._prepare_archive_recheck(
                 epoch_id, gen, config, stats, race_targets):
             return False
+
+        if new_pipeline and self._use_spec(config):
+            self._apply_contest_scores(epoch_id, gen, config, stats)
 
         db = self._ga()
         try:
@@ -3683,8 +3845,12 @@ class C2State:
         archive = self._load_archive(epoch_id, config)
         recheck = self._spec_meta_get(epoch_id, gen, "archive_recheck") or {}
         blocked = set()
+        stalled = set(recheck.get("stalled", []))
         if recheck:
             self._refresh_archive_history(epoch_id, config, archive, recheck["incumbents"])
+        if recheck and self._use_spec(config):
+            blocked = stalled
+        elif recheck:
             for name, opponent, state, text in self.conn.execute(
                     """SELECT candidate,opp_name,state,row_text FROM work_units
                        WHERE epoch_id=? AND generation=? AND stage=5""", (epoch_id, gen)):
@@ -3709,7 +3875,7 @@ class C2State:
             for n in complete:
                 coords = archive.coords_from(stats[n])
                 cell = archive.locate_cell(*coords)
-                if cell is None:
+                if cell is None or n in stalled:
                     continue
                 incumbent = archive.cells.get(cell)
                 if incumbent is not None and incumbent["name"] in blocked:

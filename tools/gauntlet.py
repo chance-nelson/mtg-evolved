@@ -51,6 +51,9 @@ SPEC_BASELINE: dict = {
     "matchup_min_games": 16,        # initial balanced play/draw sample
     "matchup_max_games": 100,       # per candidate per opponent, including both seats
     "matchup_batch_games": 10,      # subsequent balanced play/draw increments
+    # Archive contests add games until the top two decks in a cell separate, or
+    # both 95% intervals are within +/- this.
+    "archive_ci_halfwidth": 0.03,
     "max_generations": 200,
     "hof_interval": 25,             # Hall-of-Fame injection / Nash re-prune period
     "warmup_gens": 15,              # gens 1..15: no over-generation (§2.1)

@@ -20,6 +20,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from c2_core import C2Error, EpochConfig
 
+import deck_ga
+
 from test_distributed import CoreFixture, _ServerFixture, drain_epoch, fake_row
 
 # A small spec profile with the same shape as the baseline: 2-deck gauntlet
@@ -44,6 +46,7 @@ SPEC = {
     "hof_inject": 1,
     "hof_recal_games": 4,
     "hof_payoff_games": 4,
+    "archive_ci_halfwidth": 0.5,   # contests settle at once unless a test tightens it
 }
 
 
@@ -100,57 +103,108 @@ class TestArchiveReevaluation(SpecFixture):
     def _incumbent(self):
         return self.state._load_archive(self.epoch_id, self.config).incumbents()[0]
 
-    def test_challenger_waits_for_recheck_and_can_replace_lucky_incumbent(self):
+    def _units(self, stage=5):
+        return dict(self.state.conn.execute(
+            """SELECT candidate, COUNT(*) FROM work_units WHERE epoch_id=? AND stage=?
+               GROUP BY candidate""", (self.epoch_id, stage)).fetchall())
+
+    def _half_width(self, name):
+        stat = self.state._archive_history_stats(self.epoch_id, self.config, [name])[name]
+        return 1.96 * deck_ga.f_estimate(stat, self.config.fitness_lambda)[1]
+
+    def _challenge(self, cap):
+        """A winless-to-perfect gen 0 incumbent facing a challenger at 75%."""
         self._start()
         self._submit("generation=0")
         incumbent = self._incumbent()
+        self.state.update_breed_params(self.epoch_id, {"archive_ci_halfwidth": cap})
         self._submit("generation=1 AND stage IN (1,2)",
                      lambda game_id: int(game_id.rsplit("-", 1)[1]) != 3)
+        return incumbent
+
+    def _play_contest(self, win):
+        rounds = 0
+        while self._phase(self.epoch_id, 1) == "archive":
+            rounds += 1
+            self.assertLess(rounds, 20)
+            self._submit("stage=5", win)
+        return rounds
+
+    def test_overlapping_decks_both_play_until_they_separate(self):
+        incumbent = self._challenge(cap=0.05)
         self.assertEqual(self._phase(self.epoch_id, 1), "archive")
-        self.assertEqual(self._incumbent()["name"], incumbent["name"])
-        self.assertEqual(self._count(
-            "SELECT COUNT(*) FROM work_units WHERE epoch_id=? AND stage=5", self.epoch_id), 8)
+        queued = self._units()
+        self.assertEqual(len(queued), 2)
 
         self.state.conn.close()
         self.state = self.make_state()
         self.state.tick()
-        self.assertEqual(self._count(
-            "SELECT COUNT(*) FROM work_units WHERE epoch_id=? AND stage=5", self.epoch_id), 8)
-        last = self.state.conn.execute(
-            "SELECT MAX(work_id) FROM work_units WHERE epoch_id=? AND stage=5",
-            (self.epoch_id,)).fetchone()[0]
-        self._submit(f"stage=5 AND work_id!={last}", lambda _: False)
-        self.assertEqual(self._incumbent()["name"], incumbent["name"])
-        self._submit(f"work_id={last}", lambda _: False)
+        self.assertEqual(self._units(), queued)
+
+        self._play_contest(lambda game_id: f"-{incumbent['meta']['cand_id']}-" not in game_id)
         self.assertNotEqual(self._incumbent()["name"], incumbent["name"])
-        games, fitness = self.state.conn.execute(
-            "SELECT games,fitness_F FROM candidates WHERE cand_id=?",
-            (incumbent["meta"]["cand_id"],)).fetchone()
-        self.assertEqual(games, 16)
-        self.assertEqual(self._count(
-            "SELECT COUNT(*) FROM games WHERE cand_id=?", incumbent["meta"]["cand_id"]), 16)
-        self.assertAlmostEqual(fitness, 0.5)
         self.assertEqual(self._phase(self.epoch_id, 1), "done")
+        # Stopped by separation, well before either deck reached the cap.
+        self.assertGreater(self._half_width(incumbent["name"]), 0.05)
+        games = self.state.conn.execute(
+            "SELECT games FROM candidates WHERE cand_id=?",
+            (incumbent["meta"]["cand_id"],)).fetchone()[0]
+        self.assertEqual(games, 8 + self._units()[incumbent["name"]])
+
+    def test_overlap_within_cap_goes_to_higher_score(self):
+        incumbent = self._challenge(cap=0.5)
+        self.assertEqual(self._units(), {})
+        self.assertEqual(self._incumbent()["name"], incumbent["name"])
+        self.assertEqual(self._phase(self.epoch_id, 1), "done")
+
+    def test_contest_stops_at_cap_and_tie_keeps_incumbent(self):
+        self._start()
+        balanced = lambda game_id: int(game_id.rsplit("-", 1)[1]) % 2 == 0
+        self._submit("generation=0", balanced)
+        incumbent = self._incumbent()
+        self.state.update_breed_params(self.epoch_id, {"archive_ci_halfwidth": 0.2})
+        self._submit("generation=1 AND stage IN (1,2)", balanced)
+        self.assertGreater(self._play_contest(balanced), 1)
+        self.assertEqual(self._incumbent()["name"], incumbent["name"])
+        for name in self._units():
+            self.assertLessEqual(self._half_width(name), 0.2)
+
+    def test_gen0_contests_an_empty_cell_shared_by_two_seeds(self):
+        self.config = self.spec_config(
+            fitness_model="downside",
+            spec_over={"grid": [1, 1], "num_seeds": 2, "matchup_racing": True,
+                       "matchup_min_games": 4, "matchup_max_games": 4,
+                       "matchup_batch_games": 2, "archive_ci_halfwidth": 0.2})
+        self.epoch_id = self.state.create_epoch(self.config)["epoch_id"]
+        self._submit("generation=0")
+        self.assertEqual(self._phase(self.epoch_id, 0), "archive")
+        self.assertEqual(len(self._units()), 2)
+        winner = sorted(self._units())[1]
+        cand_id = self.state.conn.execute(
+            "SELECT cand_id FROM candidates WHERE name=?", (winner,)).fetchone()[0]
+        while self._phase(self.epoch_id, 0) == "archive":
+            self._submit("stage=5", lambda game_id: f"-{cand_id}-" in game_id)
+        self.assertEqual(self._incumbent()["name"], winner)
+        self.assertEqual(self.state.epoch(self.epoch_id)["current_generation"], 1)
 
     def test_hof_results_accumulate_instead_of_overwriting_history(self):
         self._start(hof_interval=1)
         self._submit("generation=0")
         incumbent = self._incumbent()
         self._submit("generation=1 AND stage IN (1,2)")
-        self._submit("stage=5")
         self.assertEqual(self._phase(self.epoch_id, 1), "hof")
         self._submit("stage=3", lambda _: False)
         self._submit("stage=4")
         refreshed = self._incumbent()
         self.assertEqual(refreshed["name"], incumbent["name"])
-        self.assertEqual(refreshed["meta"]["games"], 20)
-        self.assertAlmostEqual(refreshed["F"], 0.8)
+        self.assertEqual(refreshed["meta"]["games"], 12)
+        self.assertAlmostEqual(refreshed["F"], 2 / 3)
         games, wins, losses = self.state.conn.execute(
             "SELECT games,wins,losses FROM candidates WHERE cand_id=?",
             (incumbent["meta"]["cand_id"],)).fetchone()
-        self.assertEqual((games, wins, losses), (20, 16, 4))
+        self.assertEqual((games, wins, losses), (12, 8, 4))
         self.assertEqual(self._count(
-            "SELECT COUNT(*) FROM games WHERE cand_id=?", incumbent["meta"]["cand_id"]), 20)
+            "SELECT COUNT(*) FROM games WHERE cand_id=?", incumbent["meta"]["cand_id"]), 12)
         for opponent in ("ref0", "ref1"):
             seats = self.state.conn.execute(
                 """SELECT deck_a_json FROM work_units WHERE epoch_id=?
@@ -158,52 +212,7 @@ class TestArchiveReevaluation(SpecFixture):
             self.assertEqual(sum(json.loads(row[0])["name"] == incumbent["name"]
                                  for row in seats), len(seats) // 2)
 
-    def test_rebinning_rechecks_newly_exposed_incumbent_only_once(self):
-        self.config = self.spec_config(
-            fitness_model="downside",
-            spec_over={"grid": [1, 2], "num_seeds": 2, "matchup_racing": True,
-                       "matchup_min_games": 4, "matchup_max_games": 4,
-                       "matchup_batch_games": 2, "hof_interval": 99})
-        self.epoch_id = self.state.create_epoch(self.config)["epoch_id"]
-        self._submit("generation=0")
-        seeds = self.state.conn.execute(
-            """SELECT c.name,c.cand_id FROM candidates c
-               JOIN generations g ON g.gen_id=c.gen_id
-               WHERE g.run_id=(SELECT run_id FROM epochs WHERE epoch_id=?) AND g.idx=0
-               ORDER BY c.name""", (self.epoch_id,)).fetchall()
-        archive = self.state._load_archive(self.epoch_id, self.config)
-        archive.bounds = [[0, 1], [0, 0.3, 1]]
-        archive.cells = {}
-        for (name, cand_id), fitness, coordinate in zip(seeds, (1.0, 0.9), (0.2, 0.4)):
-            archive.try_insert(name, fitness, 0.1, coordinate,
-                               meta={"cand_id": cand_id, "games": 8})
-        self.state._save_archive(self.epoch_id, archive)
-        prior = self.state._archive_history_stats(
-            self.epoch_id, self.config, [seeds[0][0]])[seeds[0][0]]
-        stats = {
-            "challenger-low": dict(prior, F=0.75, behavior_x=0.1, behavior_y=0.5),
-            "challenger-high": dict(prior, F=0.75, behavior_x=0.1, behavior_y=0.8),
-        }
-        self.assertTrue(self.state._prepare_archive_recheck(
-            self.epoch_id, 1, self.config, stats, {}))
-        self.assertEqual(self._meta(self.epoch_id, 1, "archive_recheck")["incumbents"],
-                         [seeds[0][0]])
-        self._submit("stage=5", lambda _: False)
-        self.assertTrue(self.state._prepare_archive_recheck(
-            self.epoch_id, 1, self.config, stats, {}))
-        self.assertEqual(self._meta(self.epoch_id, 1, "archive_recheck")["incumbents"],
-                         [name for name, _ in seeds])
-        self._submit("stage=5", lambda _: False)
-        self.assertFalse(self.state._prepare_archive_recheck(
-            self.epoch_id, 1, self.config, stats, {}))
-        self.assertEqual(self._count(
-            "SELECT COUNT(*) FROM work_units WHERE epoch_id=? AND stage=5", self.epoch_id), 16)
-        self.assertEqual(len(self.state._load_archive(
-            self.epoch_id, self.config).incumbents()), 2)
-
     def test_history_deduplicates_seeds_and_retains_inactive_opponents(self):
-        import deck_ga
-
         self._start(max_generations=1)
         balanced = lambda game_id: int(game_id.rsplit("-", 1)[1]) % 2 == 0
         self._submit("generation=0", balanced)
@@ -237,40 +246,13 @@ class TestArchiveReevaluation(SpecFixture):
         self.assertEqual(self.state._archive_history_stats(
             self.epoch_id, self.config, names)[names[0]]["games"], 16)
 
-    def test_failed_recheck_does_not_replace_incumbent_or_stall_generation(self):
-        self._start()
-        self._submit("generation=0")
-        incumbent = self._incumbent()
-        self._submit("generation=1 AND stage IN (1,2)",
-                     lambda game_id: int(game_id.rsplit("-", 1)[1]) != 3)
-        failed = self.state.conn.execute(
-            "SELECT MIN(work_id) FROM work_units WHERE epoch_id=? AND stage=5",
-            (self.epoch_id,)).fetchone()[0]
-        with self.state.conn:
-            self.state.conn.execute("UPDATE work_units SET state='failed' WHERE work_id=?",
-                                    (failed,))
-        self._submit("stage=5", lambda _: False)
-        self.assertEqual(self._incumbent()["name"], incumbent["name"])
-        self.assertEqual(self._phase(self.epoch_id, 1), "done")
-
-    def test_mismatched_stored_recheck_seats_preserve_incumbent(self):
-        self._start()
-        self._submit("generation=0")
-        incumbent = self._incumbent()
-        self._submit("generation=1 AND stage IN (1,2)",
-                     lambda game_id: int(game_id.rsplit("-", 1)[1]) != 3)
-        game_id, opponent, deck_a, deck_b, seed = self.state.conn.execute(
-            """SELECT game_id,opp_name,deck_a_json,deck_b_json,seed FROM work_units
-               WHERE epoch_id=? AND stage=5 ORDER BY work_id LIMIT 1""",
-            (self.epoch_id,)).fetchone()
-        unit = {"game_id": game_id, "seed": seed,
-                "deck_a": json.loads(deck_a), "deck_b": json.loads(deck_b)}
-        seat = 0 if unit["deck_a"]["name"] == incumbent["name"] else 1
-        row = fake_row(unit, seat).replace(opponent, "wrong-opponent")
+    def test_failed_contest_round_keeps_incumbent_and_does_not_stall(self):
+        incumbent = self._challenge(cap=0.05)
         with self.state.conn:
             self.state.conn.execute(
-                "UPDATE work_units SET state='done',row_text=? WHERE game_id=?", (row, game_id))
-        self._submit("stage=5", lambda _: False)
+                "UPDATE work_units SET state='failed' WHERE epoch_id=? AND stage=5",
+                (self.epoch_id,))
+        self.state.tick()
         self.assertEqual(self._incumbent()["name"], incumbent["name"])
         self.assertEqual(self._phase(self.epoch_id, 1), "done")
 

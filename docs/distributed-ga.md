@@ -487,30 +487,39 @@ server restarts and feeds the next generation's selection pool. The admin
 panel draws it as a heatmap on the epoch page, with a band slider for the
 colour-entropy axis and an optional 3D scatter of the incumbents.
 
-Before replacing an occupied cell, a competitive challenger triggers an
-incumbent re-evaluation. Competition includes overlapping approximate 95%
-fitness intervals, so a noisy high estimate does not automatically exclude a
-better-tested challenger. Each challenged incumbent receives one balanced
-batch per active opponent, at most once per generation. Spec epochs reuse
-`matchup_min_games`; other MESB epochs use `games_per_matchup`, rounded up to
-an even count of at least two. The generation waits in the `archive` phase
-until these games settle, then compares fitness again. A failed recheck keeps
-the incumbent without indefinitely blocking the generation.
+Before replacing an occupied cell, spec-mode epochs run a **contest**. The
+incumbent and the cell's best challenger from this generation (or, for an empty
+cell — including gen 0 — the top two candidates) keep playing balanced games
+against every active opponent until their approximate 95% fitness intervals stop
+overlapping, or each interval is within ± `archive_ci_halfwidth` (default 0.03,
+i.e. ±3 points). The higher `F` then takes the cell; a tie keeps the incumbent.
+The generation waits in the `archive` phase, one round at a time for all
+contested cells. Each round grows a deck's sample by at most about half. A deck
+whose games fail to add evidence is dropped from the contest (a failing
+incumbent keeps its cell), so a broken matchup cannot block the generation.
+`archive_ci_halfwidth` can be changed on a running epoch (admin panel or
+`breed_params`) and applies from the next round. Tightening it is expensive:
+halving the half-width needs about four times as many games (±3% is roughly
+1,700 games per deck, ±2% roughly 3,750).
 
-Re-evaluation and Hall-of-Fame recalibration **append evidence**, rather than
-replacing the incumbent's earlier sample. Fitness and opponent scores are
+Legacy (non-spec) MESB epochs instead re-evaluate a competitively challenged
+incumbent once per generation: one batch of `games_per_matchup` per active
+opponent, then fitness is compared again.
+
+Contest, re-evaluation and Hall-of-Fame games **append evidence**, rather than
+replacing a deck's earlier sample. Fitness and opponent scores are
 recomputed from its completed, independent training games against the current
 active corpus, with the epoch's agent and game limits. Repeated seeds in the
 same matchup and seat count only once. Results against inactive opponents
-remain stored and become usable again if those opponents return. The
-incumbent's behavioural coordinates stay fixed while its fitness and sample
+remain stored and become usable again if those opponents return. A deck's
+behavioural coordinates stay fixed while its fitness and sample
 count are refreshed; its fitness can decrease.
 
 Hall-of-Fame recalibration now uses fresh seeds and balanced play/draw pairs
 against every active opponent. Its total game budget is rounded up to a full
 balanced round, with at least two games per opponent. Holdout games are not
-mixed into training history. Confidence intervals determine which incumbents
-need rechecking; replacement still uses observed fitness, not a requirement
+mixed into training history. Confidence intervals decide how long a contest
+runs; replacement still uses observed fitness, not a requirement
 for statistically significant superiority over the incumbent.
 
 **ε-lexicase selection.** Each gauntlet opponent is a test case: shuffle
