@@ -59,7 +59,10 @@
   #main { flex: 1; padding: 16px; overflow-x: auto; }
   .card { background: var(--panel); border: 1px solid var(--border); border-radius: 8px;
           padding: 14px; margin-bottom: 14px; }
-  .card h3 { margin: 0 0 10px; font-size: 13px; color: var(--accent); }
+  .card h3 { margin: 0 0 10px; font-size: 13px; color: var(--accent); display: flow-root; }
+  .card h3.cardhead { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .cardhead .cardactions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 6px;
+                           margin-left: auto; }
   table { border-collapse: collapse; width: 100%; }
   th { text-align: left; color: var(--muted); font-size: 11px; text-transform: uppercase;
        letter-spacing: .05em; padding: 4px 10px 4px 0; border-bottom: 1px solid var(--border); }
@@ -304,8 +307,6 @@
     /* Logout stays top right; the status items wrap to a second row. */
     #statusdot, #modebadge, #autolabel { order: 1; }
 
-    /* Floated heading buttons must not overlap the card body. */
-    .card h3 { display: flow-root; }
     .kv { grid-template-columns: minmax(0, 1fr); }
     .kv span { overflow-wrap: anywhere; }
     /* Wide tables scroll on their own, leaving headings and notes in place. */
@@ -2170,20 +2171,23 @@ async function openEpoch(id, keepDrawer) {
     const ri = d.run_info || {};
     $("main").innerHTML = `
       <div class="card">
-        <h3>Epoch #${d.epoch_id} — ${esc(d.name || "")}
-          <span class="badge ${epochState(d)}">${epochState(d)}</span>
-          ${d.status === "running"
-            ? `<button class="danger" style="float:right" onclick="stopEpoch(${d.epoch_id})" title="stop this epoch (final — it cannot be resumed)">Stop</button>
-               <button style="float:right" onclick="setEpochPaused(${d.epoch_id}, ${!d.paused})" title="${d.paused
-                 ? "hand out this epoch's games again"
-                 : "stop handing out this epoch's games; games already leased still finish"}">${d.paused ? "Resume" : "Pause"}</button>
-               <button style="float:right" onclick="recoverGames(${d.epoch_id})" title="re-queue the current generation's failed games">Recover failed games</button>`
-            : `<button class="danger" style="float:right" onclick="deleteEpoch(${d.epoch_id}, ${esc(JSON.stringify(d.name || ""))})" title="delete this epoch and all of its data">Delete</button>`}
-          <button style="float:right" onclick="renameEpoch(${d.epoch_id}, ${esc(JSON.stringify(d.name || ""))})">Rename</button>
-          <button style="float:right" onclick="location.hash='#holdout/${d.epoch_id}'" title="generalization eval: top decks vs non-pool decks">Generalization ▸</button>
-          <button style="float:right" onclick="location.hash='#tournaments/${d.epoch_id}'" title="single-elimination tournament over the top decks">Tournament ▸</button>
-          <button style="float:right" onclick="location.hash='#compare/${d.epoch_id}'" title="compare two decks of this epoch">Compare ▸</button>
-          <button style="float:right" onclick="openLineage(${d.run_id}, ${esc(JSON.stringify(d.name || ""))})">View lineage ▸</button>
+        <h3 class="cardhead">
+          <span>Epoch #${d.epoch_id} — ${esc(d.name || "")}
+            <span class="badge ${epochState(d)}">${epochState(d)}</span></span>
+          <span class="cardactions">
+            <button onclick="openLineage(${d.run_id}, ${esc(JSON.stringify(d.name || ""))})">View lineage ▸</button>
+            <button onclick="location.hash='#compare/${d.epoch_id}'" title="compare two decks of this epoch">Compare ▸</button>
+            <button onclick="location.hash='#tournaments/${d.epoch_id}'" title="single-elimination tournament over the top decks">Tournament ▸</button>
+            <button onclick="location.hash='#holdout/${d.epoch_id}'" title="generalization eval: top decks vs non-pool decks">Generalization ▸</button>
+            <button onclick="renameEpoch(${d.epoch_id}, ${esc(JSON.stringify(d.name || ""))})">Rename</button>
+            ${d.status === "running"
+              ? `<button onclick="recoverGames(${d.epoch_id})" title="re-queue the current generation's failed games">Recover failed games</button>
+                 <button onclick="setEpochPaused(${d.epoch_id}, ${!d.paused})" title="${d.paused
+                   ? "hand out this epoch's games again"
+                   : "stop handing out this epoch's games; games already leased still finish"}">${d.paused ? "Resume" : "Pause"}</button>
+                 <button class="danger" onclick="stopEpoch(${d.epoch_id})" title="stop this epoch (final — it cannot be resumed)">Stop</button>`
+              : `<button class="danger" onclick="deleteEpoch(${d.epoch_id}, ${esc(JSON.stringify(d.name || ""))})" title="delete this epoch and all of its data">Delete</button>`}
+          </span>
         </h3>
         <div class="kv">
           <span class="k">run / run_dir</span><span>${d.run_id} · ${esc(ri.run_dir || "")}</span>
