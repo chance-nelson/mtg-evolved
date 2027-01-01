@@ -1,6 +1,7 @@
 """Replay input persistence, result idempotence, and non-final worker interruptions."""
 
 import json
+import sqlite3
 import time
 import unittest
 from copy import deepcopy
@@ -318,6 +319,116 @@ class TestReplayHTTP(_ServerFixture, unittest.TestCase):
         })
         self.assertEqual(conflict["accepted"], [])
         self.assertIn("conflicting replay result", conflict["rejected"][0]["reason"])
+
+
+class TestPinnedCutoverHTTP(_ServerFixture, unittest.TestCase):
+    def test_paused_legacy_epoch_drains_before_pin_and_resumes(self):
+        status, created = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool, "population": 1,
+            "games_per_matchup": 1, "max_generations": 1,
+        })
+        self.assertEqual(status, 200, created)
+        epoch_id = created["epoch_id"]
+        old_commit, new_commit = "1" * 40, "2" * 40
+
+        status, work = self._post("/api/work", {
+            "client_id": "old-worker", "capacity": 1, "engine_commit": old_commit,
+        })
+        self.assertEqual(status, 200, work)
+        self.assertEqual(len(work["games"]), 1)
+        old_unit = work["games"][0]
+        old_result = {
+            "game_id": old_unit["game_id"], "row": fake_row(old_unit),
+            "metadata": {"engine_commit": old_commit},
+        }
+
+        status, paused = self._post(f"/admin/api/epochs/{epoch_id}/pause")
+        self.assertEqual(status, 200, paused)
+        with sqlite3.connect(self.tmp / "c2.db") as conn:
+            self.assertEqual(conn.execute(
+                "SELECT paused FROM epochs WHERE epoch_id=?", (epoch_id,),
+            ).fetchone(), (1,))
+        status, work = self._post("/api/work", {
+            "client_id": "old-worker", "capacity": 1, "engine_commit": old_commit,
+        })
+        self.assertEqual(status, 200, work)
+        self.assertEqual(work["games"], [])
+
+        status, key = self._post("/admin/api/keys", {"name": "cutover-match"})
+        self.assertEqual(status, 200, key)
+        status, match = self._post("/api/matches", {
+            "games": 1,
+            "deck_a": {"name": "A", "cards": {"Mountain": 20}},
+            "deck_b": {"name": "B", "cards": {"Forest": 20}},
+        }, token=key["key"]["token"])
+        self.assertEqual(status, 200, match)
+        status, work = self._post("/api/work", {
+            "client_id": "match-worker", "capacity": 1, "engine_commit": old_commit,
+        })
+        self.assertEqual(status, 200, work)
+        self.assertEqual(len(work["games"]), 1)
+        match_unit = work["games"][0]
+        self.assertIsNone(match_unit["epoch_id"])
+        match_result = {
+            "game_id": match_unit["game_id"], "row": fake_row(match_unit),
+            "metadata": {"engine_commit": old_commit},
+        }
+
+        handler = self.httpd.RequestHandlerClass
+        with patch.object(handler, "required_engine_commit", new_commit):
+            status, result = self._post("/api/results", {
+                "client_id": "old-worker", "results": [old_result, match_result],
+            })
+            self.assertEqual(status, 200, result)
+            self.assertEqual(result["accepted"], [])
+            self.assertEqual(len(result["rejected"]), 2)
+            for entry in result["rejected"]:
+                self.assertIn("engine_commit", entry["reason"])
+
+        status, result = self._post("/api/results", {
+            "client_id": "old-worker", "results": [old_result],
+        })
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["accepted"], [old_unit["game_id"]])
+        status, result = self._post("/api/results", {
+            "client_id": "match-worker", "results": [match_result],
+        })
+        self.assertEqual(status, 200, result)
+        self.assertEqual(result["accepted"], [match_unit["game_id"]])
+        status, epoch = self._get(f"/api/epochs/{epoch_id}")
+        self.assertEqual(epoch["queue"].get("assigned", 0), 0)
+        status, health = self._get("/api/health")
+        self.assertEqual(health["matches_assigned"], 0)
+
+        with patch.object(handler, "required_engine_commit", new_commit):
+            status, work = self._post("/api/work", {
+                "client_id": "new-worker", "capacity": 1, "engine_commit": new_commit,
+            })
+            self.assertEqual(status, 200, work)
+            self.assertEqual(work["games"], [])
+
+            status, resumed = self._post(f"/admin/api/epochs/{epoch_id}/resume")
+            self.assertEqual(status, 200, resumed)
+            status, denied = self._post("/api/work", {
+                "client_id": "old-worker", "capacity": 1, "engine_commit": old_commit,
+            })
+            self.assertEqual(status, 409, denied)
+            status, work = self._post("/api/work", {
+                "client_id": "new-worker", "capacity": 1, "engine_commit": new_commit,
+            })
+            self.assertEqual(status, 200, work)
+            self.assertEqual(len(work["games"]), 1)
+
+            unit = work["games"][0]
+            status, result = self._post("/api/results", {
+                "client_id": "new-worker",
+                "results": [{
+                    "game_id": unit["game_id"], "row": fake_row(unit),
+                    "metadata": {"engine_commit": new_commit},
+                }],
+            })
+            self.assertEqual(status, 200, result)
+            self.assertEqual(result["accepted"], [unit["game_id"]])
 
 
 class TestPinnedQueueHTTP(_ServerFixture, unittest.TestCase):

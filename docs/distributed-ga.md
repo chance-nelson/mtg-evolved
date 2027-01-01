@@ -170,6 +170,18 @@ digest or tested runtime bundle, and keep the old fleet on its own C2.
 Enabling the guard does not change or reclassify work already in the database
 or cancel existing leases.
 
+For a legacy epoch already in progress, pinning a new revision does not make
+its earlier results use that revision. If mixing historical results is
+acceptable, pause affected epochs, prevent new user-match submissions, quiesce
+the old workers, and drain or release their leases before enabling the guard.
+Also settle any in-flight results and user-match leases: pausing an epoch does
+not pause user matches. Confirm the queue has no assigned work before
+restarting C2 with the new pin, then start only the tested image and resume.
+The pin applies to the entire C2, and enabling it earlier rejects old workers'
+results as well as their leases. Existing fixed-effort replay cohorts, including
+pending user matches, require the same build provenance and cannot be migrated
+this way; finish or segregate them and use a separate cohort for a new build.
+
 Explicit effort in the pinned engine uses strict numeric evaluation and
 seeded flip physics. Replay requires the same compiled engine, runtime
 build, card registry and complete specification, not only the seed.
