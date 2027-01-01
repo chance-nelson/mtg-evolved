@@ -4,6 +4,7 @@ import json
 import time
 import unittest
 from copy import deepcopy
+from unittest.mock import patch
 
 from c2_core import C2Error
 from client import GameClient, PoolRunner, attach_streams, game_spec
@@ -67,6 +68,30 @@ class TestReplay(CoreFixture):
         ).fetchone()
         self.assertEqual(saved[0], row)
         self.assertEqual(len(json.loads(saved[1])["canonicalResultHash"]), 64)
+
+    def test_tracking_failure_rolls_back_replay_acceptance_before_retry(self):
+        unit = self.unit()
+        row, metadata = self.proof(unit)
+
+        with patch.object(self.state, "_ingest_game", side_effect=RuntimeError("tracking unavailable")):
+            with self.assertRaisesRegex(RuntimeError, "tracking unavailable"):
+                self.state.submit_result(unit["game_id"], "replay-worker", row, metadata)
+
+        self.assertEqual(self.state.conn.execute(
+            "SELECT state FROM work_units WHERE game_id=?", (unit["game_id"],),
+        ).fetchone()[0], "assigned")
+        self.assertEqual(self.state.conn.execute("SELECT COUNT(*) FROM replay_cohorts").fetchone()[0], 0)
+        self.assertEqual(self.state.conn.execute("SELECT COUNT(*) FROM games").fetchone()[0], 0)
+        self.assertFalse(self.state.conn.in_transaction)
+
+        self.state.conn.close()
+        self.state = self.make_state()
+        self.assertTrue(self.state.submit_result(unit["game_id"], "replay-worker", row, metadata)["accepted"])
+        self.assertEqual(self.state.conn.execute("SELECT COUNT(*) FROM games").fetchone()[0], 1)
+        self.assertEqual(self.state.submit_result(
+            unit["game_id"], "replay-worker", row, metadata,
+        ), {"accepted": False, "reason": "already submitted"})
+        self.assertEqual(self.state.conn.execute("SELECT COUNT(*) FROM games").fetchone()[0], 1)
 
     def test_interrupted_incomplete_or_mismatched_results_never_enter_fitness(self):
         unit = self.unit()

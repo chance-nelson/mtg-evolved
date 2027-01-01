@@ -178,6 +178,11 @@ idempotent, even if duration changes. Conflicting canonical output is
 rejected, never overwritten or counted twice. These are integrity checks
 over worker-reported proof, not independent re-execution or attestation.
 
+Replay epoch acceptance, cohort pinning, contribution counters and tracking
+ingestion share a database transaction. An ingestion failure before commit
+rolls back acceptance, so a retry after restart can persist the game rather
+than being ignored as already submitted.
+
 The offline smoke verifier prepares four real C2 leases in a fresh local
 database, then checks engine results, duration-only duplicates and conflicts.
 From the service checkout, set `ENGINE` to the pinned engine checkout and

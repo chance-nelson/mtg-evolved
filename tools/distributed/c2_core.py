@@ -37,6 +37,7 @@ import secrets
 import sqlite3
 import sys
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, timezone
 from statistics import NormalDist
@@ -1473,6 +1474,7 @@ class C2State:
                     f"row does not match unit {game_id}: bots {sorted(bots)} seed {parsed['seed']}",
                     422,
                 )
+            cohort = None
             if effort is not None:
                 if table == "work_units" and self._engine_root is not None:
                     expected_commit = self.conn.execute(
@@ -1516,27 +1518,38 @@ class C2State:
                     raise C2Error("replay build/card/profile provenance differs from cohort", 422)
 
                 if existing is None:
+                    cohort = (kind, cohort_id, json.dumps(provenance))
+
+            with (self.conn if effort is not None else nullcontext()):
+                if cohort is not None:
                     self.conn.execute(
                         "INSERT INTO replay_cohorts(kind,cohort_id,provenance_json) VALUES(?,?,?)",
-                        (kind, cohort_id, json.dumps(provenance)),
+                        cohort,
                     )
 
-            self.conn.execute(
-                f"""UPDATE {table} SET state='done', completed_at=?, row_text=?,
-                   metadata_json=?, client_id=?, error=NULL WHERE {id_col}=?""",
-                (deck_ga_db._now(), row, json.dumps(metadata), client_id, id_val),
-            )
-            if unit_key_id is not None:
-                # Attribute the finished game to the key that leased the unit.
-                self._bump_key_stat(unit_key_id, client_id, "games_done")
-            self.conn.commit()
+                self.conn.execute(
+                    f"""UPDATE {table} SET state='done', completed_at=?, row_text=?,
+                       metadata_json=?, client_id=?, error=NULL WHERE {id_col}=?""",
+                    (deck_ga_db._now(), row, json.dumps(metadata), client_id, id_val),
+                )
+
+                if unit_key_id is not None:
+                    # Attribute the finished game to the key that leased the unit.
+                    self._bump_key_stat(unit_key_id, client_id, "games_done")
+
+                if epoch_id is not None and effort is not None:
+                    self._ingest_game(epoch_id, row, game_id)
+
+                self.conn.commit()
+
             if isinstance(stream, str) and stream:
                 self._store_stream(game_id, stream)
             if table == "match_games":
                 # A finished series game may complete a tournament matchup.
                 self._advance_tournaments_for_match(tourney_match_id)
             if epoch_id is not None:
-                self._ingest_game(epoch_id, row, game_id)
+                if effort is None:
+                    self._ingest_game(epoch_id, row, game_id)
                 self.check_generations(epoch_id, candidate=candidate, opponent=opp_name)
         return {"accepted": True, "reason": "ok"}
 
