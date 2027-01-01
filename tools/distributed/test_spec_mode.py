@@ -246,6 +246,53 @@ class TestArchiveReevaluation(SpecFixture):
         self.assertEqual(self.state._archive_history_stats(
             self.epoch_id, self.config, names)[names[0]]["games"], 16)
 
+    def test_self_play_is_neither_scheduled_nor_counted_in_archive_history(self):
+        self._start()
+        self._submit("generation=0")
+        incumbent = self._incumbent()
+        candidate, cand_id = self.state.conn.execute(
+            """SELECT c.name, c.cand_id FROM candidates c
+               JOIN generations g ON c.gen_id=g.gen_id
+               WHERE g.run_id=(SELECT run_id FROM epochs WHERE epoch_id=?) AND g.idx=1
+               LIMIT 1""", (self.epoch_id,)).fetchone()
+        decks = [incumbent, {"name": candidate, "meta": {"cand_id": cand_id}}]
+        opponents = [{"name": deck["name"], "cards": {}} for deck in decks]
+
+        with self.state.conn:
+            for stage in (3, 5):
+                inserted = self.state._enqueue_archive_measurements(
+                    self.epoch_id, 1, self.config, decks, opponents, 2, stage, f"test{stage}")
+                self.assertEqual(inserted, 4)
+        self.assertEqual(self._count(
+            "SELECT COUNT(*) FROM work_units WHERE epoch_id=? AND stage IN (3,5) "
+            "AND candidate=opp_name", self.epoch_id), 0)
+        self._submit("stage IN (3,5)")
+
+        name = incumbent["name"]
+        side = {"name": name, "cards": {}}
+        legacy_row = fake_row({"deck_a": side, "deck_b": side, "seed": 12345})
+        with self.state.conn:
+            self.state.conn.execute(
+                """INSERT INTO work_units(game_id,epoch_id,generation,candidate,opp_name,
+                       seed,deck_a_json,deck_b_json,agent,max_turns,timeout_sec,stage,
+                       state,row_text,created_at)
+                   SELECT 'legacy-self',epoch_id,generation,candidate,candidate,
+                          12345,?,?,agent,max_turns,timeout_sec,3,'done',?,created_at
+                   FROM work_units WHERE epoch_id=? AND candidate=? AND stage=3 LIMIT 1""",
+                (json.dumps(side), json.dumps(side), legacy_row, self.epoch_id, name))
+
+        names = [deck["name"] for deck in decks]
+        history = self.state._archive_history_stats(self.epoch_id, self.config, names, opponents)
+        for deck_name in names:
+            stat = history[deck_name]
+            self.assertEqual((stat["games"], stat["wins"], stat["losses"]), (4, 4, 0))
+            self.assertFalse(stat["incomplete"])
+            self.assertEqual(set(stat["s_n_per_opp"]), set(names) - {deck_name})
+
+        missing = opponents + [{"name": "unmeasured", "cards": {}}]
+        history = self.state._archive_history_stats(self.epoch_id, self.config, names, missing)
+        self.assertTrue(all(stat["incomplete"] for stat in history.values()))
+
     def test_failed_contest_round_keeps_incumbent_and_does_not_stall(self):
         incumbent = self._challenge(cap=0.05)
         with self.state.conn:
@@ -339,7 +386,7 @@ class TestSpecGen0(SpecFixture):
         # replace the incumbents, so the Hall-of-Fame event injects an evolved
         # (gen >= 1) elite into the gauntlet.
         epoch_id = self.state.create_epoch(
-            self.spec_config(max_generations=2))["epoch_id"]
+            self.spec_config(max_generations=2, spec_over={"hof_recal_games": 10}))["epoch_id"]
         drain_epoch(self.state, winner=lambda cand: cand.startswith("g1"))
         row = self.state.conn.execute(
             "SELECT status FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()
@@ -352,6 +399,12 @@ class TestSpecGen0(SpecFixture):
         self.assertEqual(len(evolved), 1)  # hof_inject=1
         hof = self._meta(epoch_id, 1, "hof")
         self.assertEqual(hof["injected"], evolved)
+        self.assertEqual(self._count(
+            "SELECT COUNT(*) FROM work_units WHERE epoch_id=? AND stage=3 "
+            "AND candidate=opp_name", epoch_id), 0)
+        self.assertEqual(self._count(
+            "SELECT COUNT(*) FROM work_units WHERE epoch_id=? AND stage=3 "
+            "AND candidate=?", epoch_id, evolved[0]), 12)
         # The Nash weights were recomputed over the (now 3-deck) gauntlet.
         self.assertAlmostEqual(
             sum(hof["nash"].values()), 1.0, places=6)

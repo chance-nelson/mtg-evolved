@@ -528,9 +528,10 @@ behavioural coordinates stay fixed while its fitness and sample
 count are refreshed; its fitness can decrease.
 
 Hall-of-Fame recalibration now uses fresh seeds and balanced play/draw pairs
-against every active opponent. Its total game budget is rounded up to a full
-balanced round, with at least two games per opponent. Holdout games are not
-mixed into training history. Confidence intervals decide how long a contest
+against every other active opponent; a deck never plays itself for archive
+fitness, and historical self-play is excluded. Its total game budget is rounded
+up to a full balanced round, with at least two games per opponent. Holdout games
+are not mixed into training history. Confidence intervals decide how long a contest
 runs; replacement still uses observed fitness, not a requirement
 for statistically significant superiority over the incumbent.
 

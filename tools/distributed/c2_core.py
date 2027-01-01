@@ -3434,9 +3434,17 @@ class C2State:
         now_iso = deck_ga_db._now()
         inserted = 0
         with self._lock:
-            per_opp = max(2, 2 * ((int(profile["hof_recal_games"]) + 2 * a - 1) // (2 * a)))
-            inserted += self._enqueue_archive_measurements(
-                epoch_id, gen, config, archive.incumbents(), opps, per_opp, 3, "recal")
+            for inc in archive.incumbents():
+                n_opponents = sum(opp["name"] != inc["name"] for opp in opps)
+                if not n_opponents:
+                    continue
+
+                per_opp = max(2, 2 * (
+                    (int(profile["hof_recal_games"]) + 2 * n_opponents - 1)
+                    // (2 * n_opponents)))
+                inserted += self._enqueue_archive_measurements(
+                    epoch_id, gen, config, [inc], opps, per_opp, 3, "recal")
+
             # Payoff matrix: round-robin the active gauntlet, seats alternating.
             pairs = [(i, j) for i in range(a) for j in range(i + 1, a)]
             for pi, (i, j) in enumerate(pairs):
@@ -3519,10 +3527,10 @@ class C2State:
                 ORDER BY work_id""",
             (epoch_id, *names, config.agent, config.max_turns, config.timeout_sec)).fetchall()
         seen = set()
-        rows = []
+        rows = {name: [] for name in names}
         for name, opp, seed, text in units:
             result = deck_ga_db.parse_result_row(text or "")
-            if (opp not in active or result is None or not result_counts(result)
+            if (opp == name or opp not in active or result is None or not result_counts(result)
                     or result["winnerBot"] not in ("", name, opp)):
                 continue
             seat0 = result["seat0Bot"] == name
@@ -3532,7 +3540,8 @@ class C2State:
             key = (name, opp, seed, seat0)
             if key not in seen:
                 seen.add(key)
-                rows.append(text)
+                rows[name].append(text)
+
         run_id = self.conn.execute(
             "SELECT run_id FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()[0]
         decks = {name: {} for name in names}
@@ -3542,12 +3551,15 @@ class C2State:
                     JOIN generations g ON g.gen_id=c.gen_id
                     WHERE g.run_id=? AND c.name IN ({placeholders})""", (run_id, *names)):
             decks[name][card] = count
-        stats = deck_ga.fitness_from_rows_detailed(
-            rows, names, expected_per_candidate=0, decks=decks, card_meta=self.card_meta,
-            lambda_consistency=config.fitness_lambda, size_penalty_k=config.size_penalty_k,
-            size_penalty_target=config.size_penalty_target, fitness_model=config.fitness_model)
-        for stat in stats.values():
-            stat["incomplete"] = set(stat["s_n_per_opp"]) != active
+        stats = {}
+        for name in names:
+            stat = deck_ga.fitness_from_rows_detailed(
+                rows[name], [name], expected_per_candidate=0, decks=decks,
+                card_meta=self.card_meta, lambda_consistency=config.fitness_lambda,
+                size_penalty_k=config.size_penalty_k, size_penalty_target=config.size_penalty_target,
+                fitness_model=config.fitness_model)[name]
+            stat["incomplete"] = set(stat["s_n_per_opp"]) != active - {name}
+            stats[name] = stat
         return stats
 
     def _refresh_archive_history(self, epoch_id: int, config: EpochConfig,
@@ -3579,6 +3591,9 @@ class C2State:
                 "SELECT card_name, count FROM cards WHERE cand_id=?", (cand_id,)).fetchall())
             side = json.dumps({"name": inc["name"], "cards": cards})
             for index, opponent in enumerate(opponents):
+                if opponent["name"] == inc["name"]:
+                    continue
+
                 opp = json.dumps(opponent)
                 for game in range(count):
                     deck_a, deck_b = (side, opp) if game % 2 == 0 else (opp, side)
