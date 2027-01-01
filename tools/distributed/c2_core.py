@@ -37,6 +37,7 @@ import secrets
 import sqlite3
 import sys
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta, timezone
 from statistics import NormalDist
@@ -48,6 +49,11 @@ _GAME_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 from pathlib import Path
 
 import numpy as np
+
+if __package__:
+    from .replay_contract import VERSION as REPLAY_VERSION, result_proof, validate_effort
+else:
+    from replay_contract import VERSION as REPLAY_VERSION, result_proof, validate_effort
 
 HERE = Path(__file__).resolve().parent          # <repo>/tools/distributed
 TOOLS = HERE.parent                              # <repo>/tools
@@ -443,8 +449,15 @@ class EpochConfig:
     boundary_recalibrate_every: int = 1  # recalibrate MESB boundaries every K gens (PLAN.md §3.3)
     spec: dict | None = None            # PLAN.md hyperparameter spec profile (opt-in; supersedes funnel)
     name: str | None = None
+    effort: int | None = None          # null retains historical clock-limited execution
+    effort_version: str | None = None
 
     def validate(self) -> None:
+        try:
+            self.effort, self.effort_version = validate_effort(self.effort, self.effort_version)
+        except ValueError as exc:
+            raise C2Error(str(exc)) from exc
+
         if self.fitness_model not in (None, "legacy", "downside"):
             raise C2Error("fitness_model must be 'legacy' or 'downside'")
         if not self.seed_decks:
@@ -684,6 +697,8 @@ class C2State:
         v7 (user matches): user_decks / user_matches / match_games tables
         (in OPERATIONAL_SCHEMA, so CREATE TABLE IF NOT EXISTS covers the
         upgrade). Additive; the epoch pipeline never reads them.
+        v8 (replay): nullable effort/version on units and series, an enqueue
+        stamp for epoch units, and immutable build/card/profile cohort provenance.
         """
         wu_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(work_units)")}
         if "stage" not in wu_cols:
@@ -695,10 +710,47 @@ class C2State:
             self.conn.execute(
                 "ALTER TABLE work_units ADD COLUMN retries INTEGER NOT NULL DEFAULT 0")
         for table in ("work_units", "match_games"):
+            cols = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            for col, decl in (("effort", "INTEGER"), ("effort_version", "TEXT")):
+                if col not in cols:
+                    self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
+
             self.conn.execute(
                 f"CREATE INDEX IF NOT EXISTS idx_{table}_key_client_done "
                 f"ON {table}(key_id,client_id,completed_at) WHERE state='done'")
+            order = "work_id" if table == "work_units" else "match_id,game_index"
+            self.conn.execute(
+                f"CREATE INDEX IF NOT EXISTS idx_{table}_legacy_pending ON {table}({order}) "
+                "WHERE state='pending' AND effort IS NULL")
+        self.conn.execute("""
+            CREATE TABLE IF NOT EXISTS replay_cohorts (
+              kind TEXT NOT NULL,
+              cohort_id INTEGER NOT NULL,
+              provenance_json TEXT NOT NULL,
+              PRIMARY KEY (kind, cohort_id)
+            )""")
+        # Stamp every enqueue path once; existing units keep their historical inputs.
+        self.conn.execute(f"""
+            CREATE TRIGGER IF NOT EXISTS stamp_epoch_replay
+            AFTER INSERT ON work_units
+            WHEN NEW.effort IS NULL AND (
+              SELECT json_extract(config_json, '$.effort')
+              FROM epochs WHERE epoch_id=NEW.epoch_id
+            ) IS NOT NULL
+            BEGIN
+              UPDATE work_units SET
+                effort=(SELECT json_extract(config_json, '$.effort')
+                        FROM epochs WHERE epoch_id=NEW.epoch_id),
+                effort_version=COALESCE(
+                  (SELECT json_extract(config_json, '$.effort_version')
+                   FROM epochs WHERE epoch_id=NEW.epoch_id), '{REPLAY_VERSION}')
+              WHERE work_id=NEW.work_id;
+            END""")
         um_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(user_matches)")}
+        for col, decl in (("effort", "INTEGER"), ("effort_version", "TEXT")):
+            if col not in um_cols:
+                self.conn.execute(f"ALTER TABLE user_matches ADD COLUMN {col} {decl}")
+
         if "kind" not in um_cols:
             self.conn.execute(
                 "ALTER TABLE user_matches ADD COLUMN kind TEXT NOT NULL DEFAULT 'user'")
@@ -1306,13 +1358,14 @@ class C2State:
         return len(expired)
 
     def _retry_unit(self, work_id: int, kind: str, why: str) -> bool:
-        """Requeue an epoch unit with a longer timeout (`timeout`) or a fresh
-        seed (`reseed`). False once its retries are spent or its generation is
-        over. Caller holds the lock and commits."""
+        """Requeue a legacy epoch unit with a longer timeout or a fresh seed.
+        False for immutable replays, spent retries or a finished generation.
+        Caller holds the lock and commits."""
         unit = self.conn.execute(
             """SELECT w.seed, w.timeout_sec FROM work_units w
                JOIN epochs e ON e.epoch_id=w.epoch_id
-               WHERE w.work_id=? AND w.retries<? AND e.status='running'
+               WHERE w.work_id=? AND w.effort IS NULL
+                 AND w.retries<? AND e.status='running'
                  AND w.generation>=e.current_generation""",
             (work_id, MAX_GAME_RETRIES)).fetchone()
         if unit is None:
@@ -1417,12 +1470,16 @@ class C2State:
         return n
 
     def assign_work(self, client_id: str, capacity: int,
-                    key_id: int | None = None) -> list[dict]:
+                    key_id: int | None = None, replay_version: str | None = None) -> list[dict]:
         """Lease up to `capacity` pending units (FIFO) to `client_id`.
 
         `key_id` (when the requester authenticated with an api key) is stamped
         on the unit so its outcome attributes to that key on the leaderboard.
         """
+        if replay_version not in (None, REPLAY_VERSION):
+            raise C2Error("unsupported worker replay_version")
+
+        eligible = "effort IS NULL" if replay_version is None else "(effort IS NULL OR effort_version=?)"
         with self._lock:
             self.release_expired_leases()
             out: list[dict] = []
@@ -1432,11 +1489,13 @@ class C2State:
             # On-demand user matches lease ahead of epoch units, so a submitted
             # series starts playing without waiting for the evolution backlog.
             mrows = self.conn.execute(
-                """SELECT game_id, match_id, game_index, candidate, opp_name, seed,
-                          deck_a_json, deck_b_json, agent, max_turns, timeout_sec
+                f"""SELECT game_id, match_id, game_index, candidate, opp_name, seed,
+                          deck_a_json, deck_b_json, agent, max_turns, timeout_sec,
+                          effort, effort_version
                    FROM match_games WHERE state='pending'
+                     AND {eligible}
                    ORDER BY match_id, game_index LIMIT ?""",
-                (capacity,),
+                (capacity,) if replay_version is None else (replay_version, capacity),
             ).fetchall()
             for r in mrows:
                 self.conn.execute(
@@ -1449,13 +1508,17 @@ class C2State:
                     "candidate": r[3], "opponent": r[4], "seed": r[5],
                     "deck_a": json.loads(r[6]), "deck_b": json.loads(r[7]),
                     "agent": r[8], "max_turns": r[9], "timeout_sec": r[10],
+                    "effort": r[11], "effort_version": r[12],
                     "lease_sec": self.LEASE_SEC,
                 })
             rows = self.conn.execute(
-                """SELECT work_id, game_id, epoch_id, generation, candidate, opp_name, seed,
-                          deck_a_json, deck_b_json, agent, max_turns, timeout_sec
-                   FROM work_units WHERE state='pending' ORDER BY work_id LIMIT ?""",
-                (capacity - len(mrows),),
+                f"""SELECT work_id, game_id, epoch_id, generation, candidate, opp_name, seed,
+                          deck_a_json, deck_b_json, agent, max_turns, timeout_sec,
+                          effort, effort_version
+                   FROM work_units WHERE state='pending'
+                     AND {eligible} ORDER BY work_id LIMIT ?""",
+                (capacity - len(mrows),) if replay_version is None
+                else (replay_version, capacity - len(mrows)),
             ).fetchall()
             for r in rows:
                 self.conn.execute(
@@ -1470,6 +1533,7 @@ class C2State:
                 "candidate": r[4], "opponent": r[5], "seed": r[6],
                 "deck_a": json.loads(r[7]), "deck_b": json.loads(r[8]),
                 "agent": r[9], "max_turns": r[10], "timeout_sec": r[11],
+                "effort": r[12], "effort_version": r[13],
                 "lease_sec": self.LEASE_SEC,
             }
             for r in rows
@@ -1582,7 +1646,8 @@ class C2State:
         stream = metadata.pop("stream", None)
         with self._lock:
             unit = self.conn.execute(
-                "SELECT work_id, epoch_id, state, candidate, opp_name, seed, key_id "
+                "SELECT work_id, epoch_id, state, candidate, opp_name, seed, key_id, "
+                "effort, effort_version, row_text, metadata_json "
                 "FROM work_units WHERE game_id=?", (game_id,),
             ).fetchone()
             table, id_val = "work_units", None
@@ -1591,19 +1656,22 @@ class C2State:
             if unit is None:
                 # User-match games live in match_games (no epoch machinery).
                 munit = self.conn.execute(
-                    "SELECT game_id, state, candidate, opp_name, seed, key_id, match_id "
+                    "SELECT game_id, state, candidate, opp_name, seed, key_id, match_id, "
+                    "effort, effort_version, row_text, metadata_json "
                     "FROM match_games WHERE game_id=?", (game_id,),
                 ).fetchone()
                 if munit is None:
                     raise C2Error(f"unknown game_id {game_id!r}", 404)
                 table, id_val = "match_games", munit[0]
-                unit = (munit[0], None, munit[1], munit[2], munit[3], munit[4], munit[5])
+                unit = (munit[0], None, munit[1], munit[2], munit[3], munit[4], munit[5],
+                        *munit[7:])
                 tourney_match_id = munit[6]
             id_col = "work_id" if table == "work_units" else "game_id"
-            work_id, epoch_id, state, candidate, opp_name, seed, unit_key_id = unit
+            (work_id, epoch_id, state, candidate, opp_name, seed, unit_key_id,
+             effort, effort_version, prior_row, prior_metadata) = unit
             if table == "work_units":
                 id_val = work_id
-            if state == "done":
+            if state == "done" and effort is None:
                 return {"accepted": False, "reason": "already submitted"}
             parsed = deck_ga_db.parse_result_row(row)
             if parsed is None:
@@ -1616,29 +1684,89 @@ class C2State:
                     f"row does not match unit {game_id}: bots {sorted(bots)} seed {parsed['seed']}",
                     422,
                 )
+            if effort is None:
+                kind = retry_kind(parsed)
+                if (table == "work_units" and kind
+                        and self._retry_unit(work_id, kind, parsed["drawReason"])):
+                    self.conn.commit()
+                    return {"accepted": True, "reason": "requeued"}
 
-            kind = retry_kind(parsed)
-            if (table == "work_units" and kind
-                    and self._retry_unit(work_id, kind, parsed["drawReason"])):
+            cohort = None
+            if effort is not None:
+                if table == "work_units" and self._engine_root is not None:
+                    expected_commit = self.conn.execute(
+                        "SELECT r.engine_commit FROM runs r JOIN epochs e ON e.run_id=r.run_id "
+                        "WHERE e.epoch_id=?", (epoch_id,),
+                    ).fetchone()[0]
+                    actual_commit = metadata.get("engine_commit")
+                    if expected_commit and re.fullmatch(r"[0-9a-fA-F]{12,64}", expected_commit):
+                        if (not isinstance(actual_commit, str)
+                                or not re.fullmatch(r"[0-9a-fA-F]{12,64}", actual_commit)
+                                or not (actual_commit.lower().startswith(expected_commit.lower())
+                                        or expected_commit.lower().startswith(actual_commit.lower()))):
+                            raise C2Error("replay engine_commit differs from epoch revision", 422)
+
+                deck_a, deck_b, agent, max_turns = self.conn.execute(
+                    f"SELECT deck_a_json, deck_b_json, agent, max_turns "
+                    f"FROM {table} WHERE {id_col}=?", (id_val,),
+                ).fetchone()
+                try:
+                    canonical_result, provenance = result_proof({
+                        "effort": effort, "effort_version": effort_version, "seed": seed,
+                        "deck_a": json.loads(deck_a), "deck_b": json.loads(deck_b),
+                        "agent": agent, "max_turns": max_turns,
+                    }, row, metadata)
+                except (ValueError, TypeError, KeyError) as exc:
+                    raise C2Error(str(exc), 422) from exc
+
+                metadata["canonicalResultHash"] = canonical_result
+                if state == "done":
+                    if json.loads(prior_metadata or "{}").get("canonicalResultHash") != canonical_result:
+                        raise C2Error("conflicting replay result for completed game", 422)
+                    return {"accepted": False, "reason": "already submitted"}
+
+                kind = "epoch" if table == "work_units" else "match"
+                cohort_id = epoch_id if table == "work_units" else tourney_match_id
+                existing = self.conn.execute(
+                    "SELECT provenance_json FROM replay_cohorts WHERE kind=? AND cohort_id=?",
+                    (kind, cohort_id),
+                ).fetchone()
+                if existing is not None and json.loads(existing[0]) != provenance:
+                    raise C2Error("replay build/card/profile provenance differs from cohort", 422)
+
+                if existing is None:
+                    cohort = (kind, cohort_id, json.dumps(provenance))
+
+            with (self.conn if effort is not None else nullcontext()):
+                if cohort is not None:
+                    self.conn.execute(
+                        "INSERT INTO replay_cohorts(kind,cohort_id,provenance_json) VALUES(?,?,?)",
+                        cohort,
+                    )
+
+                self.conn.execute(
+                    f"""UPDATE {table} SET state='done', completed_at=?, row_text=?,
+                       metadata_json=?, client_id=?, error=NULL WHERE {id_col}=?""",
+                    (deck_ga_db._now(), row, json.dumps(metadata), client_id, id_val),
+                )
+
+                if unit_key_id is not None:
+                    # Attribute the finished game to the key that leased the unit.
+                    self._bump_key_stat(unit_key_id, client_id, "games_done")
+
+                if epoch_id is not None and effort is not None:
+                    self._ingest_game(epoch_id, row, game_id)
+
                 self.conn.commit()
-                return {"accepted": True, "reason": "requeued"}
 
-            self.conn.execute(
-                f"""UPDATE {table} SET state='done', completed_at=?, row_text=?,
-                   metadata_json=?, client_id=?, error=NULL WHERE {id_col}=?""",
-                (deck_ga_db._now(), row, json.dumps(metadata), client_id, id_val),
-            )
-            if unit_key_id is not None:
-                # Attribute the finished game to the key that leased the unit.
-                self._bump_key_stat(unit_key_id, client_id, "games_done")
-            self.conn.commit()
             if isinstance(stream, str) and stream:
                 self._store_stream(game_id, stream)
             if table == "match_games":
                 # A finished series game may complete a tournament matchup.
                 self._advance_tournaments_for_match(tourney_match_id)
             if epoch_id is not None:
-                self._ingest_game(epoch_id, row, game_id)
+                if effort is None:
+                    self._ingest_game(epoch_id, row, game_id)
                 self.check_generations(epoch_id, candidate=candidate, opponent=opp_name)
         return {"accepted": True, "reason": "ok"}
 
@@ -4347,6 +4475,7 @@ class C2State:
 
     def create_match(self, key_id: int | None, deck_a_ref, deck_b_ref, games,
                      kind: str = "user", agent: str | None = None, *,
+                     effort: int | None = None, effort_version: str | None = None,
                      _commit: bool = True) -> dict:
         """Queue an on-demand deck-vs-deck series (1..MAX_MATCH_GAMES games).
 
@@ -4357,6 +4486,11 @@ class C2State:
         if isinstance(games, bool) or not isinstance(games, int) \
                 or not (1 <= games <= MAX_MATCH_GAMES):
             raise C2Error(f"games must be an integer 1..{MAX_MATCH_GAMES}")
+        try:
+            effort, effort_version = validate_effort(effort, effort_version)
+        except ValueError as exc:
+            raise C2Error(str(exc)) from exc
+
         name_a, cards_a = self._resolve_match_deck(deck_a_ref, "deck_a")
         name_b, cards_b = self._resolve_match_deck(deck_b_ref, "deck_b")
         agent = agent or MATCH_AGENT
@@ -4378,10 +4512,10 @@ class C2State:
             cur = self.conn.execute(
                 """INSERT INTO user_matches(key_id, deck_a_name, deck_a_json,
                       deck_b_name, deck_b_json, games, agent, max_turns,
-                      timeout_sec, kind, created_at)
-                   VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                      timeout_sec, kind, created_at, effort, effort_version)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (key_id, name_a, json.dumps(deck_a), name_b, json.dumps(deck_b),
-                 games, agent, MATCH_MAX_TURNS, MATCH_TIMEOUT_SEC, kind, now),
+                 games, agent, MATCH_MAX_TURNS, MATCH_TIMEOUT_SEC, kind, now, effort, effort_version),
             )
             match_id = cur.lastrowid
             for i in range(games):
@@ -4390,12 +4524,12 @@ class C2State:
                 self.conn.execute(
                     """INSERT INTO match_games(game_id, match_id, game_index,
                           candidate, opp_name, seed, deck_a_json, deck_b_json,
-                          agent, max_turns, timeout_sec, created_at)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?)""",
+                          agent, max_turns, timeout_sec, created_at, effort, effort_version)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (f"m{match_id}-g{i}", match_id, i, name_a, name_b,
                      pool_seed_for(match_id, 0, i),
                      json.dumps(seat_a), json.dumps(seat_b),
-                     agent, MATCH_MAX_TURNS, MATCH_TIMEOUT_SEC, now),
+                     agent, MATCH_MAX_TURNS, MATCH_TIMEOUT_SEC, now, effort, effort_version),
                 )
             if _commit:
                 self.conn.commit()
@@ -4403,7 +4537,7 @@ class C2State:
 
     _MATCH_COLS = ("match_id, key_id, deck_a_name, deck_a_json, deck_b_name,"
                    " deck_b_json, games, agent, max_turns, timeout_sec,"
-                   " cancelled_at, kind, created_at")
+                   " cancelled_at, kind, created_at, effort, effort_version")
 
     def _match_status(self, m: dict) -> str:
         if m["cancelled_at"]:

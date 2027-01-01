@@ -86,6 +86,8 @@ class TestSingleConnection(CoreFixture):
 
     def test_open_transaction_does_not_block_ga_writes(self):
         epoch_id = self.state.create_epoch(self.small_config())["epoch_id"]
+        unit = self.state.assign_work("client-a", 1)[0]
+
         # Simulate the poison state: an uncommitted write transaction left
         # open on the main connection (failed writes never rolled back).
         self.state.conn.execute(
@@ -96,11 +98,12 @@ class TestSingleConnection(CoreFixture):
             # opened a second connection whose schema DDL waited out the busy
             # timeout on the open write transaction — same thread, deadlock —
             # and failed with "database is locked" after 30s.
-            self.state._ingest_game(epoch_id, "not-a-valid-row")
+            self.state._ingest_game(epoch_id, self.fake_row(unit), unit["game_id"])
         finally:
             if self.state.conn.in_transaction:
                 self.state.conn.rollback()
         self.assertFalse(self.state.conn.in_transaction)
+        self.assertEqual(self.state.conn.execute("SELECT COUNT(*) FROM games").fetchone()[0], 1)
 
 
 class TestBackpressure(_ServerFixture, unittest.TestCase):
