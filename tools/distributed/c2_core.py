@@ -1511,27 +1511,67 @@ class C2State:
                         continue
 
                     released += cur.rowcount
-
-                    # Stopping an epoch or cancelling a match drops only what was
-                    # pending then, so a unit released afterwards is dropped here.
-                    if table == "work_units":
-                        self.conn.execute(
-                            """UPDATE work_units SET state='failed', error='epoch stopped'
-                               WHERE game_id=? AND epoch_id IN
-                               (SELECT epoch_id FROM epochs WHERE status='stopped')""",
-                            (game_id,),
-                        )
-                    else:
-                        self.conn.execute(
-                            """DELETE FROM match_games WHERE game_id=? AND match_id IN
-                               (SELECT match_id FROM user_matches
-                                WHERE cancelled_at IS NOT NULL)""",
-                            (game_id,),
-                        )
+                    self._drop_if_cancelled(table, game_id)
 
             self.conn.commit()
 
         return released
+
+    def _drop_if_cancelled(self, table: str, game_id: str) -> None:
+        """Stopping an epoch or cancelling a match drops only what was pending
+        then, so a unit requeued afterwards is dropped here. Caller holds the lock."""
+        if table == "work_units":
+            self.conn.execute(
+                """UPDATE work_units SET state='failed', error='epoch stopped'
+                   WHERE game_id=? AND state='pending' AND epoch_id IN
+                   (SELECT epoch_id FROM epochs WHERE status='stopped')""",
+                (game_id,),
+            )
+        else:
+            self.conn.execute(
+                """DELETE FROM match_games WHERE game_id=? AND state='pending'
+                   AND match_id IN (SELECT match_id FROM user_matches
+                                    WHERE cancelled_at IS NOT NULL)""",
+                (game_id,),
+            )
+
+    def fail_leases(self, client_id: str, failures: list[tuple[str, str]]) -> int:
+        """Record games the engine raised an error on. Each is tried again at once,
+        up to MAX_ATTEMPTS, then fails for good without the timeout retries."""
+        recorded = 0
+
+        with self._lock:
+            for game_id, error in failures:
+                for table in ("work_units", "match_games"):
+                    unit = self.conn.execute(
+                        f"""SELECT attempts, key_id FROM {table}
+                            WHERE game_id=? AND client_id=? AND state='assigned'""",
+                        (game_id, client_id),
+                    ).fetchone()
+
+                    if unit is None:
+                        continue
+
+                    attempts, key_id = unit
+                    state = "failed" if attempts >= self.MAX_ATTEMPTS else "pending"
+                    self.conn.execute(
+                        f"""UPDATE {table} SET state=?, error=?, client_id=NULL,
+                           lease_until=NULL, assigned_at=NULL WHERE game_id=?""",
+                        (state, f"engine error: {error[:500]}", game_id),
+                    )
+                    recorded += 1
+
+                    if state == "failed" and key_id is not None:
+                        self._bump_key_stat(key_id, client_id, "games_failed")
+
+                    self._drop_if_cancelled(table, game_id)
+
+            self.conn.commit()
+
+            # Advances any tournament waiting on a match game that just failed.
+            self.release_expired_leases()
+
+        return recorded
 
     def submit_result(self, game_id: str, client_id: str, row: str,
                       metadata: dict | None = None) -> dict:

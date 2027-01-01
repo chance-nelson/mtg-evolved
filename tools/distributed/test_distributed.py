@@ -30,7 +30,8 @@ from c2_core import (MAX_GAME_RETRIES, MAX_RETRY_TIMEOUT_SEC, C2Error, C2State,
                      EpochConfig, pool_seed_for)
 import deck_ga_db
 from c2_server import build_server
-from client import ClientError, FairShare, GameClient, PoolRunner, RefillPolicy, ServerPacer
+from client import (ClientError, DryRunSession, FairShare, GameClient, PoolRunner,
+                    RefillPolicy, ServerPacer)
 from mana_solver import build_land_table
 
 # A synthetic "implemented" set — small enough to reason about, realistic enough
@@ -317,6 +318,26 @@ class TestQueue(CoreFixture):
         self.state.stop_epoch(epoch_id)
         self.assertEqual(self.state.release_leases("client-a", ids), 2)
         self.assertEqual([r[0] for r in rows()], ["failed", "failed"])
+
+    def test_engine_errors_fail_after_max_attempts_without_retries(self):
+        epoch_id = self.state.create_epoch(self.small_config())["epoch_id"]
+        bad = self.state.assign_work("client-a", 1)[0]["game_id"]
+
+        def row():
+            return self.state.conn.execute(
+                "SELECT state, attempts, retries, error FROM work_units WHERE game_id=?",
+                (bad,)).fetchone()
+
+        self.assertEqual(self.state.fail_leases("client-b", [(bad, "boom")]), 0)
+
+        for _ in range(self.state.MAX_ATTEMPTS - 1):
+            self.assertEqual(self.state.fail_leases("client-a", [(bad, "boom")]), 1)
+            self.assertEqual(row()[0], "pending")
+            self.assertEqual(self.state.assign_work("client-a", 1)[0]["game_id"], bad)
+
+        self.state.fail_leases("client-a", [(bad, "boom")])
+        self.assertEqual(self.state.recover_bad_games(epoch_id)["requeued"], 0)
+        self.assertEqual(row(), ("failed", 3, 0, "engine error: boom"))
 
     def test_renew_leases_extends_only_own_units(self):
         self.state.create_epoch(self.small_config())
@@ -1223,6 +1244,31 @@ class TestServerHTTP(_ServerFixture, unittest.TestCase):
             "release-batch", 20, capacity=4, mode="batch",
             gradle_cmd=[sys.executable, "-c", "import time; time.sleep(600)"])
         self._stop_while_playing(client, requests)
+        self._post(f"/api/epochs/{epoch_id}/stop")
+
+    def test_pool_reports_engine_errors(self):
+        client, epoch_id, requests, _ = self._pool_client(
+            "error-pool", 4, capacity=2, dry_run=True, dry_run_game_sec=0.05)
+
+        def errored(session):
+            games, session._running = session._running, []
+            return [{"gameId": g["game_id"], "error": "boom"} for _, g in games]
+
+        with patch.object(DryRunSession, "finished", errored):
+            t = threading.Thread(target=client.run_forever)
+            t.start()
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline and not any(
+                        p == "/api/fail" for p, _, _ in requests):
+                    time.sleep(0.05)
+            finally:
+                client._shutdown.set()
+                t.join(timeout=20)
+
+        reports = [(b, r) for p, b, r in requests if p == "/api/fail"]
+        self.assertTrue(reports)
+        self.assertEqual(reports[0][1]["recorded"], len(reports[0][0]["failures"]))
         self._post(f"/api/epochs/{epoch_id}/stop")
 
     def test_shutdown_survives_a_server_without_release(self):

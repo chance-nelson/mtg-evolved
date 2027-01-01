@@ -26,9 +26,15 @@
                border-radius: 6px; padding: 5px 11px; font-size: 16px; line-height: 1; cursor: pointer; }
   #navbackdrop { display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, .5); z-index: 70; }
   #navbackdrop.open { display: block; }
-  #loginbar { margin-left: auto; display: flex; gap: 8px; align-items: center; }
-  #loginbar input { background: var(--bg); border: 1px solid var(--border); color: var(--text);
-                    padding: 5px 8px; border-radius: 6px; width: min(220px, 42vw); font: inherit; }
+  #logoutbtn { margin-left: auto; white-space: nowrap; }
+  #loginmodal { width: min(360px, calc(100vw - 32px)); padding: 20px; background: var(--panel);
+                color: var(--text); border: 1px solid var(--border); border-radius: 10px; }
+  #loginmodal::backdrop { background: rgba(0, 0, 0, .7); }
+  #loginmodal form { display: flex; flex-direction: column; gap: 12px; }
+  #loginmodal h2 { margin: 0; font-size: 15px; color: var(--accent); }
+  #loginmodal input { background: var(--bg); border: 1px solid var(--border); color: var(--text);
+                      padding: 8px 10px; border-radius: 6px; width: 100%; font: inherit; }
+  #loginmsg:empty { display: none; }
   button { background: #21262d; color: var(--text); border: 1px solid var(--border);
            padding: 5px 12px; border-radius: 6px; cursor: pointer; font: inherit; }
   button:hover { border-color: var(--accent); color: var(--accent); }
@@ -294,6 +300,18 @@
     #zoombar button { min-width: 34px; min-height: 34px; padding: 4px 10px; }
     /* Long status/error strings must wrap, not stretch the header. */
     #statusdot { white-space: normal; overflow-wrap: anywhere; }
+    /* Logout stays top right; the status items wrap to a second row. */
+    #statusdot, #modebadge, #autolabel { order: 1; }
+
+    /* Floated heading buttons must not overlap the card body. */
+    .card h3 { display: flow-root; }
+    .kv { grid-template-columns: minmax(0, 1fr); }
+    .kv span { overflow-wrap: anywhere; }
+    /* Wide tables scroll on their own, leaving headings and notes in place. */
+    .card > table, .card > * > table { display: block; overflow-x: auto; }
+    .card input { min-width: 0; }
+    .card label { max-width: 100%; }
+    .card input[type=file], .card label select { max-width: 100% !important; }
   }
   /* Touch devices: iOS keeps :hover sticky after a tap — a stuck card zoom
      is worse than no zoom, so disable the hover magnifier where hover
@@ -344,12 +362,17 @@
   <h1>&#x2b21; MTG Evolved</h1>
   <span id="statusdot"></span>
   <span id="modebadge" class="chip static" style="display:none"></span>
-  <div id="loginbar">
-    <input id="token" type="password" placeholder="server token or API key" autocomplete="off">
-    <button id="loginbtn" class="primary">Login</button>
-  </div>
   <label id="autolabel" style="display:none"><input id="autochk" type="checkbox" checked> auto 5s</label>
+  <button id="logoutbtn" style="display:none">Logout</button>
 </header>
+<dialog id="loginmodal">
+  <form id="loginform">
+    <h2>Log in</h2>
+    <input id="token" type="password" aria-label="Server token or API key" placeholder="server token or API key" autocomplete="off">
+    <div id="loginmsg" class="err"></div>
+    <button type="submit" class="primary">Login</button>
+  </form>
+</dialog>
 <div id="navbackdrop" onclick="closeNav()"></div>
 <div id="layout">
   <nav id="sidebar">
@@ -401,7 +424,7 @@ document.addEventListener("click", (e) => {
   if (t && t.closest && t.closest("#sidebar") && $("sidebar").classList.contains("navopen")) closeNav();
 });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeNav(); });
-let TOKEN = sessionStorage.getItem("c2-token") || "";
+let TOKEN = localStorage.getItem("c2-token") || "";
 let VIEW = null;            // {kind:"overview"} | {kind:"epoch", id} | {kind:"lineage", runId, name} | {kind:"game", gameId}
 let AUTO_TIMER = null;
 let IS_ADMIN = false;       // server token vs read-only api-key login
@@ -439,10 +462,20 @@ async function api(path) {
 }
 
 function showLogin(msg) {
-  $("loginbar").style.display = "flex";
   $("autolabel").style.display = "none";
-  $("statusdot").innerHTML = msg ? `<span class="err">${msg}</span>` : "";
+  $("logoutbtn").style.display = "none";
+  $("statusdot").textContent = "";
+  $("loginmsg").textContent = msg || "";
   stopAuto();
+
+  if (!$("loginmodal").open) $("loginmodal").showModal();
+}
+
+function showSignedIn() {
+  $("loginmodal").close();
+  $("token").value = "";
+  $("autolabel").style.display = "flex";
+  $("logoutbtn").style.display = "";
 }
 
 async function tryLogin() {
@@ -451,9 +484,8 @@ async function tryLogin() {
   try {
     const ov = await api("/admin/api/overview");
     const sess = await api("/admin/api/session");
-    sessionStorage.setItem("c2-token", TOKEN);
-    $("loginbar").style.display = "none";
-    $("autolabel").style.display = "flex";
+    localStorage.setItem("c2-token", TOKEN);
+    showSignedIn();
     $("statusdot").textContent = "connected";
     OVERVIEW = ov;
     applySession(sess);
@@ -463,8 +495,16 @@ async function tryLogin() {
   } catch (e) { if (e.message !== "401") showLogin("error: " + e.message); }
 }
 
-$("loginbtn").onclick = tryLogin;
-$("token").addEventListener("keydown", (e) => { if (e.key === "Enter") tryLogin(); });
+$("loginform").addEventListener("submit", (e) => { e.preventDefault(); tryLogin(); });
+$("loginmodal").addEventListener("cancel", (e) => e.preventDefault());  // Escape
+// A repeated Escape can close a dialog despite the cancel handler.
+$("loginmodal").addEventListener("close", () => {
+  if ($("logoutbtn").style.display === "none") $("loginmodal").showModal();
+});
+$("logoutbtn").onclick = () => {
+  localStorage.removeItem("c2-token");
+  location.reload();
+};
 
 // ---------- helpers ----------
 function fitColor(f) {
@@ -5191,14 +5231,18 @@ window.addEventListener("hashchange", () => {
   try {
     const ov = await api("/admin/api/overview");
     const sess = await api("/admin/api/session");
-    $("loginbar").style.display = "none";
-    $("autolabel").style.display = "flex";
+    showSignedIn();
     OVERVIEW = ov;
     applySession(sess);
     renderSidebar();
     applyRoute(location.hash || "#overview");  // deep link lands on its view
     startAuto();
-  } catch (e) { showLogin(""); }
+  } catch (e) {
+    if (e.message === "401") return;
+
+    $("token").value = TOKEN;  // keep the stored key so Login retries it
+    showLogin("error: " + e.message);
+  }
 })();
 </script>
 </body>

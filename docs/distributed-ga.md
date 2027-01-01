@@ -101,6 +101,7 @@ api-key management endpoints and epoch mutations reject keys with 403.
 | `POST /api/work` | `{client_id, capacity}` | `{games: [unit...], lease_sec}` — leases up to `capacity` units, FIFO |
 | `POST /api/renew` | `{client_id, game_ids}` | `{renewed}` — extends leases on in-flight units |
 | `POST /api/release` | `{client_id, game_ids}` | `{released}` — requeues the caller's unfinished units without counting the attempt |
+| `POST /api/fail` | `{client_id, failures: [{game_id, error}]}` | `{recorded}` — the engine raised on these units; requeued at once, failed after `max_attempts` |
 | `POST /api/results` | `{client_id, results: [{game_id, row, metadata?}]}` | `{accepted: [...], rejected: [{game_id, reason}]}` |
 | `POST /api/epochs` | epoch config fields (see `EpochConfig`) | `{epoch_id, run_id, run_dir}` |
 | `GET /api/epochs`, `GET /api/epochs/<id>` | — | status + queue counts per generation |
@@ -132,8 +133,9 @@ in a local run.
 `GET /admin` serves a single-file web panel (no external dependencies — it
 ships as `tools/distributed/admin.html` and is baked into the `mtg-c2` image).
 Log in with the server token (full access) or any valid API key (read-only:
-the API-keys view and its controls are hidden). The credential is stored in
-`sessionStorage`; the page itself is open, but every data API requires
+the API-keys view and its controls are hidden). The credential is kept in the
+browser's `localStorage` until you press **Logout**, so avoid logging in on
+shared machines; the page itself is open, but every data API requires
 `X-C2-Token`.
 On a remote box, reach it through an SSH tunnel:
 
@@ -292,6 +294,12 @@ no poll until the batch's slowest game is done.
   3). An epoch game is then retried (below); a user-match game fails loudly with
   `error='lease expired after N attempts'` —
   failures are visible in the DB, never silently dropped.
+- **Errored games.** A worker reports a game the engine raised on with
+  `POST /api/fail`. It is tried again up to `max_attempts` times and then fails
+  with `error='engine error: …'`, without the retries below. Older workers stay
+  silent, so those games still look like an expired lease until they update.
+  Attractions are left out of the card pool: the engine rejects them in a
+  library.
 - **Game retries.** An epoch game that did not finish for a reason other than
   an engine error is requeued up to 3 times before it counts against its
   candidate. A wall-clock `timeout(...)` or exhausted lease keeps the seed and

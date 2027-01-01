@@ -33,14 +33,27 @@ import argentum_target
 
 
 def implemented_names(repo: str) -> set:
-    """Every card name declared in the engine tree."""
+    """Every card name declared in the engine tree that a deck can play."""
     # Card definitions are `card("Name")`; basic lands are `basicLand("Plains")`.
+    names = r'(?:card|basicLand)\("([^"]+)"\)'
+    sources = ["-g", "*.kt", "-g", "!**/tests/**", os.path.join(repo, "mtg-sets")]
     out = subprocess.run(
-        ["rg", "-o", "--no-filename", "-g", "*.kt", "-g", "!**/tests/**",
-         r'(?:card|basicLand)\("([^"]+)"\)', "-r", "$1", os.path.join(repo, "mtg-sets")],
+        ["rg", "-o", "--no-filename", names, "-r", "$1", *sources],
         capture_output=True, text=True, check=True,
     ).stdout
-    return {line for line in out.splitlines() if line}
+
+    # Attractions have their own deck; the engine throws on one in a library.
+    attractions = subprocess.run(
+        ["rg", "-l", r'typeLine = "[^"]*\bAttraction\b', *sources],
+        capture_output=True, text=True,
+    ).stdout.splitlines()
+    excluded = set()
+
+    for path in attractions:
+        with open(path, encoding="utf-8") as fp:
+            excluded.update(re.findall(names, fp.read()))
+
+    return {line for line in out.splitlines() if line} - excluded
 
 
 def read_decks(dck_dir: str) -> dict:

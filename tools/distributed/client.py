@@ -35,6 +35,10 @@ hands unfinished games back with POST /api/release, which requeues them at once
 without counting the attempt. A server without that endpoint lets the leases
 expire instead.
 
+Games the engine raises an error on are reported with POST /api/fail, so they
+are not mistaken for a worker dropping out. A server without that endpoint
+again lets the leases expire.
+
 `--dry-run` swaps the engine for a deterministic fake: useful for testing the
 client/server loop and the Docker wiring without the engine, and for CI.
 
@@ -583,6 +587,15 @@ class GameClient:
 
         self.log(f"released {resp.get('released', 0)}/{len(game_ids)} unfinished games")
 
+    def _report_errors(self, failures: list[dict]) -> None:
+        """Tell the server which games raised. Best effort, like `_release`."""
+        try:
+            self._request("/api/fail", {"client_id": self.client_id,
+                                        "failures": failures}, timeout=5.0)
+        except ClientError as exc:
+            self.log(f"could not report {len(failures)} failed games, "
+                     f"leaving their leases to expire: {exc}")
+
     def _new_run_dir(self) -> Path:
         self.batch_count += 1
         # Hostname + session prefixed: scaled containers may share a work volume,
@@ -934,6 +947,7 @@ class PoolRunner:
         busy = len(self.running)
         slot_sec = busy * elapsed if self.session_games else 0.0
         finished = 0
+        errors = []
         for item in self.session.finished():
             fed_at = self.running.pop(item["gameId"], None)
             if fed_at is None:
@@ -952,7 +966,11 @@ class PoolRunner:
                     slot_sec = busy * min(self._game_sec(item["row"]), now - fed_at)
             else:
                 self.c.log(f"game {item['gameId']} failed: {item['error']}")
+                errors.append({"game_id": item["gameId"], "error": item["error"]})
             self.session_games += 1
+        # Not to a struggling server: the lease expiring covers a lost report.
+        if errors and not self.pacer.failures:
+            self.c._report_errors(errors)
         if slot_sec or finished:
             self.policy.observe(slot_sec, finished, elapsed)
         if self.running:
