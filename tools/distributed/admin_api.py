@@ -11,6 +11,7 @@ import json
 import sqlite3
 import sys
 import time
+from contextlib import closing, contextmanager
 from dataclasses import asdict
 from datetime import UTC, datetime, timedelta, timezone
 from itertools import combinations
@@ -35,6 +36,18 @@ def _rows(conn: sqlite3.Connection, sql: str, args=()) -> list[dict]:
         return [dict(r) for r in conn.execute(sql, args)]
     finally:
         conn.row_factory = None
+
+
+@contextmanager
+def _read_snapshot(state):
+    if str(state.db_path) == ":memory:":
+        with state._lock:
+            yield state.conn
+    else:
+        uri = state.db_path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
+            conn.execute("BEGIN")
+            yield conn
 
 
 # --- caches for the expensive read-only computations ------------------------
@@ -682,11 +695,10 @@ def candidate(state, cand_id: int) -> dict:
     # Match-view links: which work unit (if any) played this game, and whether
     # its jsonl action stream was uploaded. Filesystem checks stay outside the
     # DB lock; a missing stream file simply means the row isn't watchable yet.
-    streams_dir = state.data_dir / "streams"
     for g in games:
         g["unit_game_id"] = wu_map.get((g["opp_name"], g["seed"]))
         g["has_stream"] = bool(g["unit_game_id"]) and \
-            (streams_dir / f"{g['unit_game_id']}.jsonl").is_file()
+            state.game_stream_file(g["unit_game_id"]) is not None
     # Ancestors: BFS up the parent links (visited guards against data errors).
     ancestors, queue_, seen = [], [me["name"]], {me["name"]}
     while queue_:
@@ -1079,10 +1091,23 @@ def pool_deck(state, epoch_id: int, ref: str) -> dict:
             break
     if target is None:
         raise C2Error(f"unknown pool deck {ref!r} for epoch {epoch_id}", 404)
-    # Raw names (no engine resolution): the panel shows and downloads the
-    # deck exactly as the .dck file stores it.
-    name, counts = deck_ga.read_dck(Path(target))
-    cards = [{"card": c, "count": n, "is_land": int(_is_basic_land(c))}
+    name = names[target_ref]
+    with state._lock:
+        unit = state.conn.execute(
+            "SELECT deck_a_json, deck_b_json FROM work_units "
+            "WHERE epoch_id=? AND opp_name=? LIMIT 1", (epoch_id, target_ref)).fetchone()
+    counts = None
+    if unit:
+        for side in unit:
+            deck = json.loads(side)
+            if deck.get("name") == target_ref:
+                counts = deck.get("cards")
+                break
+    if counts is None:
+        _, counts = deck_ga.read_dck(Path(target))
+    meta = state.card_meta
+    cards = [{"card": c, "count": n,
+              "is_land": int(_is_basic_land(c) or "Land" in (meta.get(c) or {}).get("types", []))}
              for c, n in sorted(counts.items(), key=lambda x: (-x[1], x[0]))]
     return {"epoch_id": epoch_id, "ref": target_ref, "name": name,
             "file": str(target), "cards": cards}
@@ -1096,8 +1121,6 @@ def deck_analytics(state, epoch_id: int, cand_id: int) -> dict:
     Everything is derived from the cards table + the card metadata the mana
     solver already loads; nothing here mutates state."""
     with state._lock:
-        erow = state.conn.execute(
-            "SELECT config_json FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()
         crows = _rows(state.conn,
             "SELECT card_name, count, is_land FROM cards WHERE cand_id=?", (cand_id,))
         crow = state.conn.execute(
@@ -1112,6 +1135,14 @@ def deck_analytics(state, epoch_id: int, cand_id: int) -> dict:
             "SELECT AVG(t) FROM (SELECT SUM(count) AS t FROM cards "
             "WHERE cand_id IN (SELECT cand_id FROM candidates WHERE run_id=?) "
             "GROUP BY cand_id)", (crow[2],)).fetchone()[0]
+    return _deck_composition(state, epoch_id, crows, cand_id, crow[1], am, mean_size)
+
+
+def _deck_composition(state, epoch_id, crows, cand_id=None, fitness=None, am=None,
+                      mean_size=None):
+    with state._lock:
+        erow = state.conn.execute(
+            "SELECT config_json FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()
     try:
         cfg = json.loads(erow[0]) if erow and erow[0] else {}
     except (ValueError, TypeError):
@@ -1170,11 +1201,107 @@ def deck_analytics(state, epoch_id: int, cand_id: int) -> dict:
         "size_penalty_k": k, "size_penalty_target": target_size,
         "size_penalty": round(k * max(0, total - target_size), 4) if k else 0.0,
         "epoch_mean_size": round(mean_size, 1) if mean_size else None,
-        "fitness": crow[1],
+        "fitness": fitness,
     }
 
 
-def nearest_decks(state, epoch_id: int, cand_id: int, k: int = 5) -> dict:
+def pool_deck_insights(state, epoch_id: int, ref: str) -> dict:
+    """Pool-perspective results against all candidates in this epoch."""
+    deck = pool_deck(state, epoch_id, ref)
+    ref = deck["ref"]
+    crows = [{"card_name": c["card"], "count": c["count"], "is_land": c["is_land"]}
+             for c in deck["cards"]]
+    composition = _deck_composition(state, epoch_id, crows)
+    run_id = _epoch_run_id(state, epoch_id)
+    with _read_snapshot(state) as conn:
+        shared_run = conn.execute(
+            "SELECT COUNT(*) FROM epochs WHERE run_id=?", (run_id,)).fetchone()[0] > 1
+        scope = (""" AND EXISTS (SELECT 1 FROM work_units w
+                     WHERE w.epoch_id=? AND w.generation=gen.idx AND w.candidate=c.name
+                       AND w.opp_name=g.opp_name AND w.seed=g.seed)""" if shared_run else "")
+        args = (run_id, ref, epoch_id) if shared_run else (run_id, ref)
+        rows = _rows(conn, """
+            SELECT c.cand_id, c.name, gen.idx AS generation, g.seat, g.outcome,
+                   CASE WHEN COALESCE(g.turns, 0)<=10 THEN 0
+                        WHEN g.turns<=20 THEN 1 WHEN g.turns<=30 THEN 2
+                        WHEN g.turns<=40 THEN 3 ELSE 4 END AS turn_bucket,
+                   COUNT(*) AS n, SUM(CASE WHEN g.illegal_count>0 THEN 1 ELSE 0 END) AS illegal,
+                   SUM(CASE WHEN g.salvaged THEN 1 ELSE 0 END) AS salvaged
+              FROM generations gen JOIN games g ON g.gen_id=gen.gen_id
+              JOIN candidates c ON c.cand_id=g.cand_id
+             WHERE gen.run_id=? AND g.opp_name=?
+        """ + scope + """
+             GROUP BY c.cand_id, gen.idx, g.seat, g.outcome, turn_bucket
+        """, args)
+        recent = _rows(conn, """
+            SELECT c.name AS opp_name, c.cand_id, gen.idx AS generation,
+                   g.seed, g.seat, g.outcome, g.turns, g.actions, g.duration_ms,
+                   g.illegal_count, g.draw_reason, g.exception, g.salvaged
+              FROM games g JOIN candidates c ON c.cand_id=g.cand_id
+              JOIN generations gen ON gen.gen_id=g.gen_id
+             WHERE g.run_id=? AND g.opp_name=?
+        """ + scope + """
+             ORDER BY g.game_id DESC LIMIT 100
+        """, args)
+        draw_reasons = _rows(conn, """
+            SELECT COALESCE(NULLIF(g.draw_reason, ''), NULLIF(g.exception, ''), 'undecided') AS reason,
+                   COUNT(*) AS n
+              FROM generations gen JOIN games g ON g.gen_id=gen.gen_id
+              JOIN candidates c ON c.cand_id=g.cand_id
+             WHERE gen.run_id=? AND g.opp_name=? AND g.outcome='draw'
+        """ + scope + """
+             GROUP BY reason ORDER BY n DESC, reason LIMIT 10
+        """, args)
+        for game in recent:
+            unit = conn.execute("""
+                SELECT game_id FROM work_units
+                 WHERE epoch_id=? AND generation=? AND candidate=? AND opp_name=?
+                   AND state='done' AND seed=? LIMIT 1
+            """, (epoch_id, game["generation"], game["opp_name"], ref, game["seed"])).fetchone()
+            game["unit_game_id"] = unit[0] if unit else None
+
+    summary = {"games": 0, "wins": 0, "losses": 0, "draws": 0, "unknown": 0,
+               "seats": [{"wins": 0, "losses": 0}, {"wins": 0, "losses": 0}],
+               "turns": [0] * 5, "illegal": 0, "salvaged": 0,
+               "draw_reasons": draw_reasons, "shared_run": shared_run}
+    by_candidate = {}
+    inverse = {"win": "losses", "loss": "wins", "draw": "draws"}
+    for row in rows:
+        n = row["n"]
+        outcome = inverse.get(row["outcome"], "unknown")
+        summary["games"] += n
+        summary[outcome] += n
+        summary["illegal"] += row["illegal"]
+        summary["salvaged"] += row["salvaged"]
+        if outcome in ("wins", "losses"):
+            summary["turns"][row["turn_bucket"]] += n
+            if row["seat"] in (0, 1):
+                summary["seats"][1 - row["seat"]][outcome] += n
+        candidate = by_candidate.setdefault(row["cand_id"], {
+            "cand_id": row["cand_id"], "name": row["name"], "generation": row["generation"],
+            "games": 0, "wins": 0, "losses": 0, "draws": 0, "unknown": 0})
+        candidate["games"] += n
+        candidate[outcome] += n
+    for game in recent:
+        game["seat"] = 1 - game["seat"] if game["seat"] in (0, 1) else None
+        game["outcome"] = {"win": "loss", "loss": "win"}.get(game["outcome"], game["outcome"])
+        game["has_stream"] = bool(game["unit_game_id"]) and \
+            state.game_stream_file(game["unit_game_id"]) is not None
+    opponents = list(by_candidate.values())
+
+    def opponent_key(o):
+        decided = o["wins"] + o["losses"] + o["draws"]
+        return (-(o["wins"] + 0.5 * o["draws"]) / decided if decided else 1,
+                o["name"])
+
+    opponents.sort(key=opponent_key)
+    return {"deck": deck, "composition": composition, "summary": summary,
+            "opponents": opponents[:10] + opponents[max(10, len(opponents) - 10):],
+            "opponent_count": len(opponents), "games": recent}
+
+
+def nearest_decks(state, epoch_id: int, cand_id: int | None, k: int = 5,
+                  ref: str | None = None) -> dict:
     """The k most similar decks in the epoch by mean card-embedding cosine
     (the .mtgvec corpus). Candidates are immutable, so results cache per
     (epoch, candidate) until restart; the cache is capped."""
@@ -1182,19 +1309,21 @@ def nearest_decks(state, epoch_id: int, cand_id: int, k: int = 5) -> dict:
     cache = getattr(state, "_nearest_cache", None)
     if cache is None:
         cache = state._nearest_cache = {}
-    key = (epoch_id, cand_id, k)
+    pool = pool_deck(state, epoch_id, ref) if ref is not None else None
+    key = (epoch_id, cand_id, pool["ref"] if pool else None, k)
     if key in cache:
         return cache[key]
     with state._lock:
         run_id = _epoch_run_id(state, epoch_id)
-        target = [r["card_name"] for r in _rows(state.conn,
-            "SELECT card_name FROM cards WHERE cand_id=?", (cand_id,))]
+        target = ([c["card"] for c in pool["cards"]] if pool else
+                  [r["card_name"] for r in _rows(state.conn,
+                   "SELECT card_name FROM cards WHERE cand_id=?", (cand_id,))])
         others = _rows(state.conn,
             "SELECT c.cand_id, c.name, c.fitness, g.idx AS gen, cc.card_name "
             "FROM candidates c JOIN generations g ON g.gen_id=c.gen_id "
             "JOIN cards cc ON cc.cand_id=c.cand_id "
             "WHERE c.run_id=? AND c.cand_id<>? ORDER BY c.cand_id",
-            (run_id, cand_id))
+            (run_id, cand_id if cand_id is not None else -1))
     g = state.graph
     if not hasattr(g, "unit") or g.unit is None or not target:
         payload = {"decks": [], "total": 0,

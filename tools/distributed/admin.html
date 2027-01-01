@@ -2087,9 +2087,10 @@ function championChipsHtml(champs) {
   }).join("");
 }
 
-function fileListHtml(label, files) {
+function fileListHtml(label, files, poolEpoch = null) {
   return `<details style="margin:0"><summary>${label} (${files.length})</summary>
-    ${files.map((f) => esc(f.split("/").pop())).join(", ")}</details>`;
+    ${files.map((f, i) => poolEpoch == null ? esc(f.split("/").pop()) :
+      `<span class="clickable" onclick="openPoolDeck(${poolEpoch}, 'ref${i}')">${esc(f.split("/").pop())}</span>`).join(", ")}</details>`;
 }
 
 // Occurrences of each value, most common first.
@@ -2218,7 +2219,7 @@ async function openEpoch(id, keepDrawer) {
           <span class="k">seed / breeding_seed</span><span>${d.config.seed} / ${d.config.breeding_seed ?? 0}</span>
           <span class="k">elites / mutations</span><span>${d.config.elites} / ${d.config.mutations_per_child}</span>
           <span class="k">seed decks</span>${fileListHtml("Seed decks", d.seed_decks)}
-          <span class="k">pool</span>${fileListHtml("Pool decks", d.pool)}
+          <span class="k">pool</span>${fileListHtml("Pool decks", d.pool, d.epoch_id)}
         </div>
       </div>
       ${breedControlsHtml(d)}
@@ -2287,6 +2288,7 @@ async function openEpoch(id, keepDrawer) {
         ${(d.pool_decklists || []).map((s) => `
           <details><summary>pool ${esc(s.name)} — ${esc((s.file || "").split("/").pop())}
             ${s.cards.length ? "" : '<span class="muted">(not queued yet)</span>'}</summary>
+          <button onclick="openPoolDeck(${d.epoch_id}, ${esc(JSON.stringify(s.name))})">View deck &amp; insights</button>
           ${s.cards.length ? deckListCards(s.cards) : ""}</details>`).join("")}
         </details>
       </div>`;
@@ -4190,26 +4192,31 @@ function deckDownloadRow() {
   </div>`;
 }
 
-// Simple deck panel for decks without a candidate drawer (pool decks,
-// user-match decks): decklist + downloads.
-function renderDeckDrawer(d) {
+// Simple deck panel for pool and user-match decks.
+function renderDeckDrawer(d, insights = null) {
   const entries = d.cards || [];
   const lands = entries.filter((c) => c.is_land);
   const nonlands = entries.filter((c) => !c.is_land);
   const total = entries.reduce((acc, c) => acc + c.count, 0);
   DECK_DL = { name: d.name, entries: entries.map((c) => ({ card: c.card, count: c.count })) };
+  if (insights) HIST_DL = { name: d.name, games: insights.games };
   $("drawer").innerHTML = `
     <button class="close" onclick="closeDrawer()">\u2715</button>
+    ${insights ? `<button class="close cfexpand" onclick="openPoolFull(${d.epoch_id}, ${esc(JSON.stringify(d.ref))})" title="full-screen pool deck view">⛶</button>` : ""}
     <h3>${esc(d.name)}</h3>
     <div class="muted">${d.file ? esc(String(d.file).split("/").pop()) + " \u00b7 " : ""}${total} cards \u00b7
       ${lands.reduce((acc, c) => acc + c.count, 0)} lands</div>
+    ${insights ? poolSummaryHtml(insights.summary, d.epoch_id) : ""}
     ${deckDownloadRow()}
     <div class="card" style="padding:10px">
       <h3>Deck (${nonlands.length} nonland \u00b7 ${lands.length} land entries)</h3>
       <div class="deckcols">${nonlands.map(deckRow).join("")}</div>
       ${lands.length ? `<div class="muted" style="margin:6px 0 2px">lands</div>
       <div class="deckcols">${lands.map(deckRow).join("")}</div>` : ""}
-    </div>`;
+    </div>
+    ${insights ? `<div class="card" style="padding:10px"><h3>Against candidates</h3>${poolOpponentsHtml(insights)}</div>
+      <div class="card" style="padding:10px"><h3>Recent games (${insights.games.length} of ${insights.summary.games})${histExportRow()}</h3>
+      <div class="scroll">${poolGamesHtml(insights.games)}</div></div>` : ""}`;
   $("drawer").classList.add("open");
   queueCardImages(entries.map((c) => c.card));
 }
@@ -4219,12 +4226,19 @@ const _deckDrawerErr = (e) => `<button class="close" onclick="closeDrawer()">\u2
 
 async function openPoolDeck(epochId, ref) {
   const gen = ++DRAWER_GEN;
+  DRAWER_CTX = null;
   $("drawer").innerHTML = `<div class="loadingcard"><span class="spinner"></span>Loading deck\u2026</div>`;
   $("drawer").classList.add("open");
   try {
     const d = await api(`/admin/api/pool_deck?epoch=${epochId}&ref=${encodeURIComponent(ref)}`);
     if (gen !== DRAWER_GEN) return;
+    DRAWER_ROUTE_ID = `pool:${epochId}:${d.ref}`;
+    DRAWER_CTX = { poolEpoch: epochId, poolRef: d.ref };
+    syncHash(`#pool/${epochId}/${d.ref}`);
     renderDeckDrawer(d);
+    const insights = await api(`/admin/api/pool_insights?epoch=${epochId}&ref=${encodeURIComponent(d.ref)}`);
+    if (gen !== DRAWER_GEN) return;
+    renderDeckDrawer(insights.deck, insights);
   } catch (e) {
     if (gen !== DRAWER_GEN) return;
     $("drawer").innerHTML = _deckDrawerErr(e);
@@ -4436,6 +4450,7 @@ function closeGame() {
   VIEW = null;
   openOverview();
   if (DRAWER_CTX && DRAWER_CTX.candId) openCandidate(DRAWER_CTX.candId);
+  else if (DRAWER_CTX && DRAWER_CTX.poolEpoch) openPoolDeck(DRAWER_CTX.poolEpoch, DRAWER_CTX.poolRef);
 }
 
 document.addEventListener("keydown", (ev) => {
@@ -4465,6 +4480,108 @@ function closeFull() {
   } else {
     history.replaceState(null, "", MAIN_ROUTE);
     applyRoute(MAIN_ROUTE);
+  }
+}
+
+function poolSummaryHtml(s, epochId) {
+  const decided = s.wins + s.losses + s.draws;
+  const rate = decided ? `${(100 * (s.wins + 0.5 * s.draws) / decided).toFixed(1)}%` : "—";
+  return `<div class="muted" style="margin:8px 0">Epoch #${epochId} · ${s.games} games against candidates ·
+    <b class="win">${s.wins}</b>-<b class="loss">${s.losses}</b>-${s.draws}
+    ${s.unknown ? ` · ${s.unknown} unknown` : ""} · ${rate} win rate (draws count half)
+    ${s.shared_run ? " · only games attributable to this epoch (shared run)" : ""}</div>`;
+}
+
+function poolOpponentsHtml(d) {
+  if (!d.opponents.length) return `<div class="muted">No completed games yet.</div>`;
+  return `<div class="muted">Best and worst matchups · ${d.opponent_count} candidates</div>` +
+    d.opponents.map((o) => {
+      const n = o.wins + o.losses + o.draws;
+      const rate = n ? 100 * (o.wins + 0.5 * o.draws) / n : 0;
+      return `<div class="mrow clickable" onclick="openCandidate(${o.cand_id})">
+        <span class="mname">${esc(o.name)} <span class="muted">g${o.generation}</span></span>
+        <span class="bar" style="flex:1"><div style="width:${rate.toFixed(1)}%"></div></span>
+        <span>${n ? rate.toFixed(1) + "%" : "—"}</span>
+        <span class="muted">${o.wins}-${o.losses}-${o.draws}${o.unknown ? ` · ${o.unknown} unknown` : ""}</span></div>`;
+    }).join("");
+}
+
+function poolGamesHtml(games) {
+  if (!games.length) return `<div class="muted">No completed games yet.</div>`;
+  return `<table><tr><th></th><th>candidate</th><th>gen</th><th>seed</th><th>seat</th>
+    <th>result</th><th>turns</th><th>time</th><th>note</th></tr>
+    ${games.map((g) => `<tr${g.has_stream ? ` data-game="${esc(g.unit_game_id)}" class="clickable" title="▶ watch this game"` : ""}>
+      <td>${g.has_stream ? "▶" : ""}</td><td>${esc(g.opp_name)}</td><td>${g.generation}</td>
+      <td>${g.seed}</td><td>${g.seat ?? "?"}</td><td class="${["win", "loss", "draw"].includes(g.outcome) ? g.outcome : ""}">${esc(g.outcome || "?")}</td>
+      <td>${g.turns ?? "?"}</td><td>${fmtMs(g.duration_ms)}</td>
+      <td class="muted">${esc(g.draw_reason || g.exception || (g.salvaged ? "salvaged" : ""))}</td></tr>`).join("")}</table>`;
+}
+
+function poolGameShapeHtml(s) {
+  if (!s.games) return `<div class="muted">No games yet.</div>`;
+  const seats = s.seats.map((seat, i) => {
+    const n = seat.wins + seat.losses;
+    return `<div class="muted">seat ${i}: <b>${seat.wins}-${seat.losses}</b>${n ? ` · ${(100 * seat.wins / n).toFixed(0)}%` : ""}</div>`;
+  }).join("");
+  const labels = ["≤10", "11-20", "21-30", "31-40", "41+"];
+  const max = Math.max(...s.turns, 1);
+  const draws = (s.draw_reasons || []).map((r) =>
+    `<span class="chip static">${esc(r.reason)} ×${r.n}</span>`).join(" ");
+  return seats + `<div class="muted" style="margin-top:8px">game length (decided games)</div>
+    <div class="curvebars">${labels.map((label, i) => `<div class="barcol" title="${s.turns[i]} games">
+      <div class="barfill" style="height:${(100 * s.turns[i] / max).toFixed(1)}%"></div><span>${label}</span></div>`).join("")}</div>
+    ${draws ? `<div class="muted" style="margin-top:6px">draws: ${draws}</div>` : ""}
+    <div class="muted" style="margin-top:6px">illegal-action games: ${s.illegal}/${s.games} · salvaged: ${s.salvaged}</div>`;
+}
+
+async function openPoolFull(epochId, ref) {
+  const gen = ++FULL_GEN;
+  FULL_OPEN_ID = `pool:${epochId}:${ref}`;
+  syncHash(`#pool/${epochId}/${ref}/full`);
+  $("candfull").innerHTML = `<div class="loadingcard"><span class="spinner"></span>Loading pool deck…</div>`;
+  $("candfull").classList.add("open");
+  try {
+    const d = await api(`/admin/api/pool_insights?epoch=${epochId}&ref=${encodeURIComponent(ref)}`);
+    if (gen !== FULL_GEN) return;
+    const deck = d.deck;
+    const nonlands = deck.cards.filter((c) => !c.is_land);
+    const lands = deck.cards.filter((c) => c.is_land);
+    const sum = (cards) => cards.reduce((n, c) => n + c.count, 0);
+    DECK_DL = { name: deck.name, entries: deck.cards.map((c) => ({card: c.card, count: c.count})) };
+    HIST_DL = { name: deck.name, games: d.games };
+    $("candfull").innerHTML = `
+      <button class="close cfclose" onclick="closeFull()" title="close (Esc)">✕</button>
+      <div class="cfbar"><h2>${esc(deck.name)}</h2><span class="muted">pool ${esc(deck.ref)}</span>
+        <span style="margin-left:auto">${deckDownloadRow()}</span></div>
+      ${poolSummaryHtml(d.summary, epochId)}
+      <div class="cfgrid"><div>
+        <div class="card" style="padding:12px"><h3>Deck — nonlands (${nonlands.length} distinct · ${sum(nonlands)} cards)</h3>
+          <div class="deckgrid">${nonlands.map(deckCell).join("")}</div></div>
+        <div class="card" style="padding:12px;margin-top:14px"><h3>Lands (${lands.length} distinct · ${sum(lands)} cards)</h3>
+          <div class="deckgrid">${lands.map(deckCell).join("")}</div></div>
+      </div><div class="cfstack"><div class="card" style="padding:12px"><h3>Against candidates</h3>${poolOpponentsHtml(d)}</div></div></div>
+      <div class="cfrow">
+        <div class="card" style="padding:12px"><h3>Deck composition</h3>${analyticsHtml(d.composition, true)}</div>
+        <div class="card" style="padding:12px"><h3>Game shape</h3>${poolGameShapeHtml(d.summary)}</div>
+        <div class="card" style="padding:12px" id="pool-nearest"><h3>Nearest decks</h3>
+          <div class="muted">Loading…</div></div>
+      </div>
+      <div class="card" style="padding:12px;margin-top:14px"><h3>Recent games (${d.games.length} of ${d.summary.games})${histExportRow()}</h3>
+        ${poolGamesHtml(d.games)}</div>`;
+    queueCardImages(deck.cards.map((c) => c.card));
+    api(`/admin/api/nearest_decks?epoch=${epochId}&ref=${encodeURIComponent(deck.ref)}`)
+      .then((nd) => {
+        if (gen !== FULL_GEN) return;
+        const el = $("pool-nearest");
+        if (el) el.innerHTML = `<h3>Nearest decks</h3>${nearestHtml(nd)}`;
+      }).catch(() => {
+        if (gen !== FULL_GEN) return;
+        const el = $("pool-nearest");
+        if (el) el.innerHTML = `<h3>Nearest decks</h3><div class="muted">Unavailable.</div>`;
+      });
+  } catch (e) {
+    if (gen === FULL_GEN) $("candfull").innerHTML = `<button class="close" onclick="closeFull()">✕</button>
+      <div class="err">Could not load pool deck: ${esc(e.message)}</div>`;
   }
 }
 
@@ -4581,7 +4698,7 @@ function gameShapeHtml(d) {
     `<div class="muted" style="margin-top:6px">illegal-action games: ${ill}/${games.length} \u00b7 salvaged: ${sal}</div>`;
 }
 
-function analyticsHtml(a) {
+function analyticsHtml(a, isPool = false) {
   const curve = a.curve || {};
   const keys = Object.keys(curve).sort((x, y) => Number(x) - Number(y));
   const cmax = Math.max(...keys.map((k) => curve[k]), 1);
@@ -4606,10 +4723,10 @@ function analyticsHtml(a) {
   return `
     <div class="muted">${a.total} cards \u00b7 ${a.spells} spells \u00b7 ${a.lands} lands
       ${a.epoch_mean_size != null ? `\u00b7 epoch mean ${a.epoch_mean_size}` : ""}
-      ${a.size_penalty ? `\u00b7 size penalty \u2212${a.size_penalty} (k=${a.size_penalty_k}, target ${a.size_penalty_target})` : ""}</div>
+      ${!isPool && a.size_penalty ? `\u00b7 size penalty \u2212${a.size_penalty} (k=${a.size_penalty_k}, target ${a.size_penalty_target})` : ""}</div>
     <div class="muted" style="margin-top:8px">mana curve (spells)</div>
     ${curveHtml}
-    <div class="muted" style="margin-top:8px">lands: ${a.lands} actual \u00b7 ${a.recommended_lands} for this curve \u00b7 engine allocates ${a.engine_lands}</div>
+    <div class="muted" style="margin-top:8px">lands: ${a.lands} actual \u00b7 ${a.recommended_lands} for this curve \u00b7 ${isPool ? "engine estimate" : "engine allocates"} ${a.engine_lands}</div>
     <div class="muted" style="margin-top:8px">colour pips${a.identity && a.identity.length ? ` \u00b7 identity ${a.identity.join("")}` : ""} \u00b7 entropy ${a.color_entropy != null ? a.color_entropy.toFixed(2) : "?"} bits${arch}</div>
     ${colHtml}
     <div style="margin-top:8px">${types}</div>
@@ -4830,7 +4947,7 @@ function closeDrawer() {
   $("drawer").classList.remove("open");
   // If the drawer was the focused route, hand the URL back to the underlying
   // main view (replaceState — closing must not add a history entry).
-  if (!ROUTE_SUPPRESS && /^#candidate\//.test(location.hash)) {
+  if (!ROUTE_SUPPRESS && /^#(candidate|pool)\//.test(location.hash)) {
     history.replaceState(null, "", MAIN_ROUTE);
     applyRoute(MAIN_ROUTE);
   }
@@ -5435,7 +5552,7 @@ function usageTrendSvg(t) {
 }
 
 const ROUTE_RE =
-  /^#(overview|newepoch(\/\d+)?|matches|match\/\d+|keys|leaderboard|favorites|epoch\/\d+|lineage\/\d+|candidate\/\d+(\/full)?|game\/[A-Za-z0-9._-]+|compare\/\d+(\/\d+)?(\/\d+)?|evaluate|tournaments\/\d+|tournament\/\d+|holdout\/\d+)$/;
+  /^#(overview|newepoch(\/\d+)?|matches|match\/\d+|keys|leaderboard|favorites|epoch\/\d+|lineage\/\d+|candidate\/\d+(\/full)?|pool\/\d+\/ref\d+(\/full)?|game\/[A-Za-z0-9._-]+|compare\/\d+(\/\d+)?(\/\d+)?|evaluate|tournaments\/\d+|tournament\/\d+|holdout\/\d+)$/;
 
 function routeOfVIEW(v) {
   if (!v) return "#overview";
@@ -5465,7 +5582,7 @@ function syncHash(route) {
   if (ROUTE_SUPPRESS) return;
   // Track the drawer's parent route even when the hash already matches
   // (direct/repeat navigation must not leave MAIN_ROUTE stale).
-  if (!/^#candidate\//.test(route)) MAIN_ROUTE = route;
+  if (!/^#(candidate|pool)\//.test(route)) MAIN_ROUTE = route;
   if (location.hash === route) return;
   location.hash = route;
 }
@@ -5477,6 +5594,17 @@ function applyRoute(hash) {
   try {
     const parts = route.slice(1).split("/");
     const name = parts[0], arg = parts[1];
+    if (name === "pool" && parts[3] === "full") {
+      if (FULL_OPEN_ID === `pool:${+arg}:${parts[2]}` && $("candfull").classList.contains("open")) return;
+      openPoolFull(+arg, parts[2]);
+      return;
+    }
+    if (name === "pool") {
+      hideCandFull();
+      if (DRAWER_ROUTE_ID === `pool:${+arg}:${parts[2]}` && $("drawer").classList.contains("open")) return;
+      openPoolDeck(+arg, parts[2]);
+      return;
+    }
     if (name === "candidate" && parts[2] === "full") {
       // Full-screen candidate overlay — the view underneath (and the drawer,
       // if open) stay as they are.

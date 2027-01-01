@@ -10,10 +10,12 @@ corpus, no oracle dump. Run like the rest of the suite:
 
 from __future__ import annotations
 
+import gzip
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import admin_api
 from c2_core import STREAM_MAX_BYTES
@@ -42,9 +44,10 @@ class TestStreamStorage(CoreFixture):
             unit["game_id"], "client-a", self.fake_row(unit),
             metadata={"wall_ms": 5, "stream": STREAM_TEXT})
         self.assertTrue(out["accepted"])
-        p = self.state.data_dir / "streams" / f"{unit['game_id']}.jsonl"
+        p = self.state.data_dir / "streams" / f"{unit['game_id']}.jsonl.gz"
         self.assertTrue(p.is_file())
-        self.assertEqual(p.read_text(), STREAM_TEXT)
+        with gzip.open(p, "rt") as stream:
+            self.assertEqual(stream.read(), STREAM_TEXT)
         # The DB copy of the metadata must not carry the (large) stream.
         meta_json = self.state.conn.execute(
             "SELECT metadata_json FROM work_units WHERE game_id=?",
@@ -73,6 +76,25 @@ class TestStreamStorage(CoreFixture):
         self.state.submit_result(unit["game_id"], "client-a", self.fake_row(unit))
         self.assertTrue(self.state.known_game(unit["game_id"]))
         self.assertIsNone(self.state.game_stream_file(unit["game_id"]))
+
+    def test_read_falls_back_if_plain_file_is_compressed_during_lookup(self):
+        unit = self._lease_one()
+        gid = unit["game_id"]
+        directory = self.state.data_dir / "streams"
+        directory.mkdir(parents=True, exist_ok=True)
+        plain = directory / f"{gid}.jsonl"
+        plain.write_text(STREAM_TEXT)
+        original_read = Path.read_bytes
+
+        def move_then_read(path):
+            if path == plain:
+                with gzip.open(directory / f"{gid}.jsonl.gz", "wt") as stream:
+                    stream.write(STREAM_TEXT)
+                plain.unlink()
+            return original_read(path)
+
+        with patch.object(Path, "read_bytes", move_then_read):
+            self.assertEqual(self.state.read_game_stream(gid), STREAM_TEXT.encode())
 
 
 class TestCandidateStreamLinks(CoreFixture):
@@ -174,6 +196,7 @@ class TestMatchViewHttp(_ServerFixture, unittest.TestCase):
         status, body, _ = self._get_raw("/admin/api/game/does-not-exist/stream")
         self.assertEqual(status, 404)
         self.assertIn("no such game", body)
+
         # Known game whose stream was never uploaded.
         status, work = self._post("/api/work", {"client_id": "c1", "capacity": 1})
         unit2 = work["games"][0]
@@ -190,3 +213,20 @@ class TestMatchViewHttp(_ServerFixture, unittest.TestCase):
         status, body, _ = self._get_raw("/admin/api/game/..%2F..%2Fetc%2Fpasswd/stream")
         self.assertEqual(status, 404)
         self.assertIn("no such game", body)
+
+    def test_plain_stream_remains_readable(self):
+        gid = self._setup_one_game()
+        directory = self.httpd.c2_state.data_dir / "streams"
+        (directory / f"{gid}.jsonl.gz").unlink()
+        (directory / f"{gid}.jsonl").write_text(STREAM_TEXT)
+        status, text, ctype = self._get_raw(f"/admin/api/game/{gid}/stream")
+        self.assertEqual((status, text), (200, STREAM_TEXT))
+        self.assertIn("application/x-ndjson", ctype)
+
+    def test_corrupt_compressed_stream_returns_404(self):
+        gid = self._setup_one_game()
+        directory = self.httpd.c2_state.data_dir / "streams"
+        (directory / f"{gid}.jsonl.gz").write_bytes(b"not gzip")
+        status, body, _ = self._get_raw(f"/admin/api/game/{gid}/stream")
+        self.assertEqual(status, 404)
+        self.assertIn("stream unreadable", body)

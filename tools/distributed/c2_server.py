@@ -53,6 +53,7 @@ Endpoints (all JSON):
                                             progress + fitness, champion track
   GET  /admin/api/run/<run_id>/lineage   -> every candidate with parent links
   GET  /admin/api/candidate/<cand_id>    -> decklist, per-game record, family
+  GET  /admin/api/pool_insights          -> pool deck composition and epoch results
   GET  /admin/api/game/<game_id>/stream  -> the game's jsonl action stream
          (raw ndjson; 404 when the game is unknown or its stream was not
          uploaded — the panel's match view replays these)
@@ -109,6 +110,7 @@ import shutil
 import sqlite3
 import threading
 import time
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs
@@ -403,6 +405,17 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(lambda e=epoch_id, r=ref:
                           self._send(200, admin_api.pool_deck(self.state, e, r)))
             return
+        if path == "/admin/api/pool_insights":
+            qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
+            try:
+                epoch_id = int((qs.get("epoch") or [""])[0])
+            except ValueError:
+                self._send(400, {"error": "epoch must be an integer"})
+                return
+            ref = (qs.get("ref") or [""])[0]
+            self._guarded(lambda e=epoch_id, r=ref:
+                          self._send(200, admin_api.pool_deck_insights(self.state, e, r)))
+            return
         if path == "/admin/api/deck_analytics":
             qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
             try:
@@ -418,13 +431,17 @@ class Handler(BaseHTTPRequestHandler):
             qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}
             try:
                 epoch_id = int((qs.get("epoch") or [""])[0])
-                cand_id = int((qs.get("cand") or [""])[0])
+                raw_cand = (qs.get("cand") or [""])[0]
+                ref = (qs.get("ref") or [None])[0]
+                if bool(raw_cand) == bool(ref):
+                    raise ValueError
+                cand_id = int(raw_cand) if raw_cand else None
                 k = int((qs.get("k") or ["5"])[0])
             except ValueError:
-                self._send(400, {"error": "epoch/cand/k must be integers"})
+                self._send(400, {"error": "epoch/k and cand must be integers; provide cand or ref"})
                 return
-            self._guarded(lambda e=epoch_id, c=cand_id, kk=k: self._send(
-                200, admin_api.nearest_decks(self.state, e, c, kk)))
+            self._guarded(lambda e=epoch_id, c=cand_id, kk=k, r=ref: self._send(
+                200, admin_api.nearest_decks(self.state, e, c, kk, ref=r)))
             return
         if path == "/admin/api/card_types":
             qs = self.path.split("?", 1)[1] if "?" in self.path else ""
@@ -518,14 +535,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.state.known_game(gid):
                     self._send(404, {"error": f"no such game {gid!r}"})
                     return
-                p = self.state.game_stream_file(gid)
-                if p is None:
-                    self._send(404, {"error": "stream not available for this game"})
-                    return
                 try:
-                    data = p.read_bytes()
-                except OSError:
+                    data = self.state.read_game_stream(gid)
+                except (OSError, EOFError, zlib.error):
                     self._send(404, {"error": "stream unreadable"})
+                    return
+                if data is None:
+                    self._send(404, {"error": "stream not available for this game"})
                     return
                 self._send_text(200, data.decode("utf-8", "replace"),
                                 "application/x-ndjson; charset=utf-8")
@@ -860,11 +876,12 @@ class Handler(BaseHTTPRequestHandler):
         streams_dir = self.state.data_dir / "streams"
         if streams_dir.is_dir():
             for gid in game_ids:
-                try:
-                    (streams_dir / f"{gid}.jsonl").unlink()
-                    streams_removed += 1
-                except OSError:
-                    pass
+                for suffix in (".jsonl", ".jsonl.gz"):
+                    try:
+                        (streams_dir / f"{gid}{suffix}").unlink()
+                        streams_removed += 1
+                    except OSError:
+                        pass
         run_dir_removed = False
         if run_row and run_row[0]:
             rp = Path(run_row[0])

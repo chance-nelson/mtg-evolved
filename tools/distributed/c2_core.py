@@ -30,6 +30,7 @@ which is what the tests drive.
 
 from __future__ import annotations
 
+import gzip
 import json
 import math
 import random
@@ -71,6 +72,8 @@ SCHEMA_VERSION = "5"
 
 #: Operational tables, applied on top of the deck_ga_db schema.
 OPERATIONAL_SCHEMA = """
+CREATE INDEX IF NOT EXISTS idx_games_gen_opp ON games(gen_id, opp_name);
+
 CREATE TABLE IF NOT EXISTS clients (
   client_id      TEXT PRIMARY KEY,
   first_seen     TEXT NOT NULL,
@@ -1888,12 +1891,29 @@ class C2State:
         return False
 
     def game_stream_file(self, game_id: str) -> Path | None:
-        """Path to a game's stored jsonl action stream, or None if not stored.
+        """Path to a game's stored action stream, or None if not stored.
         Callers should check known_game() first for a precise error."""
         if not _GAME_ID_RE.fullmatch(game_id or ""):
             return None
-        p = self.data_dir / "streams" / f"{game_id}.jsonl"
-        return p if p.is_file() else None
+        for suffix in (".jsonl.gz", ".jsonl", ".jsonl.gz"):
+            p = self.data_dir / "streams" / f"{game_id}{suffix}"
+            if p.is_file():
+                return p
+        return None
+
+    def read_game_stream(self, game_id: str) -> bytes | None:
+        if not _GAME_ID_RE.fullmatch(game_id or ""):
+            return None
+        for suffix in (".jsonl.gz", ".jsonl", ".jsonl.gz"):
+            p = self.data_dir / "streams" / f"{game_id}{suffix}"
+            try:
+                if suffix.endswith(".gz"):
+                    with gzip.open(p, "rb") as stream:
+                        return stream.read()
+                return p.read_bytes()
+            except FileNotFoundError:
+                continue
+        return None
 
     def _store_stream(self, game_id: str, text: str) -> None:
         """Persist a game's action stream under data_dir/streams/. Best effort:
@@ -1908,9 +1928,10 @@ class C2State:
                 return
             sdir = self.data_dir / "streams"
             sdir.mkdir(parents=True, exist_ok=True)
-            tmp = sdir / f"{game_id}.jsonl.tmp"
-            tmp.write_bytes(data)
-            tmp.replace(sdir / f"{game_id}.jsonl")
+            tmp = sdir / f"{game_id}.jsonl.gz.tmp"
+            with gzip.open(tmp, "wb", compresslevel=1) as stream:
+                stream.write(data)
+            tmp.replace(sdir / f"{game_id}.jsonl.gz")
         except OSError as exc:
             print(f"[c2] stream store failed for {game_id}: {exc}", flush=True)
 

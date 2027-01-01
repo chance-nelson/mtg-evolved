@@ -290,6 +290,10 @@ What it shows:
   full per-game record (opponent, seed, seat, outcome, turns, actions,
   duration, illegal actions, draw reasons/exceptions), and clickable
   ancestor/children chips to walk the family in either direction.
+- **Pool decks** — open a pool deck from the epoch or a game to see its
+  aggregate record against candidates in that epoch, its composition and game
+  shape, nearest candidates, and up to 100 recent games. Results and seats
+  are shown from the pool deck's perspective.
 - **Match view** — per-game record rows carrying an uploaded action stream
   are clickable (▶): the game replays as a **semi-animated play-by-play** of
   the engine's jsonl event log — turn/phase banner, the acting bot and its
@@ -305,7 +309,8 @@ What it shows:
   Workers
   upload each finished game's stream with its result (≤5 MB; bigger or older
   games simply have no ▶); the server stores streams as files under
-  `data_dir/streams/` and serves them via the token-guarded stream endpoint.
+  `data_dir/streams/` compressed with gzip and serves uncompressed NDJSON via
+  the token-guarded stream endpoint; existing plain streams remain readable.
   Streams of games killed mid-write may end truncated — the parser skips
   malformed lines and says so instead of failing.
 

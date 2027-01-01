@@ -1975,6 +1975,97 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         status, _ = self._get("/admin/api/pool_deck?epoch=x&ref=ref0")
         self.assertEqual(status, 400)
 
+    def test_pool_insights_aggregate_from_pool_perspective(self):
+        status, created = self._post("/api/epochs", {
+            "seed_decks": self.seeds, "pool": self.pool,
+            "population": 1, "games_per_matchup": 4, "max_generations": 1,
+            "elites": 0})
+        self.assertEqual(status, 200)
+        epoch_id = created["epoch_id"]
+        rows = self.state.conn.execute(
+            "SELECT game_id, candidate, seed, deck_a_json, deck_b_json FROM work_units "
+            "WHERE epoch_id=? AND opp_name='ref0' ORDER BY work_id LIMIT 3",
+            (epoch_id,)).fetchall()
+        self.assertEqual(len(rows), 3)
+        for i, (gid, candidate, seed, da, db) in enumerate(rows):
+            decks = [json.loads(da), json.loads(db)]
+            cand_deck = next(d for d in decks if d["name"] == candidate)
+            pool_deck = next(d for d in decks if d["name"] == "ref0")
+            ordered = [cand_deck, pool_deck] if i != 1 else [pool_deck, cand_deck]
+            unit = {"game_id": gid, "seed": seed, "deck_a": ordered[0], "deck_b": ordered[1]}
+            row = fake_row(unit, winner_seat=0)
+            if i == 2:
+                parts = row.split(",")
+                parts[5:7] = ["", ""]
+                parts[14] = "test draw"
+                row = ",".join(parts)
+            result = self.state.submit_result(gid, "pool-test", row,
+                                              metadata={"stream": "{}\n"} if i == 0 else None)
+            self.assertTrue(result["accepted"])
+
+        status, d = self._get(f"/admin/api/pool_insights?epoch={epoch_id}&ref=ref0")
+        self.assertEqual(status, 200)
+        self.assertEqual({k: d["summary"][k] for k in ("games", "wins", "losses", "draws", "unknown")},
+                         {"games": 3, "wins": 1, "losses": 1, "draws": 1, "unknown": 0})
+        self.assertEqual(d["summary"]["seats"], [{"wins": 1, "losses": 0}, {"wins": 0, "losses": 1}])
+        self.assertEqual(d["summary"]["turns"], [0, 2, 0, 0, 0])
+        self.assertEqual(d["summary"]["draw_reasons"], [{"reason": "test draw", "n": 1}])
+        self.assertEqual(d["composition"]["total"], 60)
+        self.assertEqual(d["opponent_count"], 1)
+        self.assertEqual(d["opponents"][0]["wins"], 1)
+        self.assertEqual(len(d["games"]), 3)
+        first = next(g for g in d["games"] if g["unit_game_id"] == rows[0][0])
+        self.assertEqual((first["seat"], first["outcome"], first["has_stream"]), (1, "loss", True))
+
+        status, other = self._get(f"/admin/api/pool_insights?epoch={epoch_id}&ref=ref1")
+        self.assertEqual(status, 200)
+        self.assertEqual(other["summary"]["games"], 0)
+        self.assertEqual(self._get(f"/admin/api/pool_insights?epoch={epoch_id}&ref=ref99")[0], 404)
+        status, nearest = self._get(f"/admin/api/nearest_decks?epoch={epoch_id}&ref=ref0")
+        self.assertEqual(status, 200)
+        self.assertEqual(nearest["decks"], [])
+        self.assertIn("note", nearest)
+        self.assertEqual(self._get(f"/admin/api/nearest_decks?epoch={epoch_id}&ref=ref99")[0], 404)
+
+        with self.state._lock:
+            for offset in range(101):
+                self.state.conn.execute("""
+                    INSERT INTO games(run_id, gen_id, cand_id, opp_name, seed, game_index,
+                                      seat, outcome, turns)
+                    SELECT run_id, gen_id, cand_id, opp_name, seed + ?, game_index,
+                           seat, outcome, turns FROM games
+                     WHERE run_id=? AND opp_name='ref0' AND outcome='win' LIMIT 1
+                """, (100000 + offset, created["run_id"]))
+            self.state.conn.commit()
+        status, bounded = self._get(f"/admin/api/pool_insights?epoch={epoch_id}&ref=ref0")
+        self.assertEqual(status, 200)
+        self.assertEqual(bounded["summary"]["games"], 104)
+        self.assertEqual(len(bounded["games"]), 100)
+
+        with self.state._lock:
+            self.state.conn.execute("""
+                INSERT INTO epochs(run_id, name, status, config_json, seed_decks_json,
+                                   pool_json, current_generation, max_generations, created_at)
+                SELECT run_id, 'shared-run', 'stopped', config_json, seed_decks_json,
+                       pool_json, current_generation, max_generations, created_at
+                  FROM epochs WHERE epoch_id=?
+            """, (epoch_id,))
+            self.state.conn.commit()
+        status, shared = self._get(f"/admin/api/pool_insights?epoch={epoch_id}&ref=ref0")
+        self.assertEqual(status, 200)
+        self.assertTrue(shared["summary"]["shared_run"])
+        self.assertEqual(shared["summary"]["games"], 3)
+
+        path = Path(self.pool[0])
+        renamed = path.with_suffix(".missing")
+        path.rename(renamed)
+        try:
+            status, snapshot = self._get(f"/admin/api/pool_deck?epoch={epoch_id}&ref=ref0")
+            self.assertEqual(status, 200)
+            self.assertEqual(snapshot["cards"], d["deck"]["cards"])
+        finally:
+            renamed.rename(path)
+
     def test_activity_window_http_validation(self):
         status, epoch = self._post("/api/epochs", {
             "seed_decks": self.seeds, "pool": self.pool,
@@ -2534,6 +2625,7 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         self.assertTrue(gids)
         for gid in gids:
             (sdir / f"{gid}.jsonl").write_text("{}\n")
+        (sdir / f"{gids[0]}.jsonl.gz").write_bytes(b"compressed")
 
         # Preview: counts, writes nothing.
         status, prev = self._get(f"/admin/api/epochs/{aid}/delete?preview=1")
@@ -2549,10 +2641,11 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         status, r = self._post(f"/admin/api/epochs/{aid}/delete", {})
         self.assertEqual(status, 200)
         self.assertTrue(r["ok"])
-        self.assertEqual(r["streams_removed"], len(gids))
+        self.assertEqual(r["streams_removed"], len(gids) + 1)
         self.assertTrue(r["run_dir_removed"])
         for gid in gids:
             self.assertFalse((sdir / f"{gid}.jsonl").exists())
+            self.assertFalse((sdir / f"{gid}.jsonl.gz").exists())
         self.assertIsNone(self.state.conn.execute(
             "SELECT epoch_id FROM epochs WHERE epoch_id=?",
             (aid,)).fetchone())
@@ -3344,6 +3437,52 @@ for (const [id, draw, data, color] of [
   assert.equal(line[0][2], line[line.length - 1][2]);
   assert.ok(Number.isFinite(line[0][2]));
 }
+"""
+        result = subprocess.run(
+            ["node", "-e", script], input=html, text=True, capture_output=True,
+            timeout=15, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class TestPoolPanel(unittest.TestCase):
+    def test_pool_views_show_perspective_and_watchable_games(self):
+        html = (Path(__file__).parent / "admin.html").read_text()
+        script = r"""
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const html = require("node:fs").readFileSync(0, "utf8");
+const helpers = "function poolSummaryHtml" + html.split("function poolSummaryHtml")[1]
+  .split("async function openCandidateFull")[0];
+const drawer = "function renderDeckDrawer" + html.split("function renderDeckDrawer")[1]
+  .split("const _deckDrawerErr")[0];
+const elements = {drawer: {innerHTML: "", classList: {add() {}}}};
+const ctx = vm.createContext({
+  $: id => elements[id], DECK_DL: null, HIST_DL: null,
+  esc: v => String(v ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;").replaceAll('"', "&quot;"),
+  deckDownloadRow: () => "", histExportRow: () => "", deckRow: c => c.card, queueCardImages: () => {},
+  fmtMs: v => String(v),
+});
+vm.runInContext(helpers + "\n" + drawer, ctx);
+const data = {deck: {name: "Pool", epoch_id: 7, ref: "ref0", cards: [
+  {card: "Forest", count: 60, is_land: 1}]},
+  summary: {games: 3, wins: 1, losses: 1, draws: 1, unknown: 0,
+    seats: [{wins: 1, losses: 0}, {wins: 0, losses: 1}],
+    turns: [0, 2, 0, 0, 0], illegal: 0, salvaged: 0, draw_reasons: []},
+  opponents: [{cand_id: 4, name: "g0_c0", generation: 0,
+    wins: 1, losses: 1, draws: 1, unknown: 0}], opponent_count: 1,
+  games: [{opp_name: "g0_c0", generation: 0, seed: 1, seat: 1, outcome: "loss",
+    turns: 20, duration_ms: 1000, unit_game_id: "e7-g0-test", has_stream: true},
+    {opp_name: "g0_c0", generation: 0, seed: 2, seat: 0, outcome: "win",
+     unit_game_id: "e7-g0-no-stream", has_stream: false}]};
+ctx.renderDeckDrawer(data.deck, data);
+assert.match(elements.drawer.innerHTML, /3 games against candidates/);
+assert.match(elements.drawer.innerHTML, /50\.0% win rate/);
+assert.match(elements.drawer.innerHTML, /openPoolFull\(7, &quot;ref0&quot;\)/);
+assert.match(elements.drawer.innerHTML, /data-game="e7-g0-test"/);
+assert.doesNotMatch(elements.drawer.innerHTML, /data-game="e7-g0-no-stream"/);
+assert.match(ctx.poolGameShapeHtml(data.summary), /seat 0/);
 """
         result = subprocess.run(
             ["node", "-e", script], input=html, text=True, capture_output=True,
