@@ -319,6 +319,19 @@ class TestQueue(CoreFixture):
         self.assertEqual(self.state.release_leases("client-a", ids), 2)
         self.assertEqual([r[0] for r in rows()], ["failed", "failed"])
 
+    def test_rename_epoch(self):
+        epoch_id = self.state.create_epoch(self.small_config())["epoch_id"]
+
+        self.state.rename_epoch(epoch_id, "  Chance's run ")
+        self.assertEqual(self.state.epoch(epoch_id)["name"], "Chance's run")
+
+        for bad in ("   ", "x" * 121, None):
+            with self.assertRaises(C2Error):
+                self.state.rename_epoch(epoch_id, bad)
+
+        with self.assertRaises(C2Error):
+            self.state.rename_epoch(epoch_id + 1, "missing")
+
     def test_paused_epoch_is_not_leased_until_resumed(self):
         epoch_id = self.state.create_epoch(self.small_config())["epoch_id"]
         leased = self.state.assign_work("client-a", 1)[0]["game_id"]
@@ -3325,6 +3338,7 @@ const context = vm.createContext({
   breedControlsHtml: () => "", trajectorySvg: () => "", championChipsHtml: () => "",
   topDecksHtml: () => "", patchUsageCard: () => {}, detailsKey: () => "",
   epochState: e => e.status,
+  fileListHtml: () => "", inFlightHtml: () => "", failedHtml: () => "",
   document: {querySelectorAll: () => []}, window: {scrollY: 0, scrollTo: () => {}},
 });
 vm.runInContext(age + leaderboard + "\nasync function openEpoch(id, keepDrawer) {" + epoch, context);

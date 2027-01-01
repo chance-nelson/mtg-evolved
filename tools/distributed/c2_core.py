@@ -2077,6 +2077,21 @@ class C2State:
 
         return {"ok": True, "paused": paused}
 
+    def rename_epoch(self, epoch_id: int, name: str) -> dict:
+        if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120:
+            raise C2Error("name must be 1-120 characters")
+
+        name = name.strip()
+
+        with self._lock:
+            cur = self.conn.execute("UPDATE epochs SET name=? WHERE epoch_id=?", (name, epoch_id))
+            if not cur.rowcount:
+                raise C2Error(f"no epoch {epoch_id}", 404)
+
+            self.conn.commit()
+
+        return {"ok": True, "name": name}
+
     def stop_epoch(self, epoch_id: int) -> dict:
         with self._lock:
             row = self.conn.execute("SELECT status FROM epochs WHERE epoch_id=?", (epoch_id,)).fetchone()

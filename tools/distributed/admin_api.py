@@ -389,7 +389,7 @@ def epoch_detail(state, epoch_id: int, hours: int = 0) -> dict:
         work = _window_client_work_stats(state, epoch_id, hours)
         problem = _rows(state.conn,
                         """SELECT game_id, generation, candidate, opp_name, state,
-                                  client_id, attempts, error, lease_until
+                                  client_id, attempts, error, assigned_at
                            FROM work_units
                            WHERE epoch_id=? AND state IN ('failed', 'assigned')
                            ORDER BY state, generation, game_id""", (epoch_id,))

@@ -69,6 +69,7 @@ Endpoints (all JSON):
          knobs into a running epoch: epsilon, epsilon_floor, shrink,
          shrink_games, explore, exploit_top, one_child_per_cell; null removes
          a key; applies from the next breeding)
+  POST /admin/api/epochs/<id>/rename {name} -> {ok, name}
   POST /admin/api/epochs/<id>/pause|resume -> {ok, paused}  (stop or restart
          leasing a running epoch's games; leased games still finish)
   POST /admin/api/epochs/<id>/recover  -> {ok, requeued, reopened_matchups}
@@ -562,6 +563,8 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(self._handle_stop_epoch, admin=True)
         elif path.startswith("/admin/api/epochs/") and path.endswith("/breed_params"):
             self._guarded(self._handle_breed_params, admin=True)
+        elif path.startswith("/admin/api/epochs/") and path.endswith("/rename"):
+            self._guarded(self._handle_rename_epoch, admin=True)
         elif path.startswith("/admin/api/epochs/") and path.endswith("/delete"):
             self._guarded(self._handle_delete_epoch, admin=True)
         elif path.startswith("/admin/api/epochs/") and path.endswith("/recover"):
@@ -799,6 +802,14 @@ class Handler(BaseHTTPRequestHandler):
             raise C2Error("retry_failed must be a boolean")
 
         self._send(200, self.state.recover_bad_games(epoch_id, retry_failed=retry_failed))
+
+    def _handle_rename_epoch(self):
+        try:
+            epoch_id = int(self.path.split("?")[0].split("/")[4])
+        except (ValueError, IndexError):
+            raise C2Error("bad epoch id", 404)
+
+        self._send(200, self.state.rename_epoch(epoch_id, self._read_json().get("name")))
 
     def _handle_pause_epoch(self, paused: bool):
         try:

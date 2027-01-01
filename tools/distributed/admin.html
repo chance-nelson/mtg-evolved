@@ -2070,6 +2070,73 @@ function championChipsHtml(champs) {
   }).join("");
 }
 
+function fileListHtml(label, files) {
+  return `<details style="margin:0"><summary>${label} (${files.length})</summary>
+    ${files.map((f) => esc(f.split("/").pop())).join(", ")}</details>`;
+}
+
+// Occurrences of each value, most common first.
+function tally(values) {
+  const counts = new Map();
+  for (const v of values) counts.set(v, (counts.get(v) || 0) + 1);
+  return [...counts].sort((a, b) => b[1] - a[1]);
+}
+
+function inFlightHtml(units) {
+  const games = units.filter((u) => u.state === "assigned");
+  if (!games.length) return "";
+
+  const ages = games.map((u) => ageIso(u.assigned_at)).filter((a) => a != null);
+  const oldest = ages.reduce((a, b) => Math.max(a, b), 0);
+  const retried = games.filter((u) => u.attempts > 1 || u.error).length;
+
+  return `<div class="card">
+    <h3>In-flight games</h3>
+    <div>
+      <span class="chip static">games <b>${games.length}</b></span>
+      <span class="chip static">candidates <b>${new Set(games.map((u) => u.candidate)).size}</b></span>
+      <span class="chip static" title="time since the oldest of these games was leased">oldest leased <b>${ages.length ? relSec(oldest) : "?"}</b></span>
+      <span class="chip static" title="leased more than once, or carrying an earlier error">retries <b>${retried}</b></span>
+    </div>
+    <div style="margin-top:6px">${tally(games.map((u) => u.client_id || "—")).map(([client, n]) =>
+      `<span class="chip static">${esc(client)} <b>${n}</b></span>`).join("")}</div>
+    <details><summary>Show in-flight games</summary>
+      <div class="scroll"><table><tr><th>game</th><th>gen</th><th>candidate</th><th>opp</th><th>client</th><th>leased</th><th>tries</th><th>earlier error</th></tr>
+      ${games.map((u) => `<tr><td>${esc(u.game_id)}</td><td>${u.generation}</td>
+        <td>${esc(u.candidate)}</td><td>${esc(u.opp_name)}</td>
+        <td>${esc(u.client_id || "—")}</td><td>${relSec(ageIso(u.assigned_at))}</td><td>${u.attempts}</td>
+        <td class="err" style="font-size:11px">${esc(u.error || "")}</td></tr>`).join("")}
+      </table></div>
+    </details></div>`;
+}
+
+function failedHtml(units) {
+  const games = units.filter((u) => u.state === "failed");
+  if (!games.length) return "";
+
+  // Numbers are masked so messages differing only by attempts or ids group together.
+  const types = tally(games.map((u) => (u.error || "unknown").replace(/\b\d+\b/g, "N")));
+
+  return `<div class="card">
+    <h3>Failed games</h3>
+    <div>
+      <span class="chip static">games <b class="loss">${games.length}</b></span>
+      <span class="chip static">candidates <b>${new Set(games.map((u) => u.candidate)).size}</b></span>
+      <span class="chip static">error types <b>${types.length}</b></span>
+    </div>
+    <table style="margin-top:6px"><tr><th>count</th><th>error</th></tr>
+      ${types.map(([type, n]) => `<tr><td><b>${n}</b></td>
+        <td class="err" style="font-size:12px;overflow-wrap:anywhere">${esc(type)}</td></tr>`).join("")}
+    </table>
+    <details><summary>Show failed games</summary>
+      <div class="scroll"><table><tr><th>game</th><th>gen</th><th>candidate</th><th>opp</th><th>tries</th><th>error</th></tr>
+      ${games.map((u) => `<tr><td>${esc(u.game_id)}</td><td>${u.generation}</td>
+        <td>${esc(u.candidate)}</td><td>${esc(u.opp_name)}</td><td>${u.attempts}</td>
+        <td class="err" style="font-size:11px">${esc(u.error || "")}</td></tr>`).join("")}
+      </table></div>
+    </details></div>`;
+}
+
 async function openEpoch(id, keepDrawer) {
   const gen = ++NAV_GEN;
   // A refresh re-render must not touch the URL: with the candidate drawer or
@@ -2111,11 +2178,12 @@ async function openEpoch(id, keepDrawer) {
                  ? "hand out this epoch's games again"
                  : "stop handing out this epoch's games; games already leased still finish"}">${d.paused ? "Resume" : "Pause"}</button>
                <button style="float:right" onclick="recoverGames(${d.epoch_id})" title="re-queue the current generation's failed games">Recover failed games</button>`
-            : `<button class="danger" style="float:right" onclick="deleteEpoch(${d.epoch_id}, '${esc(d.name || "")}')" title="delete this epoch and all of its data">Delete</button>`}
+            : `<button class="danger" style="float:right" onclick="deleteEpoch(${d.epoch_id}, ${esc(JSON.stringify(d.name || ""))})" title="delete this epoch and all of its data">Delete</button>`}
+          <button style="float:right" onclick="renameEpoch(${d.epoch_id}, ${esc(JSON.stringify(d.name || ""))})">Rename</button>
           <button style="float:right" onclick="location.hash='#holdout/${d.epoch_id}'" title="generalization eval: top decks vs non-pool decks">Generalization ▸</button>
           <button style="float:right" onclick="location.hash='#tournaments/${d.epoch_id}'" title="single-elimination tournament over the top decks">Tournament ▸</button>
           <button style="float:right" onclick="location.hash='#compare/${d.epoch_id}'" title="compare two decks of this epoch">Compare ▸</button>
-          <button style="float:right" onclick="openLineage(${d.run_id}, '${esc(d.name || "")}')">View lineage ▸</button>
+          <button style="float:right" onclick="openLineage(${d.run_id}, ${esc(JSON.stringify(d.name || ""))})">View lineage ▸</button>
         </h3>
         <div class="kv">
           <span class="k">run / run_dir</span><span>${d.run_id} · ${esc(ri.run_dir || "")}</span>
@@ -2128,8 +2196,8 @@ async function openEpoch(id, keepDrawer) {
             : `${d.config.games_per_matchup} games/matchup`} · agent ${esc(d.config.agent)}</span>
           <span class="k">seed / breeding_seed</span><span>${d.config.seed} / ${d.config.breeding_seed ?? 0}</span>
           <span class="k">elites / mutations</span><span>${d.config.elites} / ${d.config.mutations_per_child}</span>
-          <span class="k">seed decks</span><span>${d.seed_decks.map((s) => esc(s.split("/").pop())).join(", ")}</span>
-          <span class="k">pool</span><span>${d.pool.map((s) => esc(s.split("/").pop())).join(", ")}</span>
+          <span class="k">seed decks</span>${fileListHtml("Seed decks", d.seed_decks)}
+          <span class="k">pool</span>${fileListHtml("Pool decks", d.pool)}
         </div>
       </div>
       ${breedControlsHtml(d)}
@@ -2184,25 +2252,22 @@ async function openEpoch(id, keepDrawer) {
           <td class="muted">${(c.hosts || []).map(esc).join(", ") || "—"}</td></tr>`).join("")}
         </table>` : `<div class="muted">No completed games in this period.</div>`}
       </div>
-      ${(d.problem_units || []).length ? `<div class="card">
-        <h3>Failed / in-flight units</h3>
-        <table><tr><th>game</th><th>gen</th><th>candidate</th><th>opp</th><th>state</th><th>client</th><th>tries</th><th>error</th></tr>
-        ${d.problem_units.map((u) => `<tr><td>${esc(u.game_id)}</td><td>${u.generation}</td>
-          <td>${esc(u.candidate)}</td><td>${esc(u.opp_name)}</td>
-          <td><span class="badge ${u.state === "failed" ? "failed" : "running"}">${u.state}</span></td>
-          <td>${esc(u.client_id || "—")}</td><td>${u.attempts}</td>
-          <td class="err" style="font-size:11px">${esc(u.error || "")}</td></tr>`).join("")}
-        </table></div>` : ""}
+      ${inFlightHtml(d.problem_units || [])}
+      ${failedHtml(d.problem_units || [])}
       <div class="card">
         <h3>Decklists</h3>
+        <details><summary>Seed decklists (${(d.seed_decklists || []).length})</summary>
         ${(d.seed_decklists || []).map((s) => `
           <details><summary>seed ${esc(s.name)} — ${esc((s.file || "").split("/").pop())}
             <span class="muted">(${s.cards.length} entries)</span></summary>
           ${deckListCards(s.cards)}</details>`).join("")}
+        </details>
+        <details><summary>Pool decklists (${(d.pool_decklists || []).length})</summary>
         ${(d.pool_decklists || []).map((s) => `
           <details><summary>pool ${esc(s.name)} — ${esc((s.file || "").split("/").pop())}
             ${s.cards.length ? "" : '<span class="muted">(not queued yet)</span>'}</summary>
           ${s.cards.length ? deckListCards(s.cards) : ""}</details>`).join("")}
+        </details>
       </div>`;
     patchUsageCard(d.epoch_id);
     if (_arch3dOn && archIs3d(d.archive)) mountArch3d();
@@ -2334,6 +2399,20 @@ async function stopEpoch(id) {
   try {
     await keysFetch(`/api/epochs/${id}/stop`, {});
   } catch (e) { alert("stop failed: " + e.message); }
+}
+
+async function renameEpoch(id, current) {
+  const name = prompt(`New name for epoch #${id}:`, current);
+  if (name === null || name.trim() === current) return;
+
+  try {
+    await keysFetch(`/admin/api/epochs/${id}/rename`, { name });
+    const e = OVERVIEW?.epochs.find((x) => x.epoch_id === id);
+    if (e) e.name = name.trim();
+    EPOCH_CACHE_JSON = "";
+    await openEpoch(id, true);
+    renderSidebar();
+  } catch (e) { alert("rename failed: " + e.message); }
 }
 
 async function setEpochPaused(id, paused) {
@@ -2602,7 +2681,7 @@ async function renderLineage() {
         <h3>Lineage — ${esc(d.name)} (run ${d.run_id})
           <span class="muted" style="font-weight:normal">${all.length} candidates</span>
           <button style="float:right" onclick="openEpoch(${d.epoch_id})">▸ epoch</button>
-          <button style="float:right" onclick="openLineage(${d.run_id}, '${esc(d.name)}')">refresh</button>
+          <button style="float:right" onclick="openLineage(${d.run_id}, ${esc(JSON.stringify(d.name || ""))})">refresh</button>
         </h3>
         ${filterBar}
         <div class="legend">
