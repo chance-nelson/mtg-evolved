@@ -1,7 +1,9 @@
 """Offline engine-to-C2 acceptance proof using a fresh, isolated local database."""
 
 import argparse
+import csv
 import hashlib
+import io
 import json
 from pathlib import Path
 
@@ -66,7 +68,7 @@ def main():
         evidence = []
 
         for unit in units:
-            row = next(row for row in rows if int(row.split(",")[4]) == unit["seed"])
+            row = next(row for row in rows if int(next(csv.reader([row]))[4]) == unit["seed"])
             result = {"game_id": unit["game_id"], "row": row, "metadata": {}}
             check(attach_streams([result], output / "games") == 1, "Missing engine replay proof.")
             metadata = result["metadata"]
@@ -76,10 +78,12 @@ def main():
                 f"Result rejected: {accepted}",
             )
 
-            changed = row.split(",")
+            changed = next(csv.reader([row]))
             changed[9] = "999999"
+            duplicate_row = io.StringIO()
+            csv.writer(duplicate_row, lineterminator="").writerow(changed)
             duplicate = state.submit_result(
-                unit["game_id"], "replay-smoke", ",".join(changed), metadata,
+                unit["game_id"], "replay-smoke", duplicate_row.getvalue(), metadata,
             )
             check(
                 duplicate == {"accepted": False, "reason": "already submitted"},
