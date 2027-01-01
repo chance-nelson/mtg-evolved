@@ -103,7 +103,8 @@ api-key management endpoints and epoch mutations reject keys with 403.
 | `POST /api/release` | `{client_id, game_ids}` | `{released}` — requeues the caller's unfinished units without counting the attempt |
 | `POST /api/fail` | `{client_id, failures: [{game_id, error}]}` | `{recorded}` — the engine raised on these units; requeued at once, failed after `max_attempts` |
 | `POST /api/results` | `{client_id, results: [{game_id, row, metadata?}]}` | `{accepted: [...], rejected: [{game_id, reason}]}` |
-| `POST /api/epochs` | epoch config fields (see `EpochConfig`) | `{epoch_id, run_id, run_dir}` |
+| `POST /api/epochs` | epoch config fields (see `EpochConfig`) | `{epoch_id, run_id, run_dir}` (server token only); an epoch whose first generation fails to build is left `stopped` |
+| `GET /admin/api/epoch_options` | — | `{deck_files, defaults, breed_strategies}` for the panel's new-epoch form (server token only); deck files come from `C2_DECK_DIR`, default `/deck_database` |
 | `GET /api/epochs`, `GET /api/epochs/<id>` | — | status + queue counts per generation |
 | `POST /api/epochs/<id>/stop` | — | `{ok, status}` — pending units dropped, in-flight still accepted |
 | `POST /admin/api/epochs/<id>/rename` | `{name}` (1-120 characters) | `{ok, name}` (server token only) |
@@ -231,6 +232,10 @@ ssh -L 8080:localhost:8080 -p <ssh-port> <user>@<c2-host>
 
 What it shows:
 
+- **New epoch** (server token only) — "＋ New epoch" in the sidebar starts
+  from the server defaults; "Clone" on an epoch pre-fills its settings and
+  decks. Common settings are form fields, the rest are editable as JSON, and
+  seed and compare-pool decks are picked from the deck database.
 - **Epoch progress** — every epoch with strategy, status, a done/total work
   unit bar, and generation counter; auto-refreshes every 5 s (toggleable).
   Clicking an epoch opens its config (including run dir, engine commit and

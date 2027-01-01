@@ -1959,7 +1959,21 @@ class C2State:
             )
             epoch_id = cur.lastrowid
             self.conn.commit()
-        self.advance_generation(epoch_id)
+
+            # Seed under the lock so the tick and request threads never see a
+            # half-built epoch or share the connection mid-write.
+            try:
+                self.advance_generation(epoch_id)
+            except Exception:
+                self.conn.rollback()
+                self.conn.execute("UPDATE epochs SET status='stopped', finished_at=? WHERE epoch_id=?",
+                                  (deck_ga_db._now(), epoch_id))
+                self.conn.execute(
+                    """UPDATE work_units SET state='failed', error='epoch stopped'
+                       WHERE epoch_id=? AND state='pending'""", (epoch_id,))
+                self.conn.commit()
+                raise
+
         return {"epoch_id": epoch_id, "run_id": run_id, "run_dir": str(run_dir)}
 
     @_locked

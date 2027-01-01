@@ -243,6 +243,17 @@
   .bwin { color: var(--green); }
   .blose { color: var(--muted); }
   button.danger { border-color: var(--red); color: var(--red); }
+  .neform { display: grid; grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)); gap: 10px; }
+  .neform label { display: flex; flex-direction: column; gap: 3px; color: var(--muted); font-size: 12px; }
+  #neform input:not([type="checkbox"]), #neform select, #neform textarea {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 5px 8px; font: inherit; min-width: 0; }
+  .nedecks { margin: 12px 0; }
+  .nedecks textarea, .nedecks input[type="search"] { width: 100%; margin: 6px 0; box-sizing: border-box; }
+  .negroup { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 2px 10px;
+             margin-bottom: 10px; }
+  .neall { grid-column: 1 / -1; color: var(--muted); }
+  .nedeck { overflow-wrap: anywhere; }
   .dimg { width: 21px; height: 29px; object-fit: cover; border-radius: 2px;
           border: 1px solid var(--border); background: #21262d; flex: none; }
   /* loading feedback */
@@ -391,6 +402,7 @@
     <h2>Leaderboard</h2>
     <div class="sideitem" id="lbnavitem" onclick="openLeaderboard()">Contributions</div>
     <h2>Epochs</h2>
+    <div class="sideitem" id="newepochnavitem" style="display:none" onclick="openNewEpoch()">＋ New epoch</div>
     <div id="epochlist" class="muted">—</div>
     <h2>Queue</h2>
     <div id="queuestats" class="muted">—</div>
@@ -447,6 +459,8 @@ function applySession(sess) {
   IS_ADMIN = !!sess.admin;
   const ks = $("keyssection");
   if (ks) ks.style.display = IS_ADMIN ? "" : "none";
+  const ne = $("newepochnavitem");
+  if (ne) ne.style.display = IS_ADMIN ? "" : "none";
   const mb = $("modebadge");
   if (mb) {
     mb.style.display = "";
@@ -1008,6 +1022,8 @@ function renderSidebar() {
   if (mn) mn.classList.toggle("active", !!VIEW && (VIEW.kind === "matches" || VIEW.kind === "match"));
   const ev = $("evalnavitem");
   if (ev) ev.classList.toggle("active", !!VIEW && VIEW.kind === "evaluate");
+  const nn = $("newepochnavitem");
+  if (nn) nn.classList.toggle("active", !!VIEW && VIEW.kind === "newepoch");
 }
 
 async function refreshOverview() {
@@ -2180,6 +2196,7 @@ async function openEpoch(id, keepDrawer) {
             <button onclick="location.hash='#tournaments/${d.epoch_id}'" title="single-elimination tournament over the top decks">Tournament ▸</button>
             <button onclick="location.hash='#holdout/${d.epoch_id}'" title="generalization eval: top decks vs non-pool decks">Generalization ▸</button>
             <button onclick="renameEpoch(${d.epoch_id}, ${esc(JSON.stringify(d.name || ""))})">Rename</button>
+            ${IS_ADMIN ? `<button onclick="openNewEpoch(${d.epoch_id})" title="new epoch pre-filled with this one's settings and decks">Clone</button>` : ""}
             ${d.status === "running"
               ? `<button onclick="recoverGames(${d.epoch_id})" title="re-queue the current generation's failed games">Recover failed games</button>
                  <button onclick="setEpochPaused(${d.epoch_id}, ${!d.paused})" title="${d.paused
@@ -2403,6 +2420,183 @@ async function stopEpoch(id) {
   try {
     await keysFetch(`/api/epochs/${id}/stop`, {});
   } catch (e) { alert("stop failed: " + e.message); }
+}
+
+// ---------- new epoch ----------
+let NE = null;          // form state: {from, files, seed_decks:Set, pool:Set, ...}
+let NE_BUSY = false;    // a create request is in flight
+
+const NE_NUMBERS = [
+  ["max_generations", "Generations"], ["population", "Population"],
+  ["games_per_matchup", "Games per matchup"], ["seed", "Seed"], ["max_turns", "Max turns"],
+  ["timeout_sec", "Game timeout (s)"], ["deck_size", "Deck size"],
+];
+const NE_LISTS = [["seed_decks", "Seed decks"], ["pool", "Compare pool"]];
+
+async function openNewEpoch(from) {
+  const gen = ++NAV_GEN;
+  syncHash(from ? `#newepoch/${from}` : "#newepoch");
+  VIEW = { kind: "newepoch", from: from || 0 };
+  renderSidebar();
+  closeDrawer();
+
+  if (!IS_ADMIN) {
+    $("main").innerHTML = `<div class="card muted">Creating epochs needs the server token.</div>`;
+    return;
+  }
+
+  $("main").innerHTML = loadingCard("new epoch");
+
+  try {
+    const opts = await api("/admin/api/epoch_options");
+    const src = from ? await api(`/admin/api/epoch/${from}`) : null;
+    if (gen !== NAV_GEN) return;
+
+    const config = { ...opts.defaults, ...(src ? src.config : {}) };
+    delete config.seed_decks;
+    delete config.pool;
+    if (src) config.name = `${src.name || "epoch " + from} (copy)`;
+
+    const seeds = src ? src.seed_decks : [];
+    const pool = src ? src.pool : [];
+    NE = {
+      from: from || 0,
+      config,
+      strategies: opts.breed_strategies,
+      files: [...new Set([...opts.deck_files, ...seeds, ...pool])].sort(),
+      seed_decks: new Set(seeds),
+      pool: new Set(pool),
+    };
+    renderNewEpoch();
+  } catch (e) {
+    if (gen === NAV_GEN) $("main").innerHTML = `<div class="card err">${esc(e.message)}</div>`;
+  }
+}
+
+function neSelect(key, label, options) {
+  const current = NE.config[key];
+  const all = options.includes(current) ? options : [current, ...options];
+  return `<label>${label}<select id="ne_${key}">${all.map((o) =>
+    `<option${o === current ? " selected" : ""}>${esc(o)}</option>`).join("")}</select></label>`;
+}
+
+function neDeckList(key, title) {
+  const groups = {};
+  for (const path of NE.files) {
+    const dir = path.slice(0, path.lastIndexOf("/"));
+    (groups[dir] = groups[dir] || []).push(path);
+  }
+
+  return `<details class="nedecks" data-list="${key}">
+    <summary>${title} — <span id="ne_${key}_count">${NE[key].size}</span> selected</summary>
+    <input type="search" placeholder="filter by name" oninput="neFilter(this)">
+    <div class="scroll">${Object.entries(groups).map(([dir, paths]) => `
+      <div class="negroup">
+        <label class="neall"><input type="checkbox" onchange="neToggleGroup(this)"> all shown in ${esc(dir)}</label>
+        ${paths.map((p) => `<label class="nedeck" title="${esc(p)}">
+          <input type="checkbox" data-path="${esc(p)}" onchange="neToggle(this)"${NE[key].has(p) ? " checked" : ""}>
+          ${esc(p.slice(dir.length + 1).replace(/\.dck$/, ""))}</label>`).join("")}
+      </div>`).join("")}</div>
+  </details>`;
+}
+
+function renderNewEpoch() {
+  const c = NE.config;
+  const basic = new Set(["name", "agent", "breed_strategy", "seed_strategy", ...NE_NUMBERS.map((f) => f[0])]);
+  const advanced = Object.fromEntries(Object.entries(c).filter(([k]) => !basic.has(k)));
+
+  $("main").innerHTML = `
+    <div class="card">
+      <h3>New epoch ${NE.from ? `<span class="muted">— copied from #${NE.from}</span>` : ""}</h3>
+      <form id="neform" onsubmit="submitNewEpoch(event)">
+        <div class="neform">
+          <label>Name<input id="ne_name" maxlength="120" value="${esc(c.name || "")}"></label>
+          ${NE_NUMBERS.map(([k, label]) =>
+            `<label>${label}<input id="ne_${k}" type="number" step="1" required value="${esc(c[k])}"></label>`).join("")}
+          ${neSelect("agent", "Agent", ["live", "v0"])}
+          ${neSelect("breed_strategy", "Breed strategy", NE.strategies)}
+          ${neSelect("seed_strategy", "Seed strategy", ["files", "tiers"])}
+        </div>
+        ${NE_LISTS.map(([key, title]) => neDeckList(key, title)).join("")}
+        <details class="nedecks"><summary>Advanced settings (JSON)</summary>
+          <textarea id="ne_advanced" rows="18" spellcheck="false">${esc(JSON.stringify(advanced, null, 2))}</textarea>
+        </details>
+        <div id="ne_error" class="err"></div>
+        <button class="primary" id="ne_submit" type="submit"${NE_BUSY ? " disabled" : ""}>${NE_BUSY ? "Creating…" : "Create epoch"}</button>
+      </form>
+    </div>`;
+}
+
+function neSync(details) {
+  const key = details.dataset.list;
+  details.querySelectorAll("input[data-path]").forEach((box) => {
+    if (box.checked) NE[key].add(box.dataset.path);
+    else NE[key].delete(box.dataset.path);
+  });
+  $(`ne_${key}_count`).textContent = NE[key].size;
+}
+
+function neToggle(box) { neSync(box.closest("details")); }
+
+function neToggleGroup(all) {
+  all.closest(".negroup").querySelectorAll(".nedeck").forEach((label) => {
+    if (label.style.display !== "none") label.querySelector("input").checked = all.checked;
+  });
+  neSync(all.closest("details"));
+}
+
+function neFilter(input) {
+  const needle = input.value.toLowerCase();
+  input.closest("details").querySelectorAll(".nedeck").forEach((label) => {
+    label.style.display = label.textContent.toLowerCase().includes(needle) ? "" : "none";
+  });
+}
+
+function newEpochBody() {
+  let advanced;
+  try { advanced = JSON.parse($("ne_advanced").value || "{}"); }
+  catch (e) { throw new Error("advanced settings are not valid JSON: " + e.message); }
+
+  const body = { ...advanced, name: $("ne_name").value.trim() || null };
+  for (const [key] of NE_NUMBERS) body[key] = Number($(`ne_${key}`).value);
+  for (const key of ["agent", "breed_strategy", "seed_strategy"]) body[key] = $(`ne_${key}`).value;
+
+  for (const [key, title] of NE_LISTS) {
+    if (!NE[key].size) throw new Error(`${title}: select at least one deck`);
+    body[key] = [...NE[key]].sort();
+  }
+  return body;
+}
+
+async function submitNewEpoch(event) {
+  event.preventDefault();
+  if (NE_BUSY) return;
+
+  const form = NAV_GEN;
+  $("ne_error").textContent = "";
+
+  try {
+    const body = newEpochBody();
+    const active = (OVERVIEW?.epochs || []).filter((e) => e.status === "running" && !e.paused);
+    if (active.length && !confirm(`${active.map((e) => "#" + e.epoch_id).join(", ")} still running. `
+        + "Epochs share the workers, so both will progress more slowly. Create anyway?")) return;
+
+    NE_BUSY = true;
+    $("ne_submit").disabled = true;
+    $("ne_submit").textContent = "Creating…";
+
+    const r = await keysFetch("/api/epochs", body);
+    OVERVIEW = await api("/admin/api/overview");
+    if (form === NAV_GEN) await openEpoch(r.epoch_id);
+    else renderSidebar();
+  } catch (e) {
+    if ($("ne_error")) $("ne_error").textContent = "create failed: " + e.message;
+    else alert("create failed: " + e.message);
+  } finally {
+    NE_BUSY = false;
+    const button = $("ne_submit");
+    if (button) { button.disabled = false; button.textContent = "Create epoch"; }
+  }
 }
 
 async function renameEpoch(id, current) {
@@ -5241,11 +5435,12 @@ function usageTrendSvg(t) {
 }
 
 const ROUTE_RE =
-  /^#(overview|matches|match\/\d+|keys|leaderboard|favorites|epoch\/\d+|lineage\/\d+|candidate\/\d+(\/full)?|game\/[A-Za-z0-9._-]+|compare\/\d+(\/\d+)?(\/\d+)?|evaluate|tournaments\/\d+|tournament\/\d+|holdout\/\d+)$/;
+  /^#(overview|newepoch(\/\d+)?|matches|match\/\d+|keys|leaderboard|favorites|epoch\/\d+|lineage\/\d+|candidate\/\d+(\/full)?|game\/[A-Za-z0-9._-]+|compare\/\d+(\/\d+)?(\/\d+)?|evaluate|tournaments\/\d+|tournament\/\d+|holdout\/\d+)$/;
 
 function routeOfVIEW(v) {
   if (!v) return "#overview";
   switch (v.kind) {
+    case "newepoch": return v.from ? `#newepoch/${v.from}` : "#newepoch";
     case "epoch": return `#epoch/${v.id}`;
     case "lineage": return `#lineage/${v.runId}`;
     case "game": return `#game/${encodeURIComponent(v.gameId)}`;
@@ -5303,6 +5498,7 @@ function applyRoute(hash) {
     // VIEW=null (fresh load) must NOT match — the overview still has to render.
     if (VIEW && route === routeOfVIEW(VIEW)) return;
     if (name === "overview") openOverview();
+    else if (name === "newepoch") openNewEpoch(arg ? +arg : 0);
     else if (name === "epoch") openEpoch(+arg);
     else if (name === "lineage") openLineage(+arg, "");
     else if (name === "game") openGame(arg);

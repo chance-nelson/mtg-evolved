@@ -11,6 +11,7 @@ import json
 import sqlite3
 import sys
 import time
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta, timezone
 from itertools import combinations
 from pathlib import Path
@@ -25,7 +26,7 @@ if str(TOOLS) not in sys.path:
 
 import deck_ga
 from mana_solver import ManaBaseSolver, SpellGenome, parse_mana_cost
-from c2_core import C2Error, activity_hours, activity_rate
+from c2_core import C2Error, EpochConfig, activity_hours, activity_rate
 
 
 def _rows(conn: sqlite3.Connection, sql: str, args=()) -> list[dict]:
@@ -1263,6 +1264,19 @@ def card_types(state, names: list[str]) -> dict:
 
 
 # --- deck compare / card usage (epoch analytics) ----------------------------
+
+def epoch_options(state) -> dict:
+    """What the new-epoch form needs: selectable deck files and config defaults."""
+    defaults = asdict(EpochConfig(seed_decks=[], pool=[]))
+    del defaults["seed_decks"], defaults["pool"]
+    deck_dir = state.deck_dir
+
+    return {
+        "deck_files": sorted(str(p) for p in deck_dir.rglob("*.dck")) if deck_dir else [],
+        "defaults": defaults,
+        "breed_strategies": sorted(deck_ga.BREED_STRATEGIES),
+    }
+
 
 def _epoch_run_id(state, epoch_id: int) -> int:
     with state._lock:
