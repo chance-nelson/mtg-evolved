@@ -50,6 +50,22 @@ class TestReplay(CoreFixture):
         again = self.state.assign_work("replay-worker", 1, replay_version=VERSION)[0]
         self.assertEqual(game_spec(again), before)
 
+    def test_explicit_failed_recovery_preserves_replay_inputs(self):
+        unit = self.unit()
+        before = game_spec(unit)
+        self.state.conn.execute(
+            "UPDATE work_units SET state='failed',attempts=3,retries=3,error='engine error: boom' "
+            "WHERE game_id=?", (unit["game_id"],))
+        self.state.conn.commit()
+
+        self.assertEqual(self.state.recover_bad_games(unit["epoch_id"], retry_failed=True)["requeued"], 1)
+        again = self.state.assign_work("replay-worker", 1, replay_version=VERSION)[0]
+        self.assertEqual(game_spec(again), before)
+        row, metadata = self.proof(again)
+        self.assertTrue(self.state.submit_result(again["game_id"], "replay-worker", row, metadata)["accepted"])
+        self.assertFalse(self.state.submit_result(again["game_id"], "replay-worker", row, metadata)["accepted"])
+        self.assertEqual(self.state.conn.execute("SELECT COUNT(*) FROM games").fetchone()[0], 1)
+
     def test_duplicate_duration_is_not_a_second_fitness_sample_and_conflicts_are_rejected(self):
         unit = self.unit()
         row, metadata = self.proof(unit)

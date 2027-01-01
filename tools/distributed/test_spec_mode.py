@@ -663,6 +663,21 @@ class TestSpecContinuousRacing(SpecFixture):
 
 
 class TestMatchupRacing(SpecFixture):
+    def test_explicit_recovery_reopens_engine_failed_matchups(self):
+        epoch_id = self.matchup_epoch()
+        self.state.conn.execute(
+            "UPDATE work_units SET state='failed',attempts=3,retries=3,error='engine error: boom' "
+            "WHERE epoch_id=? AND opp_name='ref0'", (epoch_id,))
+        self.state.conn.execute(
+            "UPDATE matchup_races SET status='inconclusive',reason='game_failure' "
+            "WHERE epoch_id=? AND opp_name='ref0'", (epoch_id,))
+        self.state.conn.commit()
+
+        self.assertEqual(self.state.recover_bad_games(epoch_id, retry_failed=True),
+                         {"ok": True, "requeued": 8, "reopened_matchups": 1})
+        self.assertEqual(self.race(epoch_id, "ref0"), ("running", None, 8))
+        self.assertEqual(self.submit_batch(epoch_id, "ref0", lambda _: True), 8)
+
     def test_recovery_requeues_bad_games_and_reopens_their_matchups(self):
         from test_distributed import fake_row
         epoch_id = self.matchup_epoch()

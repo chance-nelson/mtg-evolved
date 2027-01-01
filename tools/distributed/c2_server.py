@@ -71,7 +71,8 @@ Endpoints (all JSON):
          a key; applies from the next breeding)
   POST /admin/api/epochs/<id>/recover  -> {ok, requeued, reopened_matchups}
          (requeue the current generation's timed-out, looping and lease-expired
-         games, and reopen the matchups they stopped)
+         games, and reopen the matchups they stopped; optional
+         {retry_failed: true} also resets and requeues failed games with unchanged inputs)
   POST /admin/api/candidate/<id>/note {nickname?, favorite?}
                                        -> {note}  (panel rename/star; either
          field optional — empty nickname clears it)
@@ -787,7 +788,12 @@ class Handler(BaseHTTPRequestHandler):
             epoch_id = int(self.path.split("?")[0].split("/")[4])
         except (ValueError, IndexError):
             raise C2Error("bad epoch id", 404)
-        self._send(200, self.state.recover_bad_games(epoch_id))
+        body = self._read_json() if int(self.headers.get("Content-Length") or 0) > 0 else {}
+        retry_failed = body.get("retry_failed", False)
+        if not isinstance(retry_failed, bool):
+            raise C2Error("retry_failed must be a boolean")
+
+        self._send(200, self.state.recover_bad_games(epoch_id, retry_failed=retry_failed))
 
     def _handle_delete_epoch(self, preview: bool = False):
         """Delete one epoch and everything it owns; preview=True only counts.
