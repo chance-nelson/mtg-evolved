@@ -7,6 +7,7 @@ thread mid-query. The panel itself is `admin.html`, served by `c2_server`.
 """
 from __future__ import annotations
 
+import heapq
 import json
 import sqlite3
 import sys
@@ -1364,6 +1365,171 @@ def pool_deck_insights(state, epoch_id: int, ref: str) -> dict:
     return {"deck": deck, "composition": composition, "summary": summary,
             "opponents": opponents[:10] + opponents[max(10, len(opponents) - 10):],
             "opponent_count": len(opponents), "games": recent}
+
+
+def pool_deck_history(state, epoch_id: int, ref: str) -> dict:
+    """Pool results from epoch games with the same file and deck snapshot."""
+    deck = pool_deck(state, epoch_id, ref)
+    target_path = str(Path(deck["file"]))
+    target_cards = {c["card"]: c["count"] for c in deck["cards"] if c["count"] > 0}
+    crows = [{"card_name": c["card"], "count": c["count"], "is_land": c["is_land"]}
+             for c in deck["cards"]]
+    composition = _deck_composition(state, epoch_id, crows)
+    summary = {"games": 0, "wins": 0, "losses": 0, "draws": 0, "unknown": 0,
+               "seats": [{"wins": 0, "losses": 0}, {"wins": 0, "losses": 0}],
+               "turns": [0] * 5, "illegal": 0, "salvaged": None,
+               "draw_reasons": [], "history_scope": True, "skipped_self": 0}
+    by_opponent, by_epoch, reasons = {}, {}, {}
+    recent = []
+    snapshots = {}
+
+    def snapshot(text):
+        if text in snapshots:
+            return snapshots[text]
+        try:
+            value = json.loads(text)
+            if (not isinstance(value, dict) or not isinstance(value.get("cards"), dict)
+                    or any(not isinstance(card, str) or type(count) is not int or count < 0
+                           for card, count in value["cards"].items())):
+                value = {}
+        except (TypeError, ValueError):
+            value = {}
+        if len(snapshots) < 1024:
+            snapshots[text] = value
+        return value
+
+    with _read_snapshot(state) as conn:
+        epochs = _rows(conn, "SELECT epoch_id, run_id, name, pool_json FROM epochs ORDER BY epoch_id")
+        for epoch in epochs:
+            try:
+                paths = json.loads(epoch["pool_json"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(paths, list):
+                continue
+
+            refs = {f"ref{i}" for i, path in enumerate(paths)
+                    if isinstance(path, str) and str(Path(path)) == target_path}
+            if not refs:
+                continue
+
+            candidate_ids = {row["name"]: row["cand_id"] for row in _rows(
+                conn, "SELECT cand_id, name FROM candidates WHERE run_id=?", (epoch["run_id"],))}
+            ref_names = _ref_name_map(paths)
+            for pool_ref in sorted(refs):
+                queries = (
+                    """SELECT work_id, game_id, generation, opp_name,
+                              deck_a_json, deck_b_json, row_text, completed_at, created_at
+                       FROM work_units INDEXED BY idx_wu_matchup
+                       WHERE epoch_id=? AND opp_name=? AND state='done' AND row_text IS NOT NULL""",
+                    """SELECT work_id, game_id, generation, opp_name,
+                              deck_a_json, deck_b_json, row_text, completed_at, created_at
+                       FROM work_units INDEXED BY idx_wu_candidate_history
+                       WHERE epoch_id=? AND candidate=? AND state='done' AND row_text IS NOT NULL""",
+                )
+                for query_index, sql in enumerate(queries):
+                    for row in conn.execute(sql, (epoch["epoch_id"], pool_ref)):
+                        (work_id, game_id, generation, opponent, da, db,
+                         text, completed_at, created_at) = row
+                        if query_index == 1 and opponent in refs:
+                            continue
+
+                        sides = [snapshot(da), snapshot(db)]
+                        matched = [i for i, side in enumerate(sides)
+                                   if side.get("name") in refs
+                                   and {c: n for c, n in (side.get("cards") or {}).items() if n > 0}
+                                   == target_cards]
+                        if not matched:
+                            continue
+
+                        if len(matched) != 1:
+                            summary["skipped_self"] += 1
+                            continue
+
+                        result = _parse_result_row(text)
+                        if result is None:
+                            continue
+                        seat = matched[0]
+                        pool_name = sides[seat].get("name")
+                        opponent_name = sides[1 - seat].get("name")
+                        if (result["seat0"], result["seat1"]) != (
+                                sides[0].get("name"), sides[1].get("name")):
+                            continue
+
+                        winner = result["winner_bot"]
+                        if not winner:
+                            outcome = "draw"
+                        elif pool_name == opponent_name:
+                            winner_seat = result["winner_seat"]
+                            outcome = ("win" if winner == pool_name and winner_seat == seat
+                                       else "loss" if winner == pool_name
+                                       and winner_seat == 1 - seat else "unknown")
+                        else:
+                            outcome = ("win" if winner == pool_name else "loss"
+                                       if winner == opponent_name else "unknown")
+                        plural = {"win": "wins", "loss": "losses",
+                                  "draw": "draws", "unknown": "unknown"}[outcome]
+                        summary["games"] += 1
+                        summary[plural] += 1
+                        summary["illegal"] += int(bool(result["illegal_count"]
+                                                      and result["illegal_count"] > 0))
+                        if outcome in ("win", "loss"):
+                            summary["seats"][seat][plural] += 1
+                            turns = result["turns"] or 0
+                            summary["turns"][min(max((turns - 1) // 10, 0), 4)] += 1
+                        if outcome == "draw":
+                            reason = result["draw_reason"] or result["exception"] or "undecided"
+                            reasons[reason] = reasons.get(reason, 0) + 1
+
+                        ep = by_epoch.setdefault(epoch["epoch_id"], {
+                            "epoch_id": epoch["epoch_id"], "name": epoch["name"],
+                            "games": 0, "wins": 0, "losses": 0, "draws": 0, "unknown": 0})
+                        ep["games"] += 1
+                        ep[plural] += 1
+                        cand_id = candidate_ids.get(opponent_name)
+                        key = (epoch["epoch_id"], opponent_name, cand_id)
+                        opp = by_opponent.setdefault(key, {
+                            "cand_id": cand_id,
+                            "name": (ref_names.get(opponent_name, opponent_name)
+                                     if cand_id is None else opponent_name),
+                            "pool_ref": opponent_name if cand_id is None
+                            and opponent_name in ref_names else None,
+                            "epoch_id": epoch["epoch_id"], "generation": generation,
+                            "games": 0, "wins": 0, "losses": 0, "draws": 0, "unknown": 0})
+                        opp["games"] += 1
+                        opp[plural] += 1
+                        game = {
+                            "epoch_id": epoch["epoch_id"],
+                            "opp_name": (ref_names.get(opponent_name, opponent_name)
+                                         if cand_id is None else opponent_name),
+                            "cand_id": cand_id, "generation": generation, "seed": result["seed"],
+                            "seat": seat, "outcome": outcome, "turns": result["turns"],
+                            "actions": result["actions"], "duration_ms": result["duration_ms"],
+                            "illegal_count": result["illegal_count"],
+                            "draw_reason": result["draw_reason"], "exception": result["exception"],
+                            "salvaged": None, "unit_game_id": game_id}
+                        item = (completed_at or created_at or "", work_id, game)
+                        if len(recent) < 100:
+                            heapq.heappush(recent, item)
+                        elif item[:2] > recent[0][:2]:
+                            heapq.heapreplace(recent, item)
+
+    summary["draw_reasons"] = [{"reason": reason, "n": n} for reason, n in
+                               sorted(reasons.items(), key=lambda item: (-item[1], item[0]))[:10]]
+    summary["epoch_count"] = len(by_epoch)
+    games = [item[2] for item in sorted(recent, reverse=True)]
+    for game in games:
+        game["has_stream"] = state.game_stream_file(game["unit_game_id"]) is not None
+
+    def opponent_key(o):
+        decided = o["wins"] + o["losses"] + o["draws"]
+        return (-(o["wins"] + 0.5 * o["draws"]) / decided if decided else 1,
+                o["name"] or "", o["epoch_id"])
+
+    opponents = sorted(by_opponent.values(), key=opponent_key)
+    return {"deck": deck, "composition": composition, "summary": summary,
+            "epochs": sorted(by_epoch.values(), key=lambda e: e["epoch_id"], reverse=True),
+            "opponents": opponents, "opponent_count": len(opponents), "games": games}
 
 
 def nearest_decks(state, epoch_id: int, cand_id: int | None, k: int = 5,

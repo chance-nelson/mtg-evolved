@@ -53,7 +53,7 @@ Endpoints (all JSON):
                                             progress + fitness, champion track
   GET  /admin/api/run/<run_id>/lineage   -> every candidate with parent links
   GET  /admin/api/candidate/<cand_id>    -> decklist, per-game record, family
-  GET  /admin/api/pool_insights          -> pool deck composition and epoch results
+  GET  /admin/api/pool_insights          -> pool deck composition and epoch/history results
   GET  /admin/api/game/<game_id>/stream  -> the game's jsonl action stream
          (raw ndjson; 404 when the game is unknown or its stream was not
          uploaded — the panel's match view replays these)
@@ -413,8 +413,14 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(400, {"error": "epoch must be an integer"})
                 return
             ref = (qs.get("ref") or [""])[0]
+            scope = (qs.get("scope") or ["epoch"])[0]
+            if scope not in ("epoch", "history"):
+                self._send(400, {"error": "scope must be epoch or history"})
+                return
             self._guarded(lambda e=epoch_id, r=ref:
-                          self._send(200, admin_api.pool_deck_insights(self.state, e, r)))
+                          self._send(200, admin_api.pool_deck_history(self.state, e, r)
+                                     if scope == "history" else
+                                     admin_api.pool_deck_insights(self.state, e, r)))
             return
         if path == "/admin/api/deck_analytics":
             qs = parse_qs(self.path.split("?", 1)[1]) if "?" in self.path else {}

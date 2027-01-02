@@ -2066,6 +2066,116 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         finally:
             renamed.rename(path)
 
+    def test_pool_history_uses_file_and_per_game_snapshot_across_epochs(self):
+        source = Path(self.pool[0]).with_name("history-target.dck")
+        original = Path(self.pool[0]).read_text()
+        source.write_text(original)
+        pool = [str(source), *self.pool[1:]]
+        other_file = source.with_name("same-cards-other-file.dck")
+        other_file.write_text(original)
+
+        def create(pool):
+            status, body = self._post("/api/epochs", {
+                "seed_decks": self.seeds, "pool": pool, "population": 1,
+                "games_per_matchup": 2, "max_generations": 1, "elites": 0})
+            self.assertEqual(status, 200)
+            return body["epoch_id"]
+
+        def submit(epoch_id, ref, winner=0):
+            gid, seed, da, db = self.state.conn.execute(
+                """SELECT game_id,seed,deck_a_json,deck_b_json FROM work_units
+                   WHERE epoch_id=? AND opp_name=? AND state='pending'
+                   ORDER BY work_id LIMIT 1""", (epoch_id, ref)).fetchone()
+            unit = {"game_id": gid, "seed": seed, "deck_a": json.loads(da),
+                    "deck_b": json.loads(db)}
+            result = self.state.submit_result(gid, "history-test", fake_row(unit, winner))
+            self.assertTrue(result["accepted"])
+            return gid
+
+        try:
+            first = create(pool)
+            first_game = submit(first, "ref0", 0)
+            reordered = create(list(reversed(pool)))
+            second_game = submit(reordered, "ref1", 1)
+
+            source.write_text(original.replace("4 Lightning Bolt", "3 Lightning Bolt"))
+            revised = create(pool)
+            submit(revised, "ref0")
+            source.write_text(original)
+            copied = create([str(other_file)])
+            submit(copied, "ref0")
+
+            changed_id, da, db = self.state.conn.execute(
+                """SELECT game_id,deck_a_json,deck_b_json FROM work_units
+                   WHERE epoch_id=? AND opp_name='ref1' AND state='pending' LIMIT 1""",
+                (reordered,)).fetchone()
+            sides = [json.loads(da), json.loads(db)]
+            changed = next(side for side in sides if side["name"] == "ref1")
+            changed["cards"]["Lightning Bolt"] = 3
+            row = fake_row({"game_id": changed_id, "seed": 123,
+                            "deck_a": sides[0], "deck_b": sides[1]})
+            with self.state.conn:
+                self.state.conn.execute(
+                    """UPDATE work_units SET deck_a_json=?,deck_b_json=?,row_text=?,state='done'
+                       WHERE game_id=?""", (json.dumps(sides[0]), json.dumps(sides[1]),
+                                             row, changed_id))
+
+            selected = self.state.conn.execute(
+                """SELECT deck_a_json,deck_b_json FROM work_units WHERE game_id=?""",
+                (first_game,)).fetchone()
+            pool_side = next(side for side in map(json.loads, selected) if side["name"] == "ref0")
+            other_side = {"name": "ref1", "cards": {"Island": 60}}
+            payoff = fake_row({"deck_a": pool_side, "deck_b": other_side, "seed": 777}, 1)
+            self_play = fake_row({"deck_a": pool_side, "deck_b": pool_side, "seed": 778}, 0)
+            same_name = {"name": "ref0", "cards": {"Island": 60}}
+            unknown = fake_row({"deck_a": pool_side, "deck_b": same_name, "seed": 779}, 0)
+            unknown_parts = unknown.split(",")
+            unknown_parts[6] = "unexpected-winner"
+            malformed = {"name": "ref0", "cards": {"Island": "not a count"}}
+            malformed_result = fake_row({"deck_a": malformed, "deck_b": other_side, "seed": 780})
+            with self.state.conn:
+                for gid, opponent, first_side, other, seed, text in (
+                        ("history-payoff", "ref1", pool_side, other_side, 777, payoff),
+                        ("history-self", "ref0", pool_side, pool_side, 778, self_play),
+                        ("history-unknown", "ref0", pool_side, same_name, 779,
+                         ",".join(unknown_parts)),
+                        ("history-malformed", "ref1", malformed, other_side, 780,
+                         malformed_result)):
+                    self.state.conn.execute(
+                        """INSERT INTO work_units(game_id,epoch_id,generation,candidate,opp_name,
+                               seed,deck_a_json,deck_b_json,agent,max_turns,timeout_sec,stage,
+                               state,row_text,created_at)
+                           SELECT ?,epoch_id,generation,'ref0',?, ?,?,?,agent,max_turns,timeout_sec,
+                                  4,'done',?,created_at FROM work_units WHERE game_id=?""",
+                        (gid, opponent, seed, json.dumps(first_side), json.dumps(other), text,
+                         first_game))
+
+            status, history = self._get(
+                f"/admin/api/pool_insights?epoch={first}&ref=ref0&scope=history")
+            self.assertEqual(status, 200)
+            summary = history["summary"]
+            self.assertEqual((summary["games"], summary["epoch_count"], summary["skipped_self"]),
+                             (4, 2, 1))
+            self.assertEqual((summary["wins"], summary["losses"], summary["draws"]), (1, 2, 0))
+            self.assertEqual(summary["unknown"], 1)
+            self.assertEqual({e["epoch_id"] for e in history["epochs"]}, {first, reordered})
+            self.assertEqual({g["unit_game_id"] for g in history["games"]},
+                             {first_game, second_game, "history-payoff", "history-unknown"})
+            self.assertTrue(any(o["pool_ref"] == "ref1" and o["cand_id"] is None
+                                for o in history["opponents"]))
+
+            status, revised_history = self._get(
+                f"/admin/api/pool_insights?epoch={revised}&ref=ref0&scope=history")
+            self.assertEqual(status, 200)
+            self.assertEqual(revised_history["summary"]["games"], 2)
+            self.assertEqual({e["epoch_id"] for e in revised_history["epochs"]},
+                             {reordered, revised})
+            self.assertEqual(self._get(
+                f"/admin/api/pool_insights?epoch={first}&ref=ref0&scope=invalid")[0], 400)
+        finally:
+            source.unlink(missing_ok=True)
+            other_file.unlink(missing_ok=True)
+
     def test_activity_window_http_validation(self):
         status, epoch = self._post("/api/epochs", {
             "seed_decks": self.seeds, "pool": self.pool,
@@ -3543,6 +3653,23 @@ assert.match(elements.drawer.innerHTML, /openPoolFull\(7, &quot;ref0&quot;\)/);
 assert.match(elements.drawer.innerHTML, /data-game="e7-g0-test"/);
 assert.doesNotMatch(elements.drawer.innerHTML, /data-game="e7-g0-no-stream"/);
 assert.match(ctx.poolGameShapeHtml(data.summary), /seat 0/);
+const history = {
+  summary: {...data.summary, history_scope: true, epoch_count: 2},
+  opponent_count: 2,
+  opponents: [
+    {...data.opponents[0], epoch_id: 7},
+    {cand_id: null, pool_ref: "ref1", name: "Other <pool>", epoch_id: 8,
+     generation: 1, wins: 1, losses: 0, draws: 0, unknown: 0},
+  ],
+};
+assert.match(ctx.poolSummaryHtml(history.summary, 7), /2 epochs with matching games · 3 games/);
+const opponents = ctx.poolOpponentsHtml(history);
+assert.match(opponents, /All matchups · 2 opponents/);
+assert.match(opponents, /openPoolDeck\(8, &quot;ref1&quot;\)/);
+assert.match(opponents, /Other &lt;pool&gt;/);
+assert.match(ctx.poolEpochsHtml([{epoch_id: 8, name: "<epoch>", games: 1,
+  wins: 1, losses: 0, draws: 0, unknown: 0}]), /#8 &lt;epoch&gt;/);
+assert.match(ctx.poolGamesHtml([{...data.games[0], epoch_id: 8}]), /<th>epoch<\/th>/);
 """
         result = subprocess.run(
             ["node", "-e", script], input=html, text=True, capture_output=True,

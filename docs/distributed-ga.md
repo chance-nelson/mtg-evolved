@@ -299,9 +299,12 @@ What it shows:
   duration, illegal actions, draw reasons/exceptions), and clickable
   ancestor/children chips to walk the family in either direction.
 - **Pool decks** — open a pool deck from the epoch or a game to see its
-  aggregate record against candidates in that epoch, its composition and game
-  shape, nearest candidates, and up to 100 recent games. Results and seats
-  are shown from the pool deck's perspective.
+  record against candidates in that epoch. Its full-screen view aggregates
+  completed epoch work units across epochs using the same pool file and
+  identical saved card-list snapshot, including gauntlet payoff games. It
+  shows every opponent, per-epoch records, composition, game shape, and up to
+  100 recent games; games without a matching saved work-unit snapshot are
+  excluded. Results and seats are shown from the pool deck's perspective.
 - **Match view** — per-game record rows carrying an uploaded action stream
   are clickable (▶): the game replays as a **semi-animated play-by-play** of
   the engine's jsonl event log — turn/phase banner, the acting bot and its
