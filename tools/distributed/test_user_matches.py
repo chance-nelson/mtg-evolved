@@ -16,12 +16,13 @@ import json
 import sys
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from c2_core import (C2Error, EpochConfig, MAX_ACTIVE_MATCHES_PER_KEY,
-                     MAX_MATCH_GAMES, parse_dck_text, pool_seed_for)
+                     MAX_USER_MATCH_GAMES, parse_dck_text, pool_seed_for)
 
 from test_distributed import CoreFixture, _ServerFixture, fake_row, make_decks
 
@@ -117,11 +118,16 @@ class TestMatchCreation(MatchFixture):
             self.assertEqual(second, "Bravo" if i % 2 == 0 else "Alpha")
 
     def test_games_cap(self):
-        for bad in (0, MAX_MATCH_GAMES + 1, -3, True, "10", 1.5):
+        for bad in (0, MAX_USER_MATCH_GAMES + 1, -3, True, "10", 1.5):
             with self.assertRaises(C2Error, msg=repr(bad)):
                 self.state.create_match(
                     self.kid, {"name": "A", "cards": self.deck_a},
                     {"name": "B", "cards": self.deck_b}, bad)
+
+    def test_create_maximum_user_match(self):
+        match = self.mk_match(games=1000)
+        self.assertEqual(match["total"], 1000)
+        self.assertEqual(match["max_extended_games"], 1000)
 
     def test_deck_ref_forms(self):
         # upload_id
@@ -167,6 +173,99 @@ class TestMatchCreation(MatchFixture):
 
 
 class TestMatchLifecycle(MatchFixture):
+    def test_extend_completed_match_preserves_series_and_caps_total(self):
+        m = self.mk_match(games=3)
+        mid = m["match_id"]
+        units = self.state.assign_work("w1", 3, key_id=self.kid)
+        for unit in units:
+            self.submit_match_game(unit["game_id"])
+        before = self.state.match_detail(mid)
+        self.assertEqual(before["status"], "complete")
+
+        updated = self.state.extend_match(mid, self.kid, 2)
+        self.assertEqual((updated["status"], updated["done"], updated["total"]),
+                         ("queued", 3, 5))
+        self.assertEqual(updated["max_extended_games"], 1000)
+        self.assertEqual(updated["games"][:3], before["games"])
+        rows = self.state.conn.execute(
+            """SELECT game_index, seed, deck_a_json, deck_b_json, agent,
+                      max_turns, timeout_sec, effort, effort_version
+               FROM match_games WHERE match_id=? ORDER BY game_index""", (mid,)).fetchall()
+        for row in rows:
+            idx, seed, a, b, agent, turns, timeout, effort, version = row
+            self.assertEqual(seed, pool_seed_for(mid, 0, idx))
+            self.assertEqual(json.loads(a)["name"], "Alpha" if idx % 2 == 0 else "Bravo")
+            self.assertEqual(json.loads(b)["name"], "Bravo" if idx % 2 == 0 else "Alpha")
+            self.assertEqual((agent, turns, timeout, effort, version),
+                             (before["agent"], before["max_turns"], before["timeout_sec"],
+                              before["effort"], before["effort_version"]))
+        with self.assertRaises(C2Error):
+            self.state.extend_match(mid, self.kid, 1)
+
+        self.state.conn.execute("UPDATE match_games SET state='done' WHERE match_id=?", (mid,))
+        self.state.conn.commit()
+        for bad in (0, -1, True, 1.5, "1", 996):
+            with self.assertRaises(C2Error, msg=repr(bad)):
+                self.state.extend_match(mid, self.kid, bad)
+        self.assertEqual(self.state.match_detail(mid)["total"], 5)
+        updated = self.state.extend_match(mid, self.kid, 995)
+        self.assertEqual(updated["total"], 1000)
+        self.assertEqual(self.state.conn.execute(
+            "SELECT games FROM user_matches WHERE match_id=?", (mid,)).fetchone()[0], 1000)
+
+    def test_extend_requires_owner_and_completed_user_match(self):
+        m = self.mk_match(games=1)
+        mid = m["match_id"]
+        other = self.state.create_api_key("another")["key_id"]
+        with self.assertRaises(C2Error) as denied:
+            self.state.extend_match(mid, other, 1)
+        self.assertEqual(denied.exception.status, 403)
+        with self.assertRaises(C2Error):
+            self.state.extend_match(mid, self.kid, 1)
+        self.state.cancel_match(mid, self.kid)
+        with self.assertRaises(C2Error):
+            self.state.extend_match(mid, self.kid, 1, is_admin=True)
+        with self.assertRaises(C2Error) as missing:
+            self.state.extend_match(999999, self.kid, 1)
+        self.assertEqual(missing.exception.status, 404)
+
+        holdout = self.state.create_match(
+            None, {"name": "A", "cards": self.deck_a},
+            {"name": "B", "cards": self.deck_b}, 1, kind="holdout")
+        self.state.conn.execute("UPDATE match_games SET state='done' WHERE match_id=?",
+                                (holdout["match_id"],))
+        self.state.conn.commit()
+        with self.assertRaises(C2Error):
+            self.state.extend_match(holdout["match_id"], None, 1, is_admin=True)
+
+    def test_extend_obeys_owner_active_match_limit(self):
+        m = self.mk_match(games=1)
+        self.state.conn.execute("UPDATE match_games SET state='done' WHERE match_id=?",
+                                (m["match_id"],))
+        self.state.conn.commit()
+        for _ in range(MAX_ACTIVE_MATCHES_PER_KEY):
+            self.mk_match(games=1)
+        with self.assertRaises(C2Error):
+            self.state.extend_match(m["match_id"], None, 1, is_admin=True)
+
+    def test_concurrent_extensions_do_not_duplicate_games(self):
+        m = self.mk_match(games=1)
+        self.state.conn.execute("UPDATE match_games SET state='done' WHERE match_id=?",
+                                (m["match_id"],))
+        self.state.conn.commit()
+
+        def extend():
+            try:
+                self.state.extend_match(m["match_id"], self.kid, 2)
+                return "accepted"
+            except C2Error:
+                return "rejected"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: extend(), range(2)))
+        self.assertCountEqual(results, ["accepted", "rejected"])
+        self.assertEqual(self.state.match_detail(m["match_id"])["total"], 3)
+
     def test_feed_shows_active_matches_and_all_running_epochs(self):
         import admin_api
 
@@ -347,7 +446,7 @@ class TestUserMatchHTTP(_ServerFixture, unittest.TestCase):
         self.assertEqual(body["match"]["total"], 3)
         # caps
         status, _ = self._post("/api/matches", {
-            "games": 101, "deck_a": {"name": "A", "cards": {"Mountain": 1}},
+            "games": 1001, "deck_a": {"name": "A", "cards": {"Mountain": 1}},
             "deck_b": {"name": "B", "cards": {"Forest": 1}}}, token=key)
         self.assertEqual(status, 400)
         # listing + detail with the same key (any key sees all matches)
@@ -366,6 +465,40 @@ class TestUserMatchHTTP(_ServerFixture, unittest.TestCase):
         status, body = self._post(f"/api/matches/{mid}/cancel", {}, token="secret-token")
         self.assertEqual(status, 200)
         self.assertEqual(body["match"]["status"], "cancelled")
+
+    def test_extend_match_http(self):
+        key, other = self._mk_key(), self._mk_key()
+        status, body = self._post("/api/matches", {
+            "games": 1, "deck_a": {"name": "A", "cards": {"Mountain": 20}},
+            "deck_b": {"name": "B", "cards": {"Forest": 20}}}, token=key)
+        self.assertEqual(status, 200, body)
+        mid = body["match"]["match_id"]
+        path = f"/api/matches/{mid}/extend"
+        self.assertEqual(self._post(path, {"games": 1}, token=None)[0], 401)
+        self.assertEqual(self._post(path, {"games": 1}, token=other)[0], 403)
+        self.assertEqual(self._post(path, {"games": 1}, token=key)[0], 400)
+        self.state.conn.execute("UPDATE match_games SET state='done' WHERE match_id=?", (mid,))
+        self.state.conn.commit()
+        self.assertEqual(self._post(path, {"games": 1000}, token=key)[0], 400)
+        status, body = self._post(path, {"games": 125}, token=key)
+        self.assertEqual(status, 200, body)
+        self.assertEqual((body["match"]["status"], body["match"]["total"]), ("queued", 126))
+        self.assertEqual(self._post(path, {"games": 1}, token=key)[0], 400)
+        self.state.conn.execute("UPDATE match_games SET state='done' WHERE match_id=?", (mid,))
+        self.state.conn.commit()
+        status, body = self._post(path, {"games": 1}, token="secret-token")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["match"]["total"], 127)
+
+    def test_create_thousand_games_http(self):
+        key = self._mk_key()
+        status, body = self._post("/api/matches", {
+            "games": 1000, "deck_a": {"name": "A", "cards": {"Mountain": 20}},
+            "deck_b": {"name": "B", "cards": {"Forest": 20}}}, token=key)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["match"]["total"], 1000)
+        self.assertEqual(self._post(
+            f"/api/matches/{body['match']['match_id']}/cancel", {}, token=key)[0], 200)
 
     def test_epoch_deck_picker(self):
         st = self.httpd.c2_state

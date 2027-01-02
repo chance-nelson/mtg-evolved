@@ -3422,12 +3422,12 @@ function renderMatches() {
   $("main").innerHTML = `
     <div class="card">
       <h3>New match</h3>
-      <div class="muted" style="margin-bottom:8px">Up to 100 games, played by the production agent
+      <div class="muted" style="margin-bottom:8px">Up to 1,000 games, played by the production agent
         on the compute cluster. Seats alternate; any API key can watch the progress.</div>
       ${renderSidePicker("a", NM.a)}${renderSidePicker("b", NM.b)}
       <div style="clear:both;margin-top:8px">
         <label class="muted">Games
-          <input type="number" id="nmgames" min="1" max="100" value="${NM.games}" style="width:80px">
+          <input type="number" id="nmgames" min="1" max="1000" value="${NM.games}" style="width:80px">
         </label>
         <button id="nmsubmit" style="margin-left:10px">⚔ Submit match</button>
         <span class="err" id="nmerr"></span>
@@ -3495,7 +3495,7 @@ async function submitMatch() {
     return { epoch_id: s.epochId, candidate: s.candName };
   };
   try {
-    const games = Math.max(1, Math.min(100, Math.round(NM.games || 1)));
+    const games = Math.max(1, Math.min(1000, Math.round(NM.games || 1)));
     const deck_a = await resolve(NM.a, "A");
     const deck_b = await resolve(NM.b, "B");
     await postJSON("/api/matches", { games, deck_a, deck_b });
@@ -3571,6 +3571,7 @@ function renderMatch(m) {
 
 function matchHeadHtml(m) {
   const fin = (m.done || 0) + (m.failed || 0);
+  const remaining = Math.max(0, (m.max_extended_games || 0) - m.total);
   return `
       <h3>Match #${m.match_id}
         <span class="badge ${esc(m.status)}">${esc(m.status)}</span>
@@ -3586,7 +3587,34 @@ function matchHeadHtml(m) {
       <details style="margin-top:8px"><summary class="muted">decklists</summary>
         <div class="muted" style="margin-top:6px"><b>${esc(m.deck_a_name)}:</b> ${deckListText(m.deck_a)}</div>
         <div class="muted"><b>${esc(m.deck_b_name)}:</b> ${deckListText(m.deck_b)}</div>
-      </details>`;
+      </details>
+      ${m.kind === "user" && m.status === "complete" && remaining ? `
+        <div style="margin-top:10px">
+          <label for="match-add-count">Add games</label>
+          <input id="match-add-count" type="number" min="1" max="${remaining}" value="${Math.min(100, remaining)}" style="width:80px">
+          <button id="match-add-button" onclick="extendMatchUI(${m.match_id})">Add games</button>
+          <span class="muted">up to ${remaining} more (${m.max_extended_games} total)</span>
+          <span id="match-add-error" class="err"></span>
+        </div>` : ""}`;
+}
+
+async function extendMatchUI(id) {
+  const input = $("match-add-count"), button = $("match-add-button"), error = $("match-add-error");
+  if (!input || !button || !error) return;
+  const games = Number(input.value);
+  if (!Number.isInteger(games) || games < 1 || games > Number(input.max)) {
+    error.textContent = `Enter a whole number from 1 to ${input.max}.`;
+    return;
+  }
+  button.disabled = true;
+  error.textContent = "";
+  try {
+    await postJSON(`/api/matches/${id}/extend`, {games});
+    if (VIEW?.kind === "match" && VIEW.id === id) await loadMatch(id);
+  } catch (e) {
+    error.textContent = e.message;
+    button.disabled = false;
+  }
 }
 
 function matchResult(g) {

@@ -310,7 +310,8 @@ def pool_seed_for(base: int, pool_index: int, game: int) -> int:
 
 #: On-demand user matches (deck-vs-deck, submitted via the API): caps and
 #: defaults. Both seats are played by the fleet's production agent.
-MAX_MATCH_GAMES = 100           # games per user-submitted match
+MAX_MATCH_GAMES = 100           # games per tournament or holdout series
+MAX_USER_MATCH_GAMES = 1000     # total games per user-submitted match
 MAX_ACTIVE_MATCHES_PER_KEY = 5  # open (queued/running) matches one key may hold
 MATCH_DECK_MAX_CARDS = 200      # sanity cap on a submitted decklist
 MATCH_AGENT = "production-candidate"
@@ -4771,15 +4772,16 @@ class C2State:
                      kind: str = "user", agent: str | None = None, *,
                      effort: int | None = None, effort_version: str | None = None,
                      _commit: bool = True) -> dict:
-        """Queue an on-demand deck-vs-deck series (1..MAX_MATCH_GAMES games).
+        """Queue an on-demand deck-vs-deck series.
 
         Games land in match_games with the same lease/result vocabulary the
         workers already speak; assign_work leases match units ahead of epoch
         units so the series feels immediate. Seats mirror on odd game indices
         and seeds follow pool_seed_for, exactly like the epoch races."""
+        limit = MAX_USER_MATCH_GAMES if kind == "user" else MAX_MATCH_GAMES
         if isinstance(games, bool) or not isinstance(games, int) \
-                or not (1 <= games <= MAX_MATCH_GAMES):
-            raise C2Error(f"games must be an integer 1..{MAX_MATCH_GAMES}")
+                or not (1 <= games <= limit):
+            raise C2Error(f"games must be an integer 1..{limit}")
         try:
             effort, effort_version = validate_effort(effort, effort_version)
         except ValueError as exc:
@@ -4900,8 +4902,64 @@ class C2State:
                 counts[g["state"]] += 1
         m.update(counts, total=len(games))
         m["status"] = self._match_status(m)
+        m["max_extended_games"] = MAX_USER_MATCH_GAMES if m["kind"] == "user" else None
         m["games"] = games
         return m
+
+    def extend_match(self, match_id: int, key_id: int | None, games: int,
+                     is_admin: bool = False) -> dict:
+        """Append games to a completed user match, preserving its original settings."""
+        if isinstance(games, bool) or not isinstance(games, int) or games < 1:
+            raise C2Error("games must be a positive integer")
+        with self._lock:
+            row = self.conn.execute(
+                """SELECT key_id, kind, cancelled_at, deck_a_name, deck_b_name,
+                          deck_a_json, deck_b_json, agent, max_turns, timeout_sec,
+                          effort, effort_version
+                   FROM user_matches WHERE match_id=?""", (match_id,)).fetchone()
+            if row is None:
+                raise C2Error(f"no such match {match_id}", 404)
+            (owner, kind, cancelled, name_a, name_b, deck_a, deck_b, agent,
+             max_turns, timeout_sec, effort, effort_version) = row
+            if not is_admin and owner != key_id:
+                raise C2Error("only the creating key (or the server token) "
+                              "can extend this match", 403)
+            if kind != "user" or cancelled:
+                raise C2Error("only completed user matches can be extended")
+            count, settled, last = self.conn.execute(
+                """SELECT COUNT(*), COALESCE(SUM(state IN ('done','failed')), 0),
+                          MAX(game_index) FROM match_games WHERE match_id=?""",
+                (match_id,)).fetchone()
+            if not count or count != settled:
+                raise C2Error("only completed user matches can be extended")
+            if count + games > MAX_USER_MATCH_GAMES:
+                raise C2Error(f"an extended match may have at most {MAX_USER_MATCH_GAMES} games")
+            if owner is not None:
+                active = self.conn.execute(
+                    """SELECT COUNT(*) FROM user_matches m
+                       WHERE m.key_id=? AND m.cancelled_at IS NULL
+                         AND EXISTS (SELECT 1 FROM match_games g
+                                     WHERE g.match_id=m.match_id
+                                       AND g.state IN ('pending','assigned'))""",
+                    (owner,)).fetchone()[0]
+                if active >= MAX_ACTIVE_MATCHES_PER_KEY:
+                    raise C2Error(f"this key already holds {active} open matches "
+                                  f"(cap {MAX_ACTIVE_MATCHES_PER_KEY})")
+            now = deck_ga_db._now()
+            with self.conn:
+                for i in range(last + 1, last + 1 + games):
+                    seat_a, seat_b = (deck_a, deck_b) if i % 2 == 0 else (deck_b, deck_a)
+                    self.conn.execute(
+                        """INSERT INTO match_games(game_id, match_id, game_index,
+                              candidate, opp_name, seed, deck_a_json, deck_b_json,
+                              agent, max_turns, timeout_sec, created_at, effort, effort_version)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (f"m{match_id}-g{i}", match_id, i, name_a, name_b,
+                         pool_seed_for(match_id, 0, i), seat_a, seat_b, agent,
+                         max_turns, timeout_sec, now, effort, effort_version))
+                self.conn.execute("UPDATE user_matches SET games=? WHERE match_id=?",
+                                  (count + games, match_id))
+        return self.match_detail(match_id)
 
     def cancel_match(self, match_id: int, key_id: int | None,
                      is_admin: bool = False) -> dict:

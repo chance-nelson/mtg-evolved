@@ -3535,6 +3535,57 @@ class TestLeaderboard(CoreFixture):
 
 @unittest.skipUnless(shutil.which("node"), "Node.js is required for panel rendering tests")
 class TestOverviewCharts(unittest.TestCase):
+    def test_create_and_extend_match_panel(self):
+        html = (Path(__file__).parent / "admin.html").read_text()
+        script = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const html = fs.readFileSync(0, "utf8");
+const headSource = html.slice(html.indexOf("function matchHeadHtml("), html.indexOf("function matchResult("));
+const createSource = html.slice(html.indexOf("async function submitMatch("), html.indexOf("async function openMatch("));
+const controls = {
+  "match-add-count": {value: "900", max: "900"}, "match-add-button": {disabled: false},
+  "match-add-error": {textContent: ""}, "nmerr": {textContent: ""},
+};
+const posts = [];
+const context = vm.createContext({
+  $: id => controls[id],
+  esc: x => String(x), deckTotal: () => 40, deckListText: () => "",
+  VIEW: {kind: "match", id: 5}, loadMatch: async () => {},
+  postJSON: async (path, body) => { posts.push({path, ...body}); return {}; },
+  NM: {games: 1000, a: {mode: "saved", deckId: 1}, b: {mode: "saved", deckId: 2}},
+  newMatchState: () => ({}), loadMatches: async () => {},
+});
+vm.runInContext(headSource + createSource, context);
+context.m = {match_id: 5, kind: "user", status: "complete", done: 100, failed: 0,
+             total: 100, max_extended_games: 1000, agent: "x", deck_a_name: "A", deck_b_name: "B"};
+let result = vm.runInContext("matchHeadHtml(m)", context);
+assert.match(result, /max="900"/);
+assert.match(result, /up to 900 more \(1000 total\)/);
+context.m.status = "queued";
+assert.doesNotMatch(vm.runInContext("matchHeadHtml(m)", context), /match-add-button/);
+context.m.status = "complete"; context.m.total = 1000;
+assert.doesNotMatch(vm.runInContext("matchHeadHtml(m)", context), /match-add-button/);
+(async () => {
+  await vm.runInContext("extendMatchUI(5)", context);
+  assert.equal(posts[0].path, "/api/matches/5/extend");
+  assert.equal(posts[0].games, 900);
+  controls["match-add-count"].value = "901";
+  await vm.runInContext("extendMatchUI(5)", context);
+  assert.equal(posts.length, 1);
+  assert.match(controls["match-add-error"].textContent, /1 to 900/);
+  await vm.runInContext("submitMatch()", context);
+  assert.equal(posts[1].path, "/api/matches");
+  assert.equal(posts[1].games, 1000);
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+        result = subprocess.run(
+            ["node", "-e", script], input=html, text=True, capture_output=True,
+            timeout=15, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_match_analysis_and_replay_facts(self):
         html = (Path(__file__).parent / "admin.html").read_text()
         script = r"""

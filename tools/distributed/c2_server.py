@@ -40,11 +40,13 @@ Endpoints (all JSON):
   POST /api/decks           {name, dck|cards}     -> {deck}  (store a decklist)
   GET  /api/decks                                   -> {decks: [...]}
   GET  /api/epochs/<id>/decks                       -> {candidates: [...]}  (epoch picker source)
-  POST /api/matches         {games, deck_a, deck_b} -> {match}  (1..100 games;
+  POST /api/matches         {games, deck_a, deck_b} -> {match}  (1..1000 games;
          each side {upload_id} | {epoch_id, candidate} | {name, cards})
   GET  /api/matches                                   -> {matches: [...]}  (all keys)
   GET  /api/matches/<id>                              -> {match + per-game record}
   POST /api/matches/<id>/cancel                       -> {match}  (creator key or server token)
+  POST /api/matches/<id>/extend {games}               -> {match}  (completed user match;
+                                                         creator key or server token; 1000 total)
 
   Read-only panel data (server token or api key):
   GET  /admin/api/session                 -> {admin, credential, key_name}
@@ -580,6 +582,8 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(self._handle_create_match)
         elif path.startswith("/api/matches/") and path.endswith("/cancel"):
             self._guarded(self._handle_cancel_match)
+        elif path.startswith("/api/matches/") and path.endswith("/extend"):
+            self._guarded(self._handle_extend_match)
         elif path == "/api/epochs":
             self._guarded(self._handle_create_epoch, admin=True)
         elif path == "/admin/api/evaluate_deck":
@@ -751,6 +755,15 @@ class Handler(BaseHTTPRequestHandler):
             raise C2Error("bad match id", 404)
         key_id = self.auth_key["key_id"] if self.auth_key else None
         match = self.state.cancel_match(int(ident), key_id, self.is_admin)
+        self._send(200, {"match": match})
+
+    def _handle_extend_match(self):
+        ident = self.path.split("?")[0].rstrip("/").split("/")[3]
+        if not ident.isdigit():
+            raise C2Error("bad match id", 404)
+        body = self._read_json()
+        key_id = self.auth_key["key_id"] if self.auth_key else None
+        match = self.state.extend_match(int(ident), key_id, body.get("games"), self.is_admin)
         self._send(200, {"match": match})
 
     def _handle_evaluate_deck(self):
