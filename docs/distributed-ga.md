@@ -192,6 +192,14 @@ Existing fixed-effort replay cohorts, including
 pending user matches, require the same build provenance and cannot be migrated
 this way; finish or segregate them and use a separate cohort for a new build.
 
+Before creating a new epoch, update and verify the C2's own engine checkout
+as well as the worker image. The C2 records that checkout's Git revision when
+it creates the run; if a known revision differs from a fixed-effort epoch
+result's reported engine revision, the result is rejected. Updating the
+checkout does not change the recorded revision of an existing epoch. A
+snapshot without Git history may have no recorded revision, so do not treat
+this check as build attestation.
+
 Explicit effort in the pinned engine uses strict numeric evaluation and
 seeded flip physics. Replay requires the same compiled engine, runtime
 build, card registry and complete specification, not only the seed.
