@@ -3325,7 +3325,11 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const html = fs.readFileSync(0, "utf8");
 const source = html.slice(html.indexOf("function deckProgressHtml("), html.indexOf("let _archData"));
-const context = vm.createContext({esc: x => String(x).replaceAll("<", "&lt;")});
+const detail = {textContent: ""};
+const context = vm.createContext({
+  esc: x => String(x).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/"/g, "&quot;"),
+  $: () => detail,
+});
 vm.runInContext(source, context);
 const deck = {cand_id: 4, name: "deck<1", done: 3, assigned: 1, pending: 2,
               failed: 0, queued: 6, estimated_games: 10, matchups: 2, settled: 1, attention: 0};
@@ -3336,8 +3340,15 @@ assert.match(result, /3 \/ ~10 estimated games/);
 assert.match(result, /1\/2 matchups settled/);
 assert.match(result, /deck&lt;1/);
 assert.match(result, /openCandidate\(4\)/);
-assert.match(result, /aria-valuenow="3"/);
+assert.match(result, /class="deck-progress-tile"/);
+assert.match(result, /~30%/);
+assert.match(result, /1 in flight · 2 queued · 0 failed/);
+assert.match(result, /aria-label="deck&lt;1/);
 assert.match(result, /width:30\.00%/);
+vm.runInContext(`deckProgressInspect({dataset: {detail: "focused deck"}})`, context);
+assert.equal(detail.textContent, "focused deck");
+vm.runInContext("deckProgressInspect(null)", context);
+assert.match(detail.textContent, /Hover or focus/);
 context.progress.sample_matchups = 0;
 deck.estimated_games = null;
 deck.attention = 1;
@@ -3345,6 +3356,10 @@ result = vm.runInContext("deckProgressHtml(progress)", context);
 assert.match(result, /3 \/ 6 queued games/);
 assert.match(result, /estimate will appear after a matchup settles/);
 assert.match(result, /1 need attention/);
+assert.match(result, />50%/);
+deck.done = 0; deck.assigned = 0; deck.pending = 0; deck.queued = 0;
+result = vm.runInContext("deckProgressHtml(progress)", context);
+assert.match(result, /deck-progress-percent">—/);
 """
         result = subprocess.run(
             ["node", "-e", script], input=html, text=True, capture_output=True,

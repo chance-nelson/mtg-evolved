@@ -240,8 +240,10 @@ What it shows:
   (drag to orbit, scroll to zoom, click a sphere to open the candidate).
   Auto-refresh preserves the selected band, the 3D camera, scroll position,
   open decklist blocks, and any open candidate drawer or full-screen view.
-  The current generation's deck-progress chart shows completed, in-flight,
-  queued and failed evaluation games. For matchup racing it projects remaining
+  The current generation's compact deck-progress grid shows each deck's
+  percentage and completed, in-flight, queued and failed evaluation games.
+  Hover or focus a tile for its counts; selecting it opens the deck.
+  For matchup racing the chart projects remaining
   games using the average of successfully settled matchups, bounded by the
   current cap and already queued games; this estimate can change. Until there
   are samples, or when racing is disabled, it shows queued work only. Archive
