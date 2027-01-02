@@ -322,8 +322,13 @@ MAX_GAME_RETRIES = 3
 MAX_RETRY_TIMEOUT_SEC = 3600
 # Lowest effort a running epoch may be moved to: the clock-limited bot's own search counts.
 EFFORT_FLOOR = 16
-# How the engine words an effort game it gave up on because of wall-clock time.
-CLOCK_INTERRUPTION_RE = re.compile(r"timeout\(\d+s|wall-clock timeout|interrupted: watchdog")
+
+
+def scheduled_effort(config: dict, generation: int) -> int | None:
+    """The effort an epoch's games of `generation` are played at; None is clock-limited."""
+    started = [(int(first), effort) for first, effort
+               in (config.get("effort_schedule") or {}).items() if int(first) <= generation]
+    return max(started)[1] if started else config.get("effort")
 
 
 def retry_kind(result: dict) -> str | None:
@@ -765,7 +770,8 @@ class C2State:
               PRIMARY KEY (kind, cohort_id)
             )""")
         # Stamp every enqueue path once; existing units keep their historical inputs.
-        # A scheduled effort applies from its first generation on.
+        # A scheduled effort applies from its first generation on. An effort game cut
+        # off by the clock replays identically, so it starts with the longest limit.
         stamped_effort = """
             SELECT COALESCE(
               (SELECT s.value FROM json_each(e.config_json, '$.effort_schedule') AS s
@@ -781,6 +787,7 @@ class C2State:
             BEGIN
               UPDATE work_units SET
                 effort=({stamped_effort}),
+                timeout_sec=MAX(timeout_sec, {MAX_RETRY_TIMEOUT_SEC}),
                 effort_version=COALESCE(
                   (SELECT json_extract(config_json, '$.effort_version')
                    FROM epochs WHERE epoch_id=NEW.epoch_id), '{REPLAY_VERSION}')
@@ -1680,16 +1687,6 @@ class C2State:
 
                     attempts, key_id = unit
                     state = "failed" if attempts >= self.MAX_ATTEMPTS else "pending"
-
-                    # An effort game cut off by the clock replays identically, so it
-                    # needs more time. The limit is not part of the replay inputs.
-                    if CLOCK_INTERRUPTION_RE.search(error):
-                        self.conn.execute(
-                            f"""UPDATE {table} SET timeout_sec=
-                                  MAX(timeout_sec, MIN(timeout_sec * 2, ?))
-                                WHERE game_id=? AND effort IS NOT NULL""",
-                            (MAX_RETRY_TIMEOUT_SEC, game_id))
-
                     self.conn.execute(
                         f"""UPDATE {table} SET state=?, error=?, client_id=NULL,
                            lease_until=NULL, assigned_at=NULL WHERE game_id=?""",
@@ -1968,6 +1965,9 @@ class C2State:
         if config.fitness_model is None:
             config.fitness_model = "downside"
         config.validate()
+        if config.effort_schedule is not None:
+            raise C2Error("effort_schedule is set at runtime, through the epoch effort endpoint")
+
         # Seed and pool decks must be playable: resolve DFC names, reject the rest
         # before any work is queued.
         for p in config.seed_decks + config.pool:
@@ -4386,13 +4386,15 @@ class C2State:
             raise C2Error("decks must be an integer 1..32")
         with self._lock:
             erow = self.conn.execute(
-                "SELECT run_id, config_json FROM epochs WHERE epoch_id=?",
+                "SELECT run_id, config_json, current_generation FROM epochs WHERE epoch_id=?",
                 (epoch_id,)).fetchone()
             if erow is None:
                 raise C2Error(f"no such epoch {epoch_id}", 404)
-            run_id, cfg_json = erow
+            run_id, cfg_json, current_generation = erow
             config = json.loads(cfg_json)
             agent = config.get("agent") or MATCH_AGENT
+            effort = scheduled_effort(
+                config, current_generation if _generation is None else _generation)
             if _candidate_id is None:
                 ranked = self.conn.execute(
                     """SELECT cand_id, name FROM candidates
@@ -4434,7 +4436,7 @@ class C2State:
                         m = self.create_match(
                             None, {"name": cand_name, "cards": cards},
                             {"name": hname, "cards": hcards},
-                            games, kind="holdout", agent=agent, _commit=False)
+                            games, kind="holdout", agent=agent, effort=effort, _commit=False)
                         self.conn.execute(
                             """INSERT INTO holdout_runs(epoch_id, cand_id, holdout_name,
                                   match_id, games, auto_generation, created_at)
@@ -4862,6 +4864,8 @@ class C2State:
         agent = agent or MATCH_AGENT
         deck_a = {"name": name_a, "cards": cards_a}
         deck_b = {"name": name_b, "cards": cards_b}
+        timeout_sec = MATCH_TIMEOUT_SEC if effort is None else max(MATCH_TIMEOUT_SEC,
+                                                                   MAX_RETRY_TIMEOUT_SEC)
         with self._lock:
             if key_id is not None:
                 active = self.conn.execute(
@@ -4881,7 +4885,7 @@ class C2State:
                       timeout_sec, kind, created_at, effort, effort_version)
                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (key_id, name_a, json.dumps(deck_a), name_b, json.dumps(deck_b),
-                 games, agent, MATCH_MAX_TURNS, MATCH_TIMEOUT_SEC, kind, now, effort, effort_version),
+                 games, agent, MATCH_MAX_TURNS, timeout_sec, kind, now, effort, effort_version),
             )
             match_id = cur.lastrowid
             for i in range(games):
@@ -4895,7 +4899,7 @@ class C2State:
                     (f"m{match_id}-g{i}", match_id, i, name_a, name_b,
                      pool_seed_for(match_id, 0, i),
                      json.dumps(seat_a), json.dumps(seat_b),
-                     agent, MATCH_MAX_TURNS, MATCH_TIMEOUT_SEC, now, effort, effort_version),
+                     agent, MATCH_MAX_TURNS, timeout_sec, now, effort, effort_version),
                 )
             if _commit:
                 self.conn.commit()

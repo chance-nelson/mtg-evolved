@@ -156,6 +156,9 @@ Before using it:
 - Upgrade every worker to one image first. Older workers receive no effort
   games, and the first accepted result of each generation pins the build for
   that generation. Do not change images while a generation is being played.
+- Before the first effort generation, set `C2_REQUIRED_ENGINE_COMMIT` to that
+  image's engine revision, so a worker on another build cannot be first and pin
+  the generation. The pin is C2-wide; read the guard's notes below.
 - The C2 still rejects results whose engine revision differs from the one
   recorded for the run, when it recorded one (`engine_commit` on the epoch
   page). Such an epoch cannot take effort games from a different revision.
@@ -165,8 +168,9 @@ Before using it:
 - Do not start an older C2 against a database that has an `effort_schedule`;
   remove the key from the epoch configuration first.
 
-An effort game cut off by the wall-clock limit is retried with the same seed
-and effort and a doubled limit, up to one hour.
+Effort games, and holdout games of an effort generation, start with a one-hour
+wall-clock limit: a game cut off by the clock only replays the same moves, so
+the worker reports it without a local retry.
 
 The enqueue schema persists these fields on each game. They survive
 lease expiry, retries and server restarts. A capable real worker sends
@@ -241,7 +245,8 @@ known epoch source revisions. Invalid proofs, infrastructure failures
 and exception rows do not become fitness evidence.
 
 Wall-time timeouts and watchdogs are **interrupted attempts**, not draws.
-Pool mode retries the exact immutable spec once locally; after another
+Pool mode retries an engine error on the exact immutable spec once locally; a
+wall-clock cut is reported at once. After another
 failure, lease recovery handles it. A dying watchdog JVM is closed before
 more work is fed to it. Interrupted attempts do not increment completed
 games or submit a partial outcome. Deterministic turn/action/stuck-limit

@@ -8,7 +8,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from c2_core import C2Error
+from c2_core import C2Error, scheduled_effort
 from c2_server import build_server
 from client import GameClient, PoolRunner, attach_streams, game_spec
 from replay_contract import VERSION, canonical_hash
@@ -105,27 +105,15 @@ class TestReplay(CoreFixture):
         with self.assertRaisesRegex(C2Error, "provenance differs"):
             submit(third, "b")
 
-    def test_effort_game_cut_off_by_the_clock_gets_a_longer_limit(self):
-        unit = self.unit()
-        limit = unit["timeout_sec"]
+    def test_effort_games_start_with_the_longest_limit_and_holdouts_follow_the_schedule(self):
+        self.assertEqual(self.unit()["timeout_sec"], 3600)
+        self.assertEqual(scheduled_effort({"effort_schedule": {"2": 16, "10": 32}}, 1), None)
+        self.assertEqual(scheduled_effort({"effort_schedule": {"2": 16, "10": 32}}, 9), 16)
+        self.assertEqual(scheduled_effort({"effort_schedule": {"2": 16, "10": 32}}, 10), 32)
 
-        def fail(error):
-            self.state.fail_leases("replay-worker", [(unit["game_id"], error)])
-            saved = self.state.conn.execute(
-                "SELECT timeout_sec, effort, seed FROM work_units WHERE game_id=?",
-                (unit["game_id"],)).fetchone()
-            self.state.conn.execute(
-                "UPDATE work_units SET state='assigned', attempts=1, client_id='replay-worker',"
-                " timeout_sec=? WHERE game_id=?", (limit, unit["game_id"]))
-            return saved
-
-        longer = (min(limit * 2, 3600), 16, unit["seed"])
-        for error in ("x.GameAttemptInterrupted: timeout(900s;turn=30;actions=9)",
-                      "wall-clock timeout: retry the same seed and effort",
-                      "interrupted: watchdog; retry the same seed and effort"):
-            self.assertEqual(fail(error), longer)
-
-        self.assertEqual(fail("engine exception: boom"), (limit, 16, unit["seed"]))
+    def test_a_schedule_cannot_be_supplied_when_an_epoch_is_created(self):
+        with self.assertRaisesRegex(C2Error, "set at runtime"):
+            self.state.create_epoch(self.small_config(effort_schedule={"0": 2}))
 
     def test_explicit_failed_recovery_preserves_replay_inputs(self):
         unit = self.unit()
@@ -305,7 +293,7 @@ class TestReplay(CoreFixture):
 
     def test_soft_interruption_retries_the_exact_spec_once_without_counting_a_game(self):
         unit = self.unit()
-        error = "GameAttemptInterrupted: wall-clock timeout: retry the same seed and effort"
+        error = "GameAttemptInterrupted: engine exception: boom: retry the same seed and effort"
         runner = self.runner([unit], error)
         with patch.object(runner.c, "_report_errors") as report:
             runner._collect()
@@ -330,11 +318,11 @@ class TestReplay(CoreFixture):
         session = runner.session
         with patch.object(runner.c, "_report_errors") as report:
             runner._collect()
-            report.assert_not_called()
+            report.assert_called_once()
         self.assertTrue(session.closed)
         self.assertIsNone(runner.session)
-        self.assertEqual({u["game_id"] for u in runner.queue}, {first["game_id"], second["game_id"]})
-        self.assertEqual(len(runner.queue), 2)
+        # The game the clock cut off is reported; the rest go back unchanged.
+        self.assertEqual([u["game_id"] for u in runner.queue], [second["game_id"]])
         self.assertEqual(runner.results, [])
         self.assertEqual(runner.session_games, 0)
 
