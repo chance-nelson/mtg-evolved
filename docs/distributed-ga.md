@@ -175,8 +175,13 @@ its earlier results use that revision. If mixing historical results is
 acceptable, pause affected epochs, prevent new user-match submissions, quiesce
 the old workers, and drain or release their leases before enabling the guard.
 Also settle any in-flight results and user-match leases: pausing an epoch does
-not pause user matches. Confirm the queue has no assigned work before
-restarting C2 with the new pin, then start only the tested image and resume.
+not pause user matches. Notify donor operators before switching: incompatible
+workers will keep polling without receiving work. Slow or watchdog-retried
+games can make a natural drain lengthy. Gracefully stopping a worker releases
+unfinished leases without counting an attempt; if release fails, wait for
+expiry and check for exhausted attempts or retryable failures. Confirm no
+epoch or user-match work remains assigned before restarting C2 with the new
+pin, then start only the tested image and resume.
 The pin applies to the entire C2, and enabling it earlier rejects old workers'
 results as well as their leases. Pool workers record the engine revision per
 run before starting the engine; recovered results retain that revision. Runs
