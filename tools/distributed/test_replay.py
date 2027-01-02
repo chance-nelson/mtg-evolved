@@ -53,6 +53,80 @@ class TestReplay(CoreFixture):
         again = self.state.assign_work("replay-worker", 1, replay_version=VERSION)[0]
         self.assertEqual(game_spec(again), before)
 
+    def test_effort_switch_starts_at_the_next_generation(self):
+        epoch_id = self.state.create_epoch(self.small_config())["epoch_id"]
+        copy_unit = (
+            "INSERT INTO work_units(game_id, epoch_id, generation, candidate, opp_name, seed,"
+            " deck_a_json, deck_b_json, agent, max_turns, timeout_sec, stage, created_at)"
+            " SELECT ?, epoch_id, ?, candidate, opp_name, seed, deck_a_json, deck_b_json,"
+            " agent, max_turns, timeout_sec, stage, created_at FROM work_units LIMIT 1")
+
+        def stamped(game_id, generation):
+            self.state.conn.execute(copy_unit, (game_id, generation))
+            return self.state.conn.execute(
+                "SELECT effort FROM work_units WHERE game_id=?", (game_id,)).fetchone()[0]
+
+        for bad in (None, 15, 1025, True, "32"):
+            with self.assertRaises(C2Error):
+                self.state.set_epoch_effort(epoch_id, bad)
+
+        self.assertEqual(self.state.set_epoch_effort(epoch_id, 16)["from_generation"], 1)
+        self.assertIsNone(stamped("current", 0))
+        self.assertEqual(stamped("next", 1), 16)
+
+        # Generation 1 is queued, so a later change waits for generation 2.
+        changed = self.state.set_epoch_effort(epoch_id, 32)
+        self.assertEqual(changed["effort_schedule"], {"1": 16, "2": 32})
+        self.assertEqual(stamped("same-generation", 1), 16)
+        self.assertEqual(stamped("later", 5), 32)
+
+    def test_effort_value_may_differ_between_generations_but_build_may_not_within_one(self):
+        first = self.unit()
+        self.state.conn.execute(
+            "UPDATE work_units SET generation=1, effort=32 WHERE state='pending'")
+        self.state.conn.execute(
+            "UPDATE epochs SET current_generation=0 WHERE epoch_id=?", (first["epoch_id"],))
+
+        def submit(unit, fingerprint):
+            row, metadata = self.proof(unit)
+            metadata["replaySpec"].update(
+                budgetPolicy=f"seed-effort-v1(effort={unit['effort']}, base=x)",
+                engineFingerprint=fingerprint * 64)
+            metadata["replaySpecHash"] = canonical_hash(metadata["replaySpec"])
+            with patch.object(self.state, "_ingest_game"), \
+                    patch.object(self.state, "check_generations"):
+                return self.state.submit_result(unit["game_id"], "replay-worker", row, metadata)
+
+        self.assertTrue(submit(first, "b")["accepted"])
+        second = self.state.assign_work("replay-worker", 1, replay_version=VERSION)[0]
+        self.assertEqual(second["effort"], 32)
+        self.assertTrue(submit(second, "f")["accepted"])
+        third = self.state.assign_work("replay-worker", 1, replay_version=VERSION)[0]
+        with self.assertRaisesRegex(C2Error, "provenance differs"):
+            submit(third, "b")
+
+    def test_effort_game_cut_off_by_the_clock_gets_a_longer_limit(self):
+        unit = self.unit()
+        limit = unit["timeout_sec"]
+
+        def fail(error):
+            self.state.fail_leases("replay-worker", [(unit["game_id"], error)])
+            saved = self.state.conn.execute(
+                "SELECT timeout_sec, effort, seed FROM work_units WHERE game_id=?",
+                (unit["game_id"],)).fetchone()
+            self.state.conn.execute(
+                "UPDATE work_units SET state='assigned', attempts=1, client_id='replay-worker',"
+                " timeout_sec=? WHERE game_id=?", (limit, unit["game_id"]))
+            return saved
+
+        longer = (min(limit * 2, 3600), 16, unit["seed"])
+        for error in ("x.GameAttemptInterrupted: timeout(900s;turn=30;actions=9)",
+                      "wall-clock timeout: retry the same seed and effort",
+                      "interrupted: watchdog; retry the same seed and effort"):
+            self.assertEqual(fail(error), longer)
+
+        self.assertEqual(fail("engine exception: boom"), (limit, 16, unit["seed"]))
+
     def test_explicit_failed_recovery_preserves_replay_inputs(self):
         unit = self.unit()
         before = game_spec(unit)

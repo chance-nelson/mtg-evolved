@@ -592,6 +592,8 @@ class Handler(BaseHTTPRequestHandler):
             self._guarded(self._handle_stop_epoch, admin=True)
         elif path.startswith("/admin/api/epochs/") and path.endswith("/breed_params"):
             self._guarded(self._handle_breed_params, admin=True)
+        elif path.startswith("/admin/api/epochs/") and path.endswith("/effort"):
+            self._guarded(self._handle_epoch_effort, admin=True)
         elif path.startswith("/admin/api/epochs/") and path.endswith("/rename"):
             self._guarded(self._handle_rename_epoch, admin=True)
         elif path.startswith("/admin/api/epochs/") and path.endswith("/delete"):
@@ -830,6 +832,14 @@ class Handler(BaseHTTPRequestHandler):
             raise C2Error("bad epoch id", 404)
         body = self._read_json()
         self._send(200, self.state.update_breed_params(epoch_id, body.get("params")))
+
+    def _handle_epoch_effort(self):
+        try:
+            epoch_id = int(self.path.split("?")[0].split("/")[4])
+        except (ValueError, IndexError):
+            raise C2Error("bad epoch id", 404)
+        body = self._read_json()
+        self._send(200, self.state.set_epoch_effort(epoch_id, body.get("effort")))
 
     def _handle_recover_games(self):
         try:

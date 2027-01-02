@@ -320,6 +320,10 @@ MATCH_TIMEOUT_SEC = 900
 # Extra tries an epoch game gets after running out of time, looping or losing its worker.
 MAX_GAME_RETRIES = 3
 MAX_RETRY_TIMEOUT_SEC = 3600
+# Lowest effort a running epoch may be moved to: the clock-limited bot's own search counts.
+EFFORT_FLOOR = 16
+# How the engine words an effort game it gave up on because of wall-clock time.
+CLOCK_INTERRUPTION_RE = re.compile(r"timeout\(\d+s|wall-clock timeout|interrupted: watchdog")
 
 
 def retry_kind(result: dict) -> str | None:
@@ -463,6 +467,7 @@ class EpochConfig:
     name: str | None = None
     effort: int | None = None          # null retains historical clock-limited execution
     effort_version: str | None = None
+    effort_schedule: dict | None = None  # {"first generation": effort}, set at runtime
 
     def validate(self) -> None:
         try:
@@ -760,17 +765,22 @@ class C2State:
               PRIMARY KEY (kind, cohort_id)
             )""")
         # Stamp every enqueue path once; existing units keep their historical inputs.
+        # A scheduled effort applies from its first generation on.
+        stamped_effort = """
+            SELECT COALESCE(
+              (SELECT s.value FROM json_each(e.config_json, '$.effort_schedule') AS s
+               WHERE CAST(s.key AS INTEGER) <= NEW.generation
+               ORDER BY CAST(s.key AS INTEGER) DESC LIMIT 1),
+              json_extract(e.config_json, '$.effort'))
+            FROM epochs AS e WHERE e.epoch_id=NEW.epoch_id"""
+        self.conn.execute("DROP TRIGGER IF EXISTS stamp_epoch_replay")
         self.conn.execute(f"""
-            CREATE TRIGGER IF NOT EXISTS stamp_epoch_replay
+            CREATE TRIGGER IF NOT EXISTS stamp_epoch_effort
             AFTER INSERT ON work_units
-            WHEN NEW.effort IS NULL AND (
-              SELECT json_extract(config_json, '$.effort')
-              FROM epochs WHERE epoch_id=NEW.epoch_id
-            ) IS NOT NULL
+            WHEN NEW.effort IS NULL AND ({stamped_effort}) IS NOT NULL
             BEGIN
               UPDATE work_units SET
-                effort=(SELECT json_extract(config_json, '$.effort')
-                        FROM epochs WHERE epoch_id=NEW.epoch_id),
+                effort=({stamped_effort}),
                 effort_version=COALESCE(
                   (SELECT json_extract(config_json, '$.effort_version')
                    FROM epochs WHERE epoch_id=NEW.epoch_id), '{REPLAY_VERSION}')
@@ -1670,6 +1680,16 @@ class C2State:
 
                     attempts, key_id = unit
                     state = "failed" if attempts >= self.MAX_ATTEMPTS else "pending"
+
+                    # An effort game cut off by the clock replays identically, so it
+                    # needs more time. The limit is not part of the replay inputs.
+                    if CLOCK_INTERRUPTION_RE.search(error):
+                        self.conn.execute(
+                            f"""UPDATE {table} SET timeout_sec=
+                                  MAX(timeout_sec, MIN(timeout_sec * 2, ?))
+                                WHERE game_id=? AND effort IS NOT NULL""",
+                            (MAX_RETRY_TIMEOUT_SEC, game_id))
+
                     self.conn.execute(
                         f"""UPDATE {table} SET state=?, error=?, client_id=NULL,
                            lease_until=NULL, assigned_at=NULL WHERE game_id=?""",
@@ -1777,8 +1797,15 @@ class C2State:
                         raise C2Error("conflicting replay result for completed game", 422)
                     return {"accepted": False, "reason": "already submitted"}
 
-                kind = "epoch" if table == "work_units" else "match"
-                cohort_id = epoch_id if table == "work_units" else tourney_match_id
+                kind, cohort_id = "match", tourney_match_id
+                if table == "work_units":
+                    # Builds may change between generations, and so may effort.
+                    generation = self.conn.execute(
+                        "SELECT generation FROM work_units WHERE work_id=?", (work_id,),
+                    ).fetchone()[0]
+                    kind, cohort_id = f"epoch-g{generation}", epoch_id
+                    provenance["budgetPolicy"] = re.sub(
+                        r"effort=\d+", "effort=*", provenance["budgetPolicy"])
                 existing = self.conn.execute(
                     "SELECT provenance_json FROM replay_cohorts WHERE kind=? AND cohort_id=?",
                     (kind, cohort_id),
@@ -2110,6 +2137,51 @@ class C2State:
                     (epoch_id, epoch_id, spec_vals["matchup_min_games"]))
             self.conn.commit()
         return {"ok": True, "breed_params": merged, "spec": cfg.get("spec")}
+
+    def set_epoch_effort(self, epoch_id: int, effort: int) -> dict:
+        """Change a running epoch's search effort from its next generation on.
+
+        Games of one generation are compared with each other, so queued and
+        running generations keep the effort (or clock limit) they started with.
+        """
+        if type(effort) is not int or effort < EFFORT_FLOOR:
+            raise C2Error(f"effort must be an integer of at least {EFFORT_FLOOR}")
+
+        try:
+            effort, _ = validate_effort(effort, None)
+        except ValueError as exc:
+            raise C2Error(str(exc)) from exc
+
+        with self._lock:
+            row = self.conn.execute(
+                "SELECT status, current_generation, config_json FROM epochs WHERE epoch_id=?",
+                (epoch_id,)).fetchone()
+            if row is None:
+                raise C2Error(f"no epoch {epoch_id}", 404)
+
+            status, current_generation, config_json = row
+            if status != "running":
+                raise C2Error(f"epoch {epoch_id} is {status}, not running", 409)
+
+            queued_generation = self.conn.execute(
+                "SELECT MAX(generation) FROM work_units WHERE epoch_id=?", (epoch_id,),
+            ).fetchone()[0]
+            first = 1 + max(current_generation,
+                            -1 if queued_generation is None else queued_generation)
+
+            cfg = json.loads(config_json)
+            # A change that has not started yet is replaced; history stays.
+            schedule = {gen: value for gen, value in (cfg.get("effort_schedule") or {}).items()
+                        if int(gen) < first}
+            schedule[str(first)] = effort
+            cfg["effort_schedule"] = schedule
+
+            self.conn.execute("UPDATE epochs SET config_json=? WHERE epoch_id=?",
+                              (json.dumps(cfg), epoch_id))
+            self.conn.commit()
+
+        return {"ok": True, "effort": effort, "from_generation": first,
+                "effort_schedule": schedule}
 
     def set_epoch_paused(self, epoch_id: int, paused: bool) -> dict:
         """Hold back, or hand out again, a running epoch's games. Games already
