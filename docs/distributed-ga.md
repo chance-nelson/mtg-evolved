@@ -178,7 +178,12 @@ Also settle any in-flight results and user-match leases: pausing an epoch does
 not pause user matches. Confirm the queue has no assigned work before
 restarting C2 with the new pin, then start only the tested image and resume.
 The pin applies to the entire C2, and enabling it earlier rejects old workers'
-results as well as their leases. Existing fixed-effort replay cohorts, including
+results as well as their leases. Pool workers record the engine revision per
+run before starting the engine; recovered results retain that revision. Runs
+created by older clients have unknown provenance, so a pinned C2 rejects their
+recovered results and their games must be retried after their leases expire.
+Drain old workers before the switch even when using the updated client.
+Existing fixed-effort replay cohorts, including
 pending user matches, require the same build provenance and cannot be migrated
 this way; finish or segregate them and use a separate cohort for a new build.
 

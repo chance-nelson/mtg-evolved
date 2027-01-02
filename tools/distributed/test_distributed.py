@@ -1607,6 +1607,77 @@ while True:
         runner._recover()
         self.assertEqual(runner.results, [])  # everything is marked as delivered
 
+    def test_pool_recovery_preserves_original_engine_across_upgrade(self):
+        old_commit, new_commit = "1" * 40, "2" * 40
+        with patch.dict("os.environ", {"ENGINE_COMMIT": old_commit}):
+            client, epoch_id, _, _ = self._pool_client(
+                "provenance-client", 12, capacity=4, **self._engine_kw())
+            self.addCleanup(self._post, f"/api/epochs/{epoch_id}/stop")
+            request = client._request
+
+            def refuse_results(path, body=None, timeout=60.0):
+                if path == "/api/results":
+                    raise ClientError("server unavailable", 500)
+                return request(path, body, timeout)
+
+            client._request = refuse_results
+            thread = threading.Thread(target=client.run_forever)
+            thread.start()
+            try:
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    finished = list(client.work_dir.glob("*/out/finished.jsonl"))
+                    if finished and len(finished[0].read_text().splitlines()) >= 4:
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail("worker did not finish games")
+            finally:
+                client._shutdown.set()
+                thread.join(timeout=20)
+            self.assertFalse(thread.is_alive())
+
+        for run_dir in client.work_dir.iterdir():
+            self._release(run_dir)
+
+        with patch.dict("os.environ", {"ENGINE_COMMIT": new_commit}):
+            successor = GameClient(
+                client.c2_url, "successor", token="secret-token", verbose=False,
+                work_dir=client.work_dir, poll_interval=0.05, capacity=4,
+                **self._engine_kw())
+            runner = PoolRunner(successor)
+            runner._recover()
+            self.assertGreaterEqual(len(runner.results), 4)
+            self.assertEqual(
+                {result["metadata"]["engine_commit"] for result, _ in runner.results},
+                {old_commit})
+            original_results = [result for result, _ in runner.results]
+
+            handler = self.httpd.RequestHandlerClass
+            with patch.object(handler, "required_engine_commit", new_commit):
+                self.assertEqual(successor._post_results(original_results, None), 0)
+            self.assertEqual(self.httpd.c2_state.conn.execute(
+                "SELECT COUNT(*) FROM work_units WHERE epoch_id=? AND state='done'",
+                (epoch_id,)).fetchone()[0], 0)
+            for lock in runner.locks:
+                lock.close()
+
+            for run_dir in client.work_dir.iterdir():
+                (run_dir / "engine_commit").unlink()
+            runner = PoolRunner(successor)
+            runner._recover()
+            self.assertEqual(
+                {result["metadata"]["engine_commit"] for result, _ in runner.results},
+                {None})
+            with patch.object(handler, "required_engine_commit", new_commit):
+                self.assertEqual(successor._post_results(
+                    [result for result, _ in runner.results], None), 0)
+            for lock in runner.locks:
+                lock.close()
+            with patch.object(handler, "required_engine_commit", old_commit):
+                self.assertEqual(successor._post_results(original_results, None),
+                                 len(original_results))
+
     @staticmethod
     def _release(run_dir):
         """Forget a lock held by an object of this very process."""
