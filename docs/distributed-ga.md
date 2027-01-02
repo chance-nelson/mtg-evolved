@@ -170,7 +170,8 @@ Before using it:
 
 Effort games, and holdout games of an effort generation, start with a one-hour
 wall-clock limit: a game cut off by the clock only replays the same moves, so
-the worker reports it without a local retry.
+the worker reports it without a local retry, and the C2 fails it after a second
+cut.
 
 The enqueue schema persists these fields on each game. They survive
 lease expiry, retries and server restarts. A capable real worker sends

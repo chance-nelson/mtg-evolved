@@ -226,6 +226,18 @@ class TestReplay(CoreFixture):
         self.assertEqual(saved, ("done", unit["seed"], 0))
         self.assertEqual(self.state.conn.execute("SELECT COUNT(*) FROM games").fetchone()[0], 1)
 
+    def test_an_effort_game_cut_off_by_the_clock_twice_fails(self):
+        unit = self.unit()
+
+        def cut():
+            self.state.fail_leases("replay-worker", [(unit["game_id"], "timeout(3600s;turn=9)")])
+            return self.state.conn.execute(
+                "SELECT state FROM work_units WHERE game_id=?", (unit["game_id"],)).fetchone()[0]
+
+        self.assertEqual(cut(), "pending")
+        self.assertEqual(self.unit()["game_id"], unit["game_id"])
+        self.assertEqual(cut(), "failed")
+
     def test_exhausted_replay_leases_do_not_enter_legacy_retry_recovery(self):
         unit = self.unit()
         self.state.conn.execute(

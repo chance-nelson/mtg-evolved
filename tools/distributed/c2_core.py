@@ -322,6 +322,8 @@ MAX_GAME_RETRIES = 3
 MAX_RETRY_TIMEOUT_SEC = 3600
 # Lowest effort a running epoch may be moved to: the clock-limited bot's own search counts.
 EFFORT_FLOOR = 16
+# How the engine and client word a game cut off by wall-clock time.
+CLOCK_CUT_RE = re.compile(r"timeout\(\d+s|wall-clock timeout|interrupted: watchdog")
 
 
 def scheduled_effort(config: dict, generation: int) -> int | None:
@@ -1677,7 +1679,7 @@ class C2State:
             for game_id, error in failures:
                 for table in ("work_units", "match_games"):
                     unit = self.conn.execute(
-                        f"""SELECT attempts, key_id FROM {table}
+                        f"""SELECT attempts, key_id, effort FROM {table}
                             WHERE game_id=? AND client_id=? AND state='assigned'""",
                         (game_id, client_id),
                     ).fetchone()
@@ -1685,12 +1687,19 @@ class C2State:
                     if unit is None:
                         continue
 
-                    attempts, key_id = unit
+                    attempts, key_id, effort = unit
                     state = "failed" if attempts >= self.MAX_ATTEMPTS else "pending"
+
+                    # An effort game cut off by the clock replays the same moves, so
+                    # it gets one more try, in case a faster host takes it.
+                    if effort is not None and CLOCK_CUT_RE.search(error):
+                        attempts = max(attempts, self.MAX_ATTEMPTS - 1)
+
                     self.conn.execute(
                         f"""UPDATE {table} SET state=?, error=?, client_id=NULL,
-                           lease_until=NULL, assigned_at=NULL WHERE game_id=?""",
-                        (state, f"engine error: {error[:500]}", game_id),
+                           attempts=?, lease_until=NULL, assigned_at=NULL
+                           WHERE game_id=?""",
+                        (state, f"engine error: {error[:500]}", attempts, game_id),
                     )
                     recorded += 1
 
