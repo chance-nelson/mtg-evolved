@@ -49,6 +49,7 @@ cp .env.example .env        # then edit: token + the five host paths
 | `C2_PORT` | host port for the C2 (default 8080) |
 | `C2_LEASE_SEC` | work lease length — **must exceed the worst-case batch wall time** (Gradle startup + longest game). Rule of thumb: `timeout_sec + 300`. The client syncs its keepalive to whatever the server grants. |
 | `C2_MAX_ATTEMPTS` | lease-expiry retries before a unit fails (default 3) |
+| `C2_REQUIRED_ENGINE_COMMIT` | optional 12–64 digit hexadecimal engine revision; reject work requests and results without a matching worker stamp |
 | `CLIENT_CONCURRENCY` | game slots per worker (default 8) |
 | `CLIENT_POLL_SEC` | minimum time between polls; also the step of the empty-queue backoff (default 5) |
 | `CLIENT_MODE` | `pool` tops up free slots while other games run, `batch` waits for whole batches, `auto` (default) picks `pool` when the engine has feed mode |

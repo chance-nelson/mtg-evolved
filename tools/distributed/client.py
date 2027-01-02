@@ -564,6 +564,7 @@ class GameClient:
         keeper = threading.Thread(target=self._keepalive_loop, daemon=True)
         keeper.start()
 
+        engine_commit = self._engine_commit()
         started = time.time()
         try:
             if self.dry_run:
@@ -578,7 +579,8 @@ class GameClient:
         wall_ms = int((time.time() - started) * 1000)
 
         submitted = self._submit(games, rows, wall_ms,
-                                 games_dir=batch_dir / "out" / "games")
+                                 games_dir=batch_dir / "out" / "games",
+                                 engine_commit=engine_commit)
         self.log(f"submitted {submitted}/{len(games)} results "
                  f"({wall_ms / 1000:.1f}s wall)")
         return submitted
@@ -745,9 +747,9 @@ class GameClient:
         return rows
 
     def _submit(self, games: list[dict], rows: list[str], wall_ms: int,
-                games_dir: Path | None = None) -> int:
+                games_dir: Path | None = None, *, engine_commit: str | None) -> int:
         """Map result rows back to game ids and submit."""
-        results = [self._result(game_id, row, wall_ms)
+        results = [self._result(game_id, row, wall_ms, engine_commit=engine_commit)
                    for game_id, row in self._match_rows(games, rows).items()]
         return self._post_results(results, games_dir)
 
@@ -769,13 +771,14 @@ class GameClient:
                 matched.setdefault(game_id, row)
         return matched
 
-    def _result(self, game_id: str, row: str, wall_ms: int) -> dict:
+    def _result(self, game_id: str, row: str, wall_ms: int, *,
+                engine_commit: str | None) -> dict:
         return {
             "game_id": game_id,
             "row": row,
             "metadata": {
                 "wall_ms": wall_ms,
-                "engine_commit": self._engine_commit(),
+                "engine_commit": engine_commit,
                 "client": self.client_id,
                 "hostname": socket.gethostname(),
             },
@@ -872,6 +875,7 @@ class PoolRunner:
                                    min_poll_sec=client.poll_interval,
                                    max_backlog=client.max_backlog)
         self.session: EngineSession | DryRunSession | None = None
+        self.session_commit: str | None = None
         self.session_started = 0.0
         self.session_games = 0
         self.failed_starts = 0
@@ -996,7 +1000,8 @@ class PoolRunner:
                 if not self.results:
                     self.oldest_result = now
                 self.results.append((
-                    self.c._result(game_id, item["row"], int((now - fed_at) * 1000)),
+                    self.c._result(game_id, item["row"], int((now - fed_at) * 1000),
+                                   engine_commit=self.session_commit),
                     self.session.games_dir))
                 if self.session_games == 1:
                     # The slots have been playing since this game started; before
@@ -1082,6 +1087,7 @@ class PoolRunner:
 
     def _start_engine(self) -> None:
         c = self.c
+        self.session_commit = c._engine_commit()
         if c.dry_run:
             self.session = DryRunSession(lambda g: c._dry_run_rows([g])[0], c.dry_run_game_sec)
         else:
@@ -1089,6 +1095,7 @@ class PoolRunner:
             # Held by us, not the session: results may be undelivered long after their
             # engine is gone, and no other worker on this volume should adopt them.
             self.locks.append(lock_run_dir(run_dir))
+            (run_dir / "engine_commit").write_text(self.session_commit or "", encoding="utf-8")
             self.session = EngineSession(
                 run_dir, threads=c.capacity, command=c._engine_cmd,
                 cwd=c.engine_dir, env=c._engine_env())
@@ -1259,6 +1266,11 @@ class PoolRunner:
             if lock is None:
                 continue  # a live worker's
             self.locks.append(lock)
+            try:
+                engine_commit = (finished.parents[1] / "engine_commit").read_text(
+                    encoding="utf-8").strip() or None
+            except (OSError, UnicodeError):
+                engine_commit = None
             done = finished.with_name("delivered.txt")
             delivered = set(done.read_text().split()) if done.exists() else set()
             for line in finished.read_text(encoding="utf-8", errors="replace").splitlines():
@@ -1269,7 +1281,8 @@ class PoolRunner:
                     continue  # torn by a crash
                 if row and game_id not in delivered:
                     self.results.append((
-                        self.c._result(game_id, row, int(self._game_sec(row) * 1000)),
+                        self.c._result(game_id, row, int(self._game_sec(row) * 1000),
+                                       engine_commit=engine_commit),
                         finished.parent / "games"))
         if self.results:
             self.oldest_result = time.monotonic()

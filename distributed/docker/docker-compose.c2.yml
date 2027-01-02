@@ -26,6 +26,7 @@ services:
       C2_TICK_SEC: ${C2_TICK_SEC:-15}
       C2_LEASE_SEC: ${C2_LEASE_SEC:-900}
       C2_MAX_ATTEMPTS: ${C2_MAX_ATTEMPTS:-3}
+      C2_REQUIRED_ENGINE_COMMIT: ${C2_REQUIRED_ENGINE_COMMIT:-}
       # Container-internal input paths (fixed by the volume layout below).
       C2_VECTORS: /vectors
       C2_ENGINE: /engine

@@ -160,6 +160,46 @@ Independent builds of the same source can have different fingerprints;
 incompatible results are rejected, not combined into fitness data. Engine
 REPLAY-RUNTIME-v1 supports distributing the exact tested classpath.
 
+For an isolated rollout, use a separate C2 and database containing only work
+for the new build. Set `C2_REQUIRED_ENGINE_COMMIT` (or
+`--required-engine-commit`) to its 12–64 digit hexadecimal revision. Work
+requests and results with a missing or different `engine_commit` are rejected;
+unset leaves existing behavior unchanged. This check uses the worker's
+reported revision, not an image attestation: run only the same pinned image
+digest or tested runtime bundle, and keep the old fleet on its own C2.
+Enabling the guard does not change or reclassify work already in the database
+or cancel existing leases.
+
+For a legacy epoch already in progress, pinning a new revision does not make
+its earlier results use that revision. If mixing historical results is
+acceptable, pause affected epochs, prevent new user-match submissions, quiesce
+the old workers, and drain or release their leases before enabling the guard.
+Also settle any in-flight results and user-match leases: pausing an epoch does
+not pause user matches. Notify donor operators before switching: incompatible
+workers will keep polling without receiving work. Slow or watchdog-retried
+games can make a natural drain lengthy. Gracefully stopping a worker releases
+unfinished leases without counting an attempt; if release fails, wait for
+expiry and check for exhausted attempts or retryable failures. Confirm no
+epoch or user-match work remains assigned before restarting C2 with the new
+pin, then start only the tested image and resume.
+The pin applies to the entire C2, and enabling it earlier rejects old workers'
+results as well as their leases. Pool workers record the engine revision per
+run before starting the engine; recovered results retain that revision. Runs
+created by older clients have unknown provenance, so a pinned C2 rejects their
+recovered results and their games must be retried after their leases expire.
+Drain old workers before the switch even when using the updated client.
+Existing fixed-effort replay cohorts, including
+pending user matches, require the same build provenance and cannot be migrated
+this way; finish or segregate them and use a separate cohort for a new build.
+
+Before creating a new epoch, update and verify the C2's own engine checkout
+as well as the worker image. The C2 records that checkout's Git revision when
+it creates the run; if a known revision differs from a fixed-effort epoch
+result's reported engine revision, the result is rejected. Updating the
+checkout does not change the recorded revision of an existing epoch. A
+snapshot without Git history may have no recorded revision, so do not treat
+this check as build attestation.
+
 Explicit effort in the pinned engine uses strict numeric evaluation and
 seeded flip physics. Replay requires the same compiled engine, runtime
 build, card registry and complete specification, not only the seed.
