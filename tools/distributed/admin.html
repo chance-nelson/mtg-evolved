@@ -577,6 +577,9 @@ function deckProgressHtml(progress) {
 
   const done = decks.reduce((sum, d) => sum + d.done, 0);
   const queued = decks.reduce((sum, d) => sum + d.queued, 0);
+  const matchupTotal = decks.reduce((sum, d) => sum + (d.matchups || 0), 0);
+  const matchupSettled = decks.reduce((sum, d) => sum + (d.settled || 0), 0);
+  const matchupAttention = decks.reduce((sum, d) => sum + (d.attention || 0), 0);
   const estimated = decks.every((d) => d.estimated_games != null)
     ? decks.reduce((sum, d) => sum + d.estimated_games, 0) : null;
   const projection = progress.racing && progress.sample_matchups > 0;
@@ -589,7 +592,10 @@ function deckProgressHtml(progress) {
       : "An estimate will appear after a matchup settles; bars currently show queued games only.")
     : "Bars show queued games only; later evaluation stages may add more.";
 
-  return `<div><b>${summary}</b> <span class="muted">· generation ${progress.generation} evaluation</span></div>
+  const matchupSummary = matchupTotal
+    ? ` · ${matchupSettled.toLocaleString()}/${matchupTotal.toLocaleString()} matchups settled (${Math.round(100 * matchupSettled / matchupTotal)}%)${matchupAttention ? ` · ${matchupAttention.toLocaleString()} need attention` : ""}`
+    : "";
+  return `<div><b>${summary}</b> <span class="muted">· generation ${progress.generation} evaluation${matchupSummary}</span></div>
     <div class="muted" style="font-size:11px;margin:4px 0 8px">${explanation}
       Archive contests and Hall-of-Fame maintenance are not included.
       <span class="win">■ done</span> · <span style="color:var(--accent)">■ in flight</span> ·

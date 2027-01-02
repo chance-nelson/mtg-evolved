@@ -3345,6 +3345,10 @@ assert.match(result, /~30%/);
 assert.match(result, /1 in flight · 2 queued · 0 failed/);
 assert.match(result, /aria-label="deck&lt;1/);
 assert.match(result, /width:30\.00%/);
+context.progress.decks.push({...deck, cand_id: 5, name: "deck2", matchups: 5, settled: 3, attention: 1});
+result = vm.runInContext("deckProgressHtml(progress)", context);
+assert.match(result, /4\/7 matchups settled \(57%\) · 1 need attention/);
+context.progress.decks.pop();
 vm.runInContext(`deckProgressInspect({dataset: {detail: "focused deck"}})`, context);
 assert.equal(detail.textContent, "focused deck");
 vm.runInContext("deckProgressInspect(null)", context);
@@ -3358,8 +3362,10 @@ assert.match(result, /estimate will appear after a matchup settles/);
 assert.match(result, /1 need attention/);
 assert.match(result, />50%/);
 deck.done = 0; deck.assigned = 0; deck.pending = 0; deck.queued = 0;
+deck.matchups = 0; deck.settled = 0; context.progress.racing = false;
 result = vm.runInContext("deckProgressHtml(progress)", context);
 assert.match(result, /deck-progress-percent">—/);
+assert.doesNotMatch(result, /matchups settled/);
 """
         result = subprocess.run(
             ["node", "-e", script], input=html, text=True, capture_output=True,
