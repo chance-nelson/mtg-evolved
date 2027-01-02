@@ -2296,6 +2296,7 @@ async function openEpoch(id, keepDrawer) {
                  <button onclick="setEpochPaused(${d.epoch_id}, ${!d.paused})" title="${d.paused
                    ? "hand out this epoch's games again"
                    : "stop handing out this epoch's games; games already leased still finish"}">${d.paused ? "Resume" : "Pause"}</button>
+                 <button onclick="setEpochEffort(${d.epoch_id})" title="search effort for the next generation on, instead of a clock limit">Set effort</button>
                  <button class="danger" onclick="stopEpoch(${d.epoch_id})" title="stop this epoch (final — it cannot be resumed)">Stop</button>`
               : `<button class="danger" onclick="deleteEpoch(${d.epoch_id}, ${esc(JSON.stringify(d.name || ""))})" title="delete this epoch and all of its data">Delete</button>`}
           </span>
@@ -2305,6 +2306,9 @@ async function openEpoch(id, keepDrawer) {
           <span class="k">engine commit</span><span class="muted">${esc(ri.engine_commit || "?")}</span>
           <span class="k">wall time</span><span>${ri.wall_sec != null ? (ri.wall_sec / 60).toFixed(1) + " min · " : ""}${esc((ri.started_at || "").replace("T", " ").slice(0, 19))} → ${esc((ri.finished_at || "").replace("T", " ").slice(0, 19))}</span>
           <span class="k">breed strategy</span><span>${esc(d.config.breed_strategy || "elites-plus-crossover")}</span>
+          <span class="k">effort by generation</span><span>${d.config.effort_schedule
+            ? esc(Object.entries(d.config.effort_schedule).map(([gen, effort]) => `gen ${gen}+: ${effort}`).join(" · "))
+            : esc(d.config.effort ?? "clock-limited")}</span>
           <span class="k">breed params</span><span>${esc(JSON.stringify(d.config.breed_params || {}))}</span>
           <span class="k">population</span><span>${d.config.population} · ${d.config.spec
             ? (d.config.spec.matchup_racing ? `${d.config.spec.matchup_max_games ?? 100} games/matchup cap` : "legacy spec budgets")
@@ -2518,6 +2522,17 @@ async function applyBreedParams(id) {
     EPOCH_CACHE_JSON = "";
     await openEpoch(id, true);
   } catch (e) { alert("apply failed: " + e.message); }
+}
+
+async function setEpochEffort(id) {
+  const answer = prompt(`Search effort for epoch #${id}, from its next generation on (16 or more):`, "16");
+  if (answer === null) return;
+  try {
+    const out = await keysFetch(`/admin/api/epochs/${id}/effort`, { effort: Number(answer) });
+    alert(`Effort ${out.effort} applies from generation ${out.from_generation}.`);
+    EPOCH_CACHE_JSON = "";
+    await openEpoch(id, true);
+  } catch (e) { alert("set effort failed: " + e.message); }
 }
 
 // Epoch lifecycle from the panel: stop is final, delete is permanent.

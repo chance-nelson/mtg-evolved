@@ -8,7 +8,7 @@ from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from c2_core import C2Error
+from c2_core import C2Error, scheduled_effort
 from c2_server import build_server
 from client import GameClient, PoolRunner, attach_streams, game_spec
 from replay_contract import VERSION, canonical_hash
@@ -52,6 +52,68 @@ class TestReplay(CoreFixture):
         self.state.release_expired_leases(now=time.time() + 1000)
         again = self.state.assign_work("replay-worker", 1, replay_version=VERSION)[0]
         self.assertEqual(game_spec(again), before)
+
+    def test_effort_switch_starts_at_the_next_generation(self):
+        epoch_id = self.state.create_epoch(self.small_config())["epoch_id"]
+        copy_unit = (
+            "INSERT INTO work_units(game_id, epoch_id, generation, candidate, opp_name, seed,"
+            " deck_a_json, deck_b_json, agent, max_turns, timeout_sec, stage, created_at)"
+            " SELECT ?, epoch_id, ?, candidate, opp_name, seed, deck_a_json, deck_b_json,"
+            " agent, max_turns, timeout_sec, stage, created_at FROM work_units LIMIT 1")
+
+        def stamped(game_id, generation):
+            self.state.conn.execute(copy_unit, (game_id, generation))
+            return self.state.conn.execute(
+                "SELECT effort FROM work_units WHERE game_id=?", (game_id,)).fetchone()[0]
+
+        for bad in (None, 15, 1025, True, "32"):
+            with self.assertRaises(C2Error):
+                self.state.set_epoch_effort(epoch_id, bad)
+
+        self.assertEqual(self.state.set_epoch_effort(epoch_id, 16)["from_generation"], 1)
+        self.assertIsNone(stamped("current", 0))
+        self.assertEqual(stamped("next", 1), 16)
+
+        # Generation 1 is queued, so a later change waits for generation 2.
+        changed = self.state.set_epoch_effort(epoch_id, 32)
+        self.assertEqual(changed["effort_schedule"], {"1": 16, "2": 32})
+        self.assertEqual(stamped("same-generation", 1), 16)
+        self.assertEqual(stamped("later", 5), 32)
+
+    def test_effort_value_may_differ_between_generations_but_build_may_not_within_one(self):
+        first = self.unit()
+        self.state.conn.execute(
+            "UPDATE work_units SET generation=1, effort=32 WHERE state='pending'")
+        self.state.conn.execute(
+            "UPDATE epochs SET current_generation=0 WHERE epoch_id=?", (first["epoch_id"],))
+
+        def submit(unit, fingerprint):
+            row, metadata = self.proof(unit)
+            metadata["replaySpec"].update(
+                budgetPolicy=f"seed-effort-v1(effort={unit['effort']}, base=x)",
+                engineFingerprint=fingerprint * 64)
+            metadata["replaySpecHash"] = canonical_hash(metadata["replaySpec"])
+            with patch.object(self.state, "_ingest_game"), \
+                    patch.object(self.state, "check_generations"):
+                return self.state.submit_result(unit["game_id"], "replay-worker", row, metadata)
+
+        self.assertTrue(submit(first, "b")["accepted"])
+        second = self.state.assign_work("replay-worker", 1, replay_version=VERSION)[0]
+        self.assertEqual(second["effort"], 32)
+        self.assertTrue(submit(second, "f")["accepted"])
+        third = self.state.assign_work("replay-worker", 1, replay_version=VERSION)[0]
+        with self.assertRaisesRegex(C2Error, "provenance differs"):
+            submit(third, "b")
+
+    def test_effort_games_start_with_the_longest_limit_and_holdouts_follow_the_schedule(self):
+        self.assertEqual(self.unit()["timeout_sec"], 3600)
+        self.assertEqual(scheduled_effort({"effort_schedule": {"2": 16, "10": 32}}, 1), None)
+        self.assertEqual(scheduled_effort({"effort_schedule": {"2": 16, "10": 32}}, 9), 16)
+        self.assertEqual(scheduled_effort({"effort_schedule": {"2": 16, "10": 32}}, 10), 32)
+
+    def test_a_schedule_cannot_be_supplied_when_an_epoch_is_created(self):
+        with self.assertRaisesRegex(C2Error, "set at runtime"):
+            self.state.create_epoch(self.small_config(effort_schedule={"0": 2}))
 
     def test_explicit_failed_recovery_preserves_replay_inputs(self):
         unit = self.unit()
@@ -164,6 +226,18 @@ class TestReplay(CoreFixture):
         self.assertEqual(saved, ("done", unit["seed"], 0))
         self.assertEqual(self.state.conn.execute("SELECT COUNT(*) FROM games").fetchone()[0], 1)
 
+    def test_an_effort_game_cut_off_by_the_clock_twice_fails(self):
+        unit = self.unit()
+
+        def cut():
+            self.state.fail_leases("replay-worker", [(unit["game_id"], "timeout(3600s;turn=9)")])
+            return self.state.conn.execute(
+                "SELECT state FROM work_units WHERE game_id=?", (unit["game_id"],)).fetchone()[0]
+
+        self.assertEqual(cut(), "pending")
+        self.assertEqual(self.unit()["game_id"], unit["game_id"])
+        self.assertEqual(cut(), "failed")
+
     def test_exhausted_replay_leases_do_not_enter_legacy_retry_recovery(self):
         unit = self.unit()
         self.state.conn.execute(
@@ -231,7 +305,7 @@ class TestReplay(CoreFixture):
 
     def test_soft_interruption_retries_the_exact_spec_once_without_counting_a_game(self):
         unit = self.unit()
-        error = "GameAttemptInterrupted: wall-clock timeout: retry the same seed and effort"
+        error = "GameAttemptInterrupted: engine exception: boom: retry the same seed and effort"
         runner = self.runner([unit], error)
         with patch.object(runner.c, "_report_errors") as report:
             runner._collect()
@@ -256,11 +330,11 @@ class TestReplay(CoreFixture):
         session = runner.session
         with patch.object(runner.c, "_report_errors") as report:
             runner._collect()
-            report.assert_not_called()
+            report.assert_called_once()
         self.assertTrue(session.closed)
         self.assertIsNone(runner.session)
-        self.assertEqual({u["game_id"] for u in runner.queue}, {first["game_id"], second["game_id"]})
-        self.assertEqual(len(runner.queue), 2)
+        # The game the clock cut off is reported; the rest go back unchanged.
+        self.assertEqual([u["game_id"] for u in runner.queue], [second["game_id"]])
         self.assertEqual(runner.results, [])
         self.assertEqual(runner.session_games, 0)
 

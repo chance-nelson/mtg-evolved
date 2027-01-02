@@ -137,8 +137,41 @@ For a **new** epoch or on-demand match, include `effort` (integer 1..1024)
 and `effort_version: "seed-effort-v1"` in its JSON configuration. An
 explicit effort without a version resolves to that version. Null/absent
 effort remains legacy; invalid settings fail rather than falling back to
-timed AI. Do not switch an existing epoch between modes or combine their
-fitness/performance baselines.
+timed AI.
+
+### Moving a running epoch to effort play
+
+`POST /admin/api/epochs/{id}/effort` with `{"effort": N}` (admin; also **Set
+effort** on the epoch page) sets the search effort from the **next**
+generation on, for both clock-limited and effort epochs. `N` is at least 16,
+the profile's own search counts, and at most 1024. Queued and running
+generations keep what they started with, so games of one generation are
+played the same way; `from_generation` in the reply says when the change
+starts. Calling again before then replaces the pending value. The setting is
+stored as `effort_schedule` in the epoch configuration, and a running epoch
+cannot be returned to clock-limited play.
+
+Before using it:
+
+- Upgrade every worker to one image first. Older workers receive no effort
+  games, and the first accepted result of each generation pins the build for
+  that generation. Do not change images while a generation is being played.
+- Before the first effort generation, set `C2_REQUIRED_ENGINE_COMMIT` to that
+  image's engine revision, so a worker on another build cannot be first and pin
+  the generation. The pin is C2-wide; read the guard's notes below.
+- The C2 still rejects results whose engine revision differs from the one
+  recorded for the run, when it recorded one (`engine_commit` on the epoch
+  page). Such an epoch cannot take effort games from a different revision.
+- Fitness history from earlier clock-limited generations stays pooled with
+  the effort games. Effort 16 searches at least as much per decision, but that
+  is not a measured strength equivalence.
+- Do not start an older C2 against a database that has an `effort_schedule`;
+  remove the key from the epoch configuration first.
+
+Effort games, and holdout games of an effort generation, start with a one-hour
+wall-clock limit: a game cut off by the clock only replays the same moves, so
+the worker reports it without a local retry, and the C2 fails it after a second
+cut.
 
 The enqueue schema persists these fields on each game. They survive
 lease expiry, retries and server restarts. A capable real worker sends
@@ -149,8 +182,7 @@ from CPU speed or resampling a retry's seed.
 
 This requires **both** the replay-capable engine revision and this
 C2/client integration. Upgrade compatible C2 and workers before creating
-replay work; old work remains legacy. Start a separate epoch/match with
-explicit settings. Effort 16 preserves the profile's declared quotas,
+replay work; old work remains legacy. Effort 16 preserves the profile's declared quotas,
 not a proven equivalence to historical timed strength. See engine
 `docs/ai/match-series.md` for per-decision/search accounting, complete
 replay inputs and canonical hash definitions.
@@ -208,12 +240,14 @@ Replay results carry the complete canonical spec, its hash, full action
 hash and final-state hash. The client extracts proof from the engine's
 `meta`/`end` records even when the full stream exceeds the 5 MB upload cap.
 C2 checks persisted seed, decks/seats, agent, effort/version and limits;
-pins build/card/profile/evaluation provenance for the cohort; and checks
+pins build/card/profile/evaluation provenance for the cohort (for epochs,
+per generation and ignoring the effort number); and checks
 known epoch source revisions. Invalid proofs, infrastructure failures
 and exception rows do not become fitness evidence.
 
 Wall-time timeouts and watchdogs are **interrupted attempts**, not draws.
-Pool mode retries the exact immutable spec once locally; after another
+Pool mode retries an engine error on the exact immutable spec once locally; a
+wall-clock cut is reported at once. After another
 failure, lease recovery handles it. A dying watchdog JVM is closed before
 more work is fed to it. Interrupted attempts do not increment completed
 games or submit a partial outcome. Deterministic turn/action/stuck-limit

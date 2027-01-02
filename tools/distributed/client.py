@@ -1011,8 +1011,12 @@ class PoolRunner:
                 error = item.get("error", "unknown engine error")
                 self.c.log(f"game {game_id} failed: {error}")
                 if deterministic and "retry the same seed and effort" in error:
+                    # A game cut off by the clock would only replay the same moves
+                    # on the same host, so only engine errors are retried here.
+                    clock_cut = ("wall-clock timeout" in error
+                                 or error.startswith("interrupted: watchdog"))
                     watchdog_interrupted |= error.startswith("interrupted: watchdog")
-                    if game_id not in self.replayed:
+                    if game_id not in self.replayed and not clock_cut:
                         self.queue.appendleft(spec)
                         self.replayed.add(game_id)
                         self.c.log(f"retrying {game_id} with its unchanged seed and effort")
