@@ -2882,6 +2882,10 @@ class TestNewPipeline(CoreFixture):
         self.assertEqual(gen0["funnel_phase"], "done")
         self.assertEqual(gen0["stages"]["1"]["done"], 4)
         self.assertEqual(gen0["stages"]["2"]["done"], 12)
+        progress = detail["deck_progress"]
+        self.assertFalse(progress["racing"])
+        self.assertEqual(sum(d["done"] for d in progress["decks"]), 16)
+        self.assertTrue(all(d["estimated_games"] is None for d in progress["decks"]))
         # The MESB archive + the pipeline config ride along.
         self.assertGreaterEqual(detail["archive"]["size"], 1)
         # The candidate record rides along so the grid shows fitness + win rate.
@@ -3313,6 +3317,41 @@ class TestLeaderboard(CoreFixture):
 
 @unittest.skipUnless(shutil.which("node"), "Node.js is required for panel rendering tests")
 class TestOverviewCharts(unittest.TestCase):
+    def test_generation_deck_progress_rendering(self):
+        html = (Path(__file__).parent / "admin.html").read_text()
+        script = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const html = fs.readFileSync(0, "utf8");
+const source = html.slice(html.indexOf("function deckProgressHtml("), html.indexOf("let _archData"));
+const context = vm.createContext({esc: x => String(x).replaceAll("<", "&lt;")});
+vm.runInContext(source, context);
+const deck = {cand_id: 4, name: "deck<1", done: 3, assigned: 1, pending: 2,
+              failed: 0, queued: 6, estimated_games: 10, matchups: 2, settled: 1, attention: 0};
+context.progress = {generation: 0, racing: true, sample_matchups: 3,
+                    average_games: 5, decks: [deck]};
+let result = vm.runInContext("deckProgressHtml(progress)", context);
+assert.match(result, /3 \/ ~10 estimated games/);
+assert.match(result, /1\/2 matchups settled/);
+assert.match(result, /deck&lt;1/);
+assert.match(result, /openCandidate\(4\)/);
+assert.match(result, /aria-valuenow="3"/);
+assert.match(result, /width:30\.00%/);
+context.progress.sample_matchups = 0;
+deck.estimated_games = null;
+deck.attention = 1;
+result = vm.runInContext("deckProgressHtml(progress)", context);
+assert.match(result, /3 \/ 6 queued games/);
+assert.match(result, /estimate will appear after a matchup settles/);
+assert.match(result, /1 need attention/);
+"""
+        result = subprocess.run(
+            ["node", "-e", script], input=html, text=True, capture_output=True,
+            timeout=15, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_average_lines_preserve_samples_and_tooltips(self):
         html = (Path(__file__).parent / "admin.html").read_text()
         script = r"""
@@ -3532,7 +3571,7 @@ const context = vm.createContext({
                            .replace(/>/g, "&gt;").replace(/"/g, "&quot;"),
   relSec: String, fmtMs: String, renderSidebar: () => {}, syncHash: () => {},
   breedControlsHtml: () => "", trajectorySvg: () => "", championChipsHtml: () => "",
-  topDecksHtml: () => "", patchUsageCard: () => {}, detailsKey: () => "",
+  deckProgressHtml: () => "", topDecksHtml: () => "", patchUsageCard: () => {}, detailsKey: () => "",
   epochState: e => e.status,
   fileListHtml: () => "", inFlightHtml: () => "", failedHtml: () => "", IS_ADMIN: false,
   document: {querySelectorAll: () => []}, window: {scrollY: 0, scrollTo: () => {}},

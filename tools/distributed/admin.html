@@ -87,6 +87,21 @@
   .bar { background: var(--gray); border-radius: 4px; height: 8px; width: 130px;
          display: inline-block; vertical-align: middle; overflow: hidden; }
   .bar > div { height: 100%; background: var(--accent); }
+  .deck-progress-list { max-height: 480px; overflow-y: auto; }
+  .deck-progress-row { display: grid; grid-template-columns: minmax(100px, 170px) minmax(100px, 1fr) minmax(200px, auto);
+                       gap: 8px; align-items: center; padding: 6px 0; border-bottom: 1px solid #21262d; }
+  .deck-progress-track { display: flex; height: 12px; background: #21262d; border-radius: 4px; overflow: hidden; }
+  .deck-progress-track span { display: block; height: 100%; }
+  .deck-progress-done { background: var(--green); }
+  .deck-progress-assigned { background: var(--accent); }
+  .deck-progress-pending { background: #586574; }
+  .deck-progress-failed { background: var(--red); }
+  .deck-progress-meta { font-size: 11px; color: var(--muted); }
+  @media (max-width: 800px) {
+    .deck-progress-row { grid-template-columns: minmax(0, 1fr) auto; }
+    .deck-progress-track { grid-column: 1 / -1; grid-row: 2; }
+    .deck-progress-meta { text-align: right; }
+  }
   .fit { font-weight: bold; }
   .muted { color: var(--muted); }
   .chip { display: inline-block; background: #21262d; border: 1px solid var(--border);
@@ -556,6 +571,47 @@ function funnelCell(x) {
   }).filter(Boolean).join(" · ");
   const cls = x.funnel_phase === "done" ? "complete" : "running";
   return `<span class="badge ${cls}" title="${esc(tip)}">${esc(x.funnel_phase)}</span>`;
+}
+function deckProgressHtml(progress) {
+  const decks = progress?.decks || [];
+  if (!decks.length) return '<div class="muted">No decks recorded yet.</div>';
+
+  const done = decks.reduce((sum, d) => sum + d.done, 0);
+  const queued = decks.reduce((sum, d) => sum + d.queued, 0);
+  const estimated = decks.every((d) => d.estimated_games != null)
+    ? decks.reduce((sum, d) => sum + d.estimated_games, 0) : null;
+  const projection = progress.racing && progress.sample_matchups > 0;
+  const summary = projection && estimated != null
+    ? `${done.toLocaleString()} / ~${estimated.toLocaleString()} estimated games`
+    : `${done.toLocaleString()} / ${queued.toLocaleString()} queued games`;
+  const explanation = progress.racing
+    ? (progress.sample_matchups
+      ? `Projection uses the ${progress.average_games.toFixed(1)}-game average of ${progress.sample_matchups.toLocaleString()} settled matchups; already queued games are a minimum. Estimates can change.`
+      : "An estimate will appear after a matchup settles; bars currently show queued games only.")
+    : "Bars show queued games only; later evaluation stages may add more.";
+
+  return `<div><b>${summary}</b> <span class="muted">· generation ${progress.generation} evaluation</span></div>
+    <div class="muted" style="font-size:11px;margin:4px 0 8px">${explanation}
+      Archive contests and Hall-of-Fame maintenance are not included.
+      <span class="win">■ done</span> · <span style="color:var(--accent)">■ in flight</span> ·
+      <span style="color:#8b949e">■ queued</span> · <span class="loss">■ failed</span></div>
+    <div class="scroll deck-progress-list">${decks.map((d) => {
+      const target = d.estimated_games ?? d.queued;
+      const total = Math.max(target, d.queued, 1);
+      const segments = ["done", "assigned", "pending", "failed"].map((key) =>
+        `<span class="deck-progress-${key}" style="width:${(100 * d[key] / total).toFixed(2)}%"></span>`).join("");
+      const targetText = projection && d.estimated_games != null ? `~${d.estimated_games}` : `${d.queued} queued`;
+      const matchups = d.matchups ? ` · ${d.settled}/${d.matchups} matchups settled` : "";
+      const attention = d.attention ? ` · ${d.attention} need attention` : "";
+      const description = `${d.done} / ${targetText} games${matchups}${attention}`;
+      return `<div class="deck-progress-row">
+        <span class="clickable" onclick="openCandidate(${d.cand_id})">${esc(d.name)}</span>
+        <div class="deck-progress-track" role="progressbar" aria-label="${esc(d.name)} evaluation progress"
+          aria-valuemin="0" aria-valuemax="${total}" aria-valuenow="${d.done}"
+          aria-valuetext="${esc(description)}">${segments}</div>
+        <span class="deck-progress-meta">${esc(description)}</span>
+      </div>`;
+    }).join("")}</div>`;
 }
 let _archData = null;
 let _archZ = 0;        // selected entropy band — module state so an auto-refresh
@@ -2223,6 +2279,10 @@ async function openEpoch(id, keepDrawer) {
         </div>
       </div>
       ${breedControlsHtml(d)}
+      <div class="card">
+        <h3>Generation ${d.current_generation} · deck progress</h3>
+        ${deckProgressHtml(d.deck_progress)}
+      </div>
       <div class="card">
         <h3>Fitness trajectory <span class="muted" style="font-weight:normal">(best · mean per generation)</span></h3>
         ${trajectorySvg(g)}

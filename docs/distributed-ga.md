@@ -240,6 +240,12 @@ What it shows:
   (drag to orbit, scroll to zoom, click a sphere to open the candidate).
   Auto-refresh preserves the selected band, the 3D camera, scroll position,
   open decklist blocks, and any open candidate drawer or full-screen view.
+  The current generation's deck-progress chart shows completed, in-flight,
+  queued and failed evaluation games. For matchup racing it projects remaining
+  games using the average of successfully settled matchups, bounded by the
+  current cap and already queued games; this estimate can change. Until there
+  are samples, or when racing is disabled, it shows queued work only. Archive
+  contests and Hall-of-Fame maintenance are not included in this chart.
 - **Contribution leaderboard and epoch worker rates** — select the last hour,
   24 hours, 7 days, 30 days, or all time. Selections survive reloads.
   Game totals, games/hour, and worker/contributor ranking use the selected

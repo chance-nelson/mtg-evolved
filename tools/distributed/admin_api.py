@@ -333,6 +333,65 @@ def _window_client_work_stats(state, epoch_id: int, hours: int) -> dict:
     return result
 
 
+def _generation_deck_progress(conn, epoch_id: int, run_id: int, gen: int,
+                              has_maintenance: bool, max_games: int) -> dict:
+    """Current candidate evaluation progress; later archive/HoF work is separate."""
+    candidates = _rows(
+        conn, """SELECT c.cand_id, c.name FROM candidates c
+                 JOIN generations g ON g.gen_id=c.gen_id
+                 WHERE g.run_id=? AND g.idx=? ORDER BY c.cand_id""", (run_id, gen))
+    stage_filter = "AND stage IN (1,2)" if has_maintenance else ""
+    units = _rows(
+        conn, f"""SELECT candidate, opp_name, state, COUNT(*) AS n FROM work_units
+                  WHERE epoch_id=? AND generation=? {stage_filter}
+                  GROUP BY candidate, opp_name, state""", (epoch_id, gen))
+    races = _rows(
+        conn, """SELECT candidate, opp_name, queued, status, reason FROM matchup_races
+                 WHERE epoch_id=? AND generation=?""", (epoch_id, gen))
+
+    decks = {c["name"]: {"cand_id": c["cand_id"], "name": c["name"],
+                         "done": 0, "assigned": 0, "pending": 0, "failed": 0,
+                         "matchups": 0, "settled": 0, "attention": 0,
+                         "estimated_games": None} for c in candidates}
+    by_matchup = {}
+    for unit in units:
+        deck = decks.get(unit["candidate"])
+        if deck is None or unit["state"] not in ("done", "assigned", "pending", "failed"):
+            continue
+
+        deck[unit["state"]] += unit["n"]
+        key = (unit["candidate"], unit["opp_name"])
+        by_matchup[key] = by_matchup.get(key, 0) + unit["n"]
+
+    failure_reasons = {"game_failure", "invalid_result", "unfinished_game"}
+    samples = [r["queued"] for r in races
+               if r["status"] != "running" and r["reason"] not in failure_reasons]
+    average = sum(samples) / len(samples) if samples else None
+    expected = {name: 0.0 for name in decks}
+    for race in races:
+        deck = decks.get(race["candidate"])
+        if deck is None:
+            continue
+
+        deck["matchups"] += 1
+        queued = max(race["queued"], by_matchup.get((race["candidate"], race["opp_name"]), 0))
+        if race["status"] == "running":
+            expected[race["candidate"]] += max(queued, min(average or 0, max_games))
+        else:
+            deck["settled"] += 1
+            deck["attention"] += int(race["reason"] in failure_reasons)
+            expected[race["candidate"]] += queued
+
+    for deck in decks.values():
+        queued = sum(deck[k] for k in ("done", "assigned", "pending", "failed"))
+        deck["queued"] = queued
+        if deck["matchups"] and (average is not None or deck["settled"] == deck["matchups"]):
+            deck["estimated_games"] = max(queued, round(expected[deck["name"]]))
+
+    return {"generation": gen, "racing": bool(races), "sample_matchups": len(samples),
+            "average_games": average, "decks": list(decks.values())}
+
+
 def epoch_detail(state, epoch_id: int, hours: int = 0) -> dict:
     """One epoch: config, per-generation progress + fitness + diversity,
     champion track, per-client work stats, problem units, run metadata,
@@ -438,6 +497,12 @@ def epoch_detail(state, epoch_id: int, hours: int = 0) -> dict:
         pool_files = json.loads(e["pool_json"])
         seed_files = json.loads(e["seed_decks_json"])
         cfg = json.loads(e["config_json"])
+        current_gen = e["current_generation"]
+        has_maintenance = any(gen == current_gen and stage not in (1, 2)
+                              for gen, stage, _state in stage_counts)
+        deck_progress = _generation_deck_progress(
+            state.conn, epoch_id, e["run_id"], current_gen, has_maintenance,
+            (cfg.get("spec") or {}).get("matchup_max_games", 100))
     # Per-generation rows.
     generations = []
     for g in gens:
@@ -515,6 +580,7 @@ def epoch_detail(state, epoch_id: int, hours: int = 0) -> dict:
         "pool": pool_files,
         "run_info": run_info,
         "generations": generations,
+        "deck_progress": deck_progress,
         "champions": [{"gen": next((g["idx"] for g in generations
                                     if g["gen_id"] == c["gen_id"]), -1),
                        "name": c["name"], "fitness": c["fitness"],

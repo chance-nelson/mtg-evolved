@@ -411,6 +411,75 @@ class TestSpecGen0(SpecFixture):
 
 
 class TestSpecRacing(SpecFixture):
+    def test_deck_progress_projects_settled_matchups_and_excludes_maintenance(self):
+        import admin_api
+
+        config = self.spec_config(
+            max_generations=1, population=1,
+            spec_over={"num_seeds": 1, "matchup_racing": True,
+                       "matchup_min_games": 2, "matchup_max_games": 10,
+                       "matchup_batch_games": 2})
+        epoch_id = self.state.create_epoch(config)["epoch_id"]
+        initial = admin_api.epoch_detail(self.state, epoch_id)["deck_progress"]
+        self.assertTrue(initial["racing"])
+        self.assertEqual(initial["sample_matchups"], 0)
+        deck = initial["decks"][0]
+        self.assertEqual((deck["done"], deck["queued"], deck["estimated_games"]), (0, 4, None))
+
+        name, cand_id = deck["name"], deck["cand_id"]
+        unit = self.state.conn.execute(
+            """SELECT deck_a_json, deck_b_json FROM work_units
+               WHERE epoch_id=? AND candidate=? AND opp_name='ref1' ORDER BY work_id LIMIT 1""",
+            (epoch_id, name)).fetchone()
+        with self.state.conn:
+            self.state.conn.execute(
+                """UPDATE work_units SET state='done' WHERE epoch_id=?
+                   AND candidate=? AND opp_name='ref0'""", (epoch_id, name))
+            self.state.conn.execute(
+                """UPDATE matchup_races SET status='advantaged' WHERE epoch_id=?
+                   AND candidate=? AND opp_name='ref0'""", (epoch_id, name))
+            self.state.conn.execute(
+                """UPDATE matchup_races SET queued=4 WHERE epoch_id=?
+                   AND candidate=? AND opp_name='ref1'""", (epoch_id, name))
+            self.state._insert_matchup_batch(
+                epoch_id, 0, name, "ref1", 1, 2, 2, config, unit[0], unit[1])
+            self.state._enqueue_archive_measurements(
+                epoch_id, 0, config, [{"name": name, "meta": {"cand_id": cand_id}}],
+                [{"name": "ref0", "cards": {}}], 2, 5, "maintenance")
+
+        progress = admin_api.epoch_detail(self.state, epoch_id)["deck_progress"]
+        deck = progress["decks"][0]
+        self.assertEqual((progress["sample_matchups"], progress["average_games"]), (1, 2))
+        self.assertEqual((deck["done"], deck["pending"], deck["queued"]), (2, 4, 6))
+        self.assertEqual((deck["settled"], deck["matchups"], deck["estimated_games"]), (1, 2, 6))
+
+        with self.state.conn:
+            self.state._insert_matchup_batch(
+                epoch_id, 0, name, "ref0", 0, 2, 4, config, unit[0], unit[1])
+            self.state.conn.execute(
+                """UPDATE work_units SET state='done' WHERE epoch_id=?
+                   AND candidate=? AND opp_name='ref0' AND stage IN (1,2)""",
+                (epoch_id, name))
+            self.state.conn.execute(
+                """UPDATE matchup_races SET queued=6 WHERE epoch_id=?
+                   AND candidate=? AND opp_name='ref0'""", (epoch_id, name))
+        progress = admin_api.epoch_detail(self.state, epoch_id)["deck_progress"]
+        self.assertEqual(progress["average_games"], 6)
+        self.assertEqual(progress["decks"][0]["estimated_games"], 12)
+
+        self.state.update_breed_params(epoch_id, {"matchup_max_games": 4})
+        progress = admin_api.epoch_detail(self.state, epoch_id)["deck_progress"]
+        self.assertEqual(progress["decks"][0]["estimated_games"], 10)
+
+        with self.state.conn:
+            self.state.conn.execute(
+                """UPDATE matchup_races SET status='inconclusive', reason='invalid_result'
+                   WHERE epoch_id=? AND candidate=? AND opp_name='ref0'""", (epoch_id, name))
+        progress = admin_api.epoch_detail(self.state, epoch_id)["deck_progress"]
+        self.assertEqual(progress["sample_matchups"], 0)
+        self.assertIsNone(progress["decks"][0]["estimated_games"])
+        self.assertEqual(progress["decks"][0]["attention"], 1)
+
     def test_stage1_gate_culls_losing_offspring(self):
         # Gen-0 seeds win and seed a high-F archive; gen-1 offspring lose their
         # stage-1 games, so the UCB gate refuses to spend racing games on them.
