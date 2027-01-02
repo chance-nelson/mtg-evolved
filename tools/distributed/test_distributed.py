@@ -1316,6 +1316,26 @@ class TestServerHTTP(_ServerFixture, unittest.TestCase):
         self._stop_while_playing(client, requests)
         self._post(f"/api/epochs/{epoch_id}/stop")
 
+    def test_batch_result_keeps_engine_revision_from_start(self):
+        old_commit, new_commit = "1" * 40, "2" * 40
+        client, epoch_id, requests, _ = self._pool_client(
+            "batch-provenance", 4, capacity=1, mode="batch")
+        self.addCleanup(self._post, f"/api/epochs/{epoch_id}/stop")
+        current = [old_commit]
+
+        def play(_spec, _batch_dir, games):
+            current[0] = new_commit
+            return client._dry_run_rows(games)
+
+        handler = self.httpd.RequestHandlerClass
+        with patch.object(client, "_engine_commit", side_effect=lambda: current[0]), \
+                patch.object(client, "_run_engine", side_effect=play), \
+                patch.object(handler, "required_engine_commit", old_commit):
+            self.assertEqual(client.run_cycle(), 1)
+
+        submitted = [body for path, body, _ in requests if path == "/api/results"]
+        self.assertEqual(submitted[0]["results"][0]["metadata"]["engine_commit"], old_commit)
+
     def test_pool_reports_engine_errors(self):
         client, epoch_id, requests, _ = self._pool_client(
             "error-pool", 4, capacity=2, dry_run=True, dry_run_game_sec=0.05)

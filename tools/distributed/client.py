@@ -564,6 +564,7 @@ class GameClient:
         keeper = threading.Thread(target=self._keepalive_loop, daemon=True)
         keeper.start()
 
+        engine_commit = self._engine_commit()
         started = time.time()
         try:
             if self.dry_run:
@@ -578,7 +579,8 @@ class GameClient:
         wall_ms = int((time.time() - started) * 1000)
 
         submitted = self._submit(games, rows, wall_ms,
-                                 games_dir=batch_dir / "out" / "games")
+                                 games_dir=batch_dir / "out" / "games",
+                                 engine_commit=engine_commit)
         self.log(f"submitted {submitted}/{len(games)} results "
                  f"({wall_ms / 1000:.1f}s wall)")
         return submitted
@@ -745,9 +747,8 @@ class GameClient:
         return rows
 
     def _submit(self, games: list[dict], rows: list[str], wall_ms: int,
-                games_dir: Path | None = None) -> int:
+                games_dir: Path | None = None, *, engine_commit: str | None) -> int:
         """Map result rows back to game ids and submit."""
-        engine_commit = self._engine_commit()
         results = [self._result(game_id, row, wall_ms, engine_commit=engine_commit)
                    for game_id, row in self._match_rows(games, rows).items()]
         return self._post_results(results, games_dir)
