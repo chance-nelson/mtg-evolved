@@ -2721,6 +2721,19 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
 
         t = self.state.create_tournament(epoch_id, size=8, games_per_match=2)
         self.assertEqual(t["status"], "running")
+        status, feed = self._get("/admin/api/feed")
+        self.assertEqual(status, 200)
+        tournament = next(p for p in feed["tournament_progress"]
+                          if p["tournament_id"] == t["tournament_id"])
+        self.assertEqual((tournament["done"], tournament["total"]), (0, 14))
+        self.assertTrue(all(p["kind"] != "tournament" for p in feed["match_progress"]))
+        units = self.state.assign_work("t-test", 2)
+        self.state.submit_result(units[0]["game_id"], "t-test", fake_row(units[0], 0))
+        _, feed = self._get("/admin/api/feed")
+        tournament = next(p for p in feed["tournament_progress"]
+                          if p["tournament_id"] == t["tournament_id"])
+        self.assertEqual((tournament["done"], tournament["assigned"]), (1, 1))
+        self.state.submit_result(units[1]["game_id"], "t-test", fake_row(units[1], 0))
         r1 = [m for m in t["matches"] if m["round"] == 1]
         self.assertEqual(len(r1), 4)
         # Standard seed order [1,8,4,5,2,7,3,6] -> pairs (1,8),(4,5),(2,7),(3,6)
@@ -2739,6 +2752,9 @@ class TestAdminHTTP(_ServerFixture, unittest.TestCase):
         self._drain_matches("t-test")
         t = self.state.tournaments(epoch_id)[0]
         self.assertEqual(t["status"], "complete")
+        status, feed = self._get("/admin/api/feed")
+        self.assertNotIn(t["tournament_id"],
+                         {p["tournament_id"] for p in feed["tournament_progress"]})
         self.assertEqual(t["champion_cand_id"], ranked[0][0])
         self.assertEqual(t["champion"]["name"], ranked[0][1])
         # 8 -> 4 -> 2 -> 1: seven series, every one with a winner.
@@ -3519,6 +3535,111 @@ class TestLeaderboard(CoreFixture):
 
 @unittest.skipUnless(shutil.which("node"), "Node.js is required for panel rendering tests")
 class TestOverviewCharts(unittest.TestCase):
+    def test_match_analysis_and_replay_facts(self):
+        html = (Path(__file__).parent / "admin.html").read_text()
+        script = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const html = fs.readFileSync(0, "utf8");
+const source = html.slice(html.indexOf("function matchResult("), html.indexOf("function matchGamesHtml("));
+const target = {innerHTML: ""};
+const context = vm.createContext({
+  esc: x => String(x).replace(/&/g, "&amp;").replace(/</g, "&lt;"),
+  $: id => id === "matchreplays" ? target : null,
+  NAV_GEN: 1,
+  apiText: async path => {
+    if (path.includes("g1")) return context.stream;
+    throw new Error("not available");
+  },
+});
+vm.runInContext(source, context);
+const row = (i, seat, turns, life0, life1, more = {}) => ({
+  game_id: "g" + i, game_index: i, state: "done",
+  result: {winnerSeat: seat, winnerBot: seat === "" ? "" : "winner", completed: "true",
+           exception: "", drawReason: "", turns: String(turns), actions: "100",
+           durationMs: "2000", seat0Life: String(life0), seat1Life: String(life1), ...more}
+});
+const games = [row(0, "0", 8, 10, 0), row(1, "1", 24, 0, 2),
+               row(2, "1", 14, 0, 7), row(3, "", 30, 5, 6, {completed: "false", drawReason: "maxTurns"}),
+               row(4, "", 10, 20, 20, {completed: "false", drawReason: "timeout(60s)"}),
+               {game_id: "g5", game_index: 5, state: "failed", result: null}];
+context.m = {deck_a_name: "A<", deck_b_name: "B", deck_a: {cards: {Bolt: 4, Shared: 1}},
+             deck_b: {cards: {Bolt: 2, Other: 3, Shared: 1}}, games};
+context.MATCH_DETAIL = context.m;
+const result = vm.runInContext("matchMetricsHtml(m)", context);
+assert.match(result, /4 usable games · 2 excluded/);
+assert.match(result, /2–1–1/);
+assert.match(result, /66\.7%/);
+assert.match(result, /1–1–0/);
+assert.match(result, /1–0–1/);
+assert.match(result, /mean 19\.0 turns · median 19\.0 · range 8–30/);
+assert.match(result, /maxTurns 1/);
+assert.match(result, /Decklist differences \(2 cards\)/);
+assert.match(result, /A&lt;/);
+assert.equal(vm.runInContext("matchResult(m.games[4])", context), null);
+assert.equal(vm.runInContext("matchResult(m.games[5])", context), null);
+context.stream = [
+  {type: "meta"}, {type: "setup", events: [{type: "ZoneChangeEvent", entityId: "c1", entityName: "Bolt"}]},
+  {type: "action", seat: 1, action: {type: "CastSpell", cardId: "c1"},
+   events: [{type: "DamageDealtEvent", targetId: "e0", sourceName: "Bolt", amount: 3}]},
+  {type: "action", seat: 1, action: {type: "CastSpell", cardId: "c1"}, events: []},
+  {type: "end", completed: true, winnerSeat: 1}
+].map(JSON.stringify).join("\n");
+const facts = vm.runInContext("matchReplayFacts(stream, m.games[1])", context);
+assert.equal(facts.casts[0].size, 1);
+assert.equal(facts.damage[1].Bolt, 3);
+assert.equal(vm.runInContext('matchReplayFacts("{", m.games[1])', context), null);
+assert.equal(vm.runInContext('matchReplayFacts("{\\"type\\":\\"meta\\"}", m.games[1])', context), null);
+assert.equal(vm.runInContext("matchReplayFacts(stream, m.games[0])", context), null);
+(async () => {
+  await vm.runInContext("analyzeMatchReplays()", context);
+  assert.match(target.innerHTML, /1\/4 usable games have readable, complete replays/);
+  assert.match(target.innerHTML, /Bolt: 1 games \(1–0–0\)/);
+  assert.match(target.innerHTML, /Bolt: 3/);
+})().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+        result = subprocess.run(
+            ["node", "-e", script], input=html, text=True, capture_output=True,
+            timeout=15, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_activity_progress_rendering(self):
+        html = (Path(__file__).parent / "admin.html").read_text()
+        script = r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+const html = fs.readFileSync(0, "utf8");
+const source = html.slice(html.indexOf("function activityProgressHtml("), html.indexOf("function renderFeed("));
+const context = vm.createContext({esc: x => String(x).replace(/&/g, "&amp;").replace(/</g, "&lt;")});
+vm.runInContext(source, context);
+context.feed = {
+  progress: [{epoch_id: 1, name: "one<script>", generation: 0, paused: true, done: 5, assigned: 1, total: 10},
+             {epoch_id: 2, name: "", generation: -1, done: 0, assigned: 0, total: 0}],
+  match_progress: [{match_id: 3, kind: "user", deck_a_name: "A<", deck_b_name: "B", done: 2, assigned: 1, failed: 1, total: 8},
+                   {match_id: 4, kind: "holdout", deck_a_name: "C", deck_b_name: "D", done: 0, assigned: 0, total: 2}],
+  tournament_progress: [{tournament_id: 5, epoch_id: 1, size: 8, done: 2, assigned: 2, failed: 0, total: 14}],
+};
+const result = vm.runInContext("activityProgressHtml(feed)", context);
+assert.match(result, /one&lt;script>/);
+assert.match(result, /gen 0 · paused/);
+assert.match(result, /preparing/);
+assert.match(result, /5\/10 queued games done · 1 running/);
+assert.match(result, /width:60\.0%/);
+assert.match(result, /openMatch\(3\).*deck vs deck #3: A&lt; vs B/);
+assert.match(result, /2\/8 games done · 1 running · 1 failed/);
+assert.match(result, /holdout #4/);
+assert.match(result, /openTournament\(5\).*tournament #5/);
+assert.equal(vm.runInContext("activityProgressHtml({})", context), "");
+"""
+        result = subprocess.run(
+            ["node", "-e", script], input=html, text=True, capture_output=True,
+            timeout=15, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_generation_deck_progress_rendering(self):
         html = (Path(__file__).parent / "admin.html").read_text()
         script = r"""

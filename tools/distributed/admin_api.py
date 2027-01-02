@@ -917,8 +917,8 @@ def ref_names(state, epoch_id: int) -> dict:
 
 def recent_feed(state, limit: int = 100) -> dict:
     """Live feed of recently completed games — epoch work units and user
-    match games, newest first — plus the current-generation progress of
-    every running epoch. Panel overview visualizations read this."""
+    match games, newest first — plus active epoch, match and tournament progress.
+    Panel overview visualizations read this."""
     limit = max(1, min(int(limit), 500))
     with state._lock:
         # INDEXED BY is load-bearing: sqlite 3.46's costing ignores the
@@ -989,23 +989,47 @@ def recent_feed(state, limit: int = 100) -> dict:
             })
 
         progress = []
-        for ep in _rows(state.conn, "SELECT epoch_id, name, current_generation "
+        for ep in _rows(state.conn, "SELECT epoch_id, name, current_generation, paused "
                                     "FROM epochs WHERE status='running'"):
             gen = ep["current_generation"]
-            if gen is None or gen < 0:
-                continue
             # fetchone() returns a tuple here: _rows() resets row_factory
             # to None, and this read must not depend on that side effect.
             row = state.conn.execute(
                 "SELECT SUM(state='done'), SUM(state='assigned'),"
-                " COUNT(*) FROM work_units"
+                " SUM(state='failed'), COUNT(*) FROM work_units"
                 " WHERE epoch_id=? AND generation=?",
                 (ep["epoch_id"], gen)).fetchone()
             progress.append({"epoch_id": ep["epoch_id"], "name": ep["name"],
-                             "generation": gen, "done": row[0] or 0,
-                             "assigned": row[1] or 0,
-                             "total": row[2]})
-        return {"games": games, "progress": progress}
+                             "generation": gen, "paused": bool(ep["paused"]),
+                             "done": row[0] or 0,
+                             "assigned": row[1] or 0, "failed": row[2] or 0,
+                             "total": row[3]})
+
+        match_progress = _rows(state.conn, """
+            SELECT m.match_id, m.kind, m.deck_a_name, m.deck_b_name, m.cancelled_at,
+                   SUM(g.state='done') AS done, SUM(g.state='assigned') AS assigned,
+                   SUM(g.state='failed') AS failed, COUNT(g.game_id) AS total
+            FROM user_matches m JOIN match_games g ON g.match_id=m.match_id
+            WHERE m.kind != 'tournament'
+              AND EXISTS (SELECT 1 FROM match_games active
+                          WHERE active.match_id=m.match_id
+                            AND (active.state='assigned' OR
+                                 (m.cancelled_at IS NULL AND active.state='pending')))
+            GROUP BY m.match_id
+            ORDER BY m.match_id DESC""")
+        tournament_progress = _rows(state.conn, """
+            SELECT t.tournament_id, t.epoch_id, t.size,
+                   (t.size - 1) * t.games_per_match AS total,
+                   COALESCE(SUM(g.state='done'), 0) AS done,
+                   COALESCE(SUM(g.state='assigned'), 0) AS assigned,
+                   COALESCE(SUM(g.state='failed'), 0) AS failed
+            FROM tournaments t
+            LEFT JOIN tournament_matches tm ON tm.tournament_id=t.tournament_id
+            LEFT JOIN match_games g ON g.match_id=tm.match_id
+            WHERE t.status='running'
+            GROUP BY t.tournament_id ORDER BY t.tournament_id DESC""")
+        return {"games": games, "progress": progress, "match_progress": match_progress,
+                "tournament_progress": tournament_progress}
 
 
 # --- overview chart series over longer windows than the 500-game feed ---

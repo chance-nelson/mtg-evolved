@@ -1156,7 +1156,7 @@ async function refreshFeed() {
   try {
     const f = await api("/admin/api/feed");
     const sig = JSON.stringify([f.games.map((g) => g.game_id + "@" + g.completed_at),
-                                f.progress]);
+                                f.progress, f.match_progress, f.tournament_progress]);
     FEED = f;
     if (sig !== FEED_SIG) { FEED_SIG = sig; renderFeed(); }
   } catch (e) {
@@ -1788,24 +1788,41 @@ function statsRowHtml(st, windowNote) {
     </div>`;
 }
 
+function activityProgressHtml(feed) {
+  const bar = (p) => `<span class="bar"><div style="width:${p.total ? (100 * (p.done + p.assigned) / p.total).toFixed(1) : 0}%"></div></span>`;
+  const counts = (p, unit) => `${p.done}/${p.total} ${unit}${p.assigned ? " · " + p.assigned + " running" : ""}${p.failed ? " · " + p.failed + " failed" : ""}`;
+  const epochs = (feed.progress || []).map((p) => `
+    <div class="genprog">
+      <span class="clickable" onclick="openEpoch(${p.epoch_id})">epoch #${p.epoch_id} ${esc(p.name || "(unnamed)")}</span>
+      <span class="muted">${p.generation == null || p.generation < 0 ? "preparing" : "gen " + p.generation}${p.paused ? " · paused" : ""}</span>
+      ${bar(p)} <span class="muted">${counts(p, "queued games done")}</span>
+    </div>`);
+  const tournaments = (feed.tournament_progress || []).map((p) => `
+    <div class="genprog">
+      <span class="clickable" onclick="openTournament(${p.tournament_id})">tournament #${p.tournament_id}</span>
+      <span class="muted">epoch #${p.epoch_id} · ${p.size} decks</span>
+      ${bar(p)} <span class="muted">${counts(p, "games done")}</span>
+    </div>`);
+  const matches = (feed.match_progress || []).map((p) => `
+    <div class="genprog">
+      <span class="clickable" onclick="openMatch(${p.match_id})">${p.kind === "user" ? "deck vs deck" : esc(p.kind)} #${p.match_id}: ${esc(p.deck_a_name)} vs ${esc(p.deck_b_name)}</span>
+      ${p.cancelled_at ? '<span class="muted">cancelled · finishing running games</span>' : ""}
+      ${bar(p)} <span class="muted">${counts(p, "games done")}</span>
+    </div>`);
+  return [...epochs, ...tournaments, ...matches].join("");
+}
+
 function renderFeed() {
   if (!FEED) return;
   const games = FEED.games;
   const st = SERIES ? seriesStats(SERIES) : feedStats(games);
-  const prog = FEED.progress || [];
   const main = $("main");
   const scroll = main.scrollTop;
   main.innerHTML = `
     <div class="card">
       <h3>Live feed <span class="muted" style="font-weight:normal">— completed games as they arrive · newest first · auto 5s</span><span style="float:right;font-weight:normal"><select id="feedWindow" onchange="onFeedWindowChange(this.value)" title="chart time window">${[1, 6, 24, 168].map((h) => `<option value="${h}"${h === SERIES_HOURS ? " selected" : ""}>${h === 168 ? "7d" : h + "h"}</option>`).join("")}</select></span></h3>
       ${statsRowHtml(st, SERIES ? windowLabel() : "")}
-      ${prog.map((p) => `
-        <div class="genprog">
-          <span class="clickable" onclick="openEpoch(${p.epoch_id})">epoch #${p.epoch_id} ${esc(p.name)}</span>
-          <span class="muted">gen ${p.generation}</span>
-          <span class="bar"><div style="width:${p.total ? ((p.done + p.assigned) / p.total * 100).toFixed(1) : 0}%"></div></span>
-          <span class="muted">${p.done}/${p.total} done${p.assigned ? " · " + p.assigned + " running" : ""}</span>
-        </div>`).join("")}
+      ${activityProgressHtml(FEED)}
     </div>
     <div class="vizgrid">
       <div class="card"><h3>Throughput · ${SERIES ? windowLabel() : "live"} <span class="muted" style="font-weight:normal">— games completed per time bucket</span></h3><canvas id="cvThroughput" width="600" height="300"></canvas><div class="vizlabel">dots: time buckets · line: 7-bucket average</div></div>
@@ -3255,6 +3272,7 @@ function renderFavorites() {
 let MATCHES = null;     // last /api/matches payload
 let MATCHES_JSON = null; // its JSON — the change-detection key for refreshes
 let MATCH_JSON = null;   // same, for the single-match detail view
+let MATCH_DETAIL = null;
 let MATCH_TIMER = null; // pending auto-refresh handle
 let NM_DECKS = [];      // uploaded decks (picker source)
 let NM_EPOCHS = [];     // epochs (picker source)
@@ -3503,6 +3521,7 @@ async function loadMatch(id) {
     const d = await api(`/api/matches/${id}`);
     if (gen !== NAV_GEN) return;
     MATCH_JSON = JSON.stringify(d.match);
+    MATCH_DETAIL = d.match;
     renderMatch(d.match);
     scheduleMatchRefresh(gen, () => refreshMatch(id));
   } catch (e) {
@@ -3521,9 +3540,13 @@ async function refreshMatch(id) {
     const json = JSON.stringify(d.match);
     if (json !== MATCH_JSON) {
       MATCH_JSON = json;
+      MATCH_DETAIL = d.match;
       const y = window.scrollY;
-      const head = $("matchhead"), games = $("matchgames");
+      const head = $("matchhead"), metrics = $("matchmetrics"), games = $("matchgames");
+      const differencesOpen = $("match-differences")?.open;
       if (head) head.innerHTML = matchHeadHtml(d.match);
+      if (metrics) metrics.innerHTML = matchMetricsHtml(d.match);
+      if ($("match-differences")) $("match-differences").open = !!differencesOpen;
       if (games) games.innerHTML = matchGamesHtml(d.match);
       window.scrollTo(0, y);
     }
@@ -3539,6 +3562,10 @@ function deckListText(deck) {
 function renderMatch(m) {
   $("main").innerHTML = `
     <div class="card" id="matchhead">${matchHeadHtml(m)}</div>
+    <div class="card" id="matchmetrics">${matchMetricsHtml(m)}</div>
+    <div class="card" id="matchreplays"><h3>Replay insights</h3>
+      <div class="muted">Analyze available completed-game replays for cast cards and damage sources. This downloads replay data and may take a while.</div>
+      <button onclick="analyzeMatchReplays()" style="margin-top:8px">Analyze replays</button></div>
     <div class="card" id="matchgames">${matchGamesHtml(m)}</div>`;
 }
 
@@ -3562,19 +3589,195 @@ function matchHeadHtml(m) {
       </details>`;
 }
 
+function matchResult(g) {
+  const r = g.result;
+  if (g.state !== "done" || !r || r.exception ||
+      (r.completed !== "true" && !(r.drawReason || "").startsWith("maxTurns"))) return null;
+  const seat = r.winnerSeat;
+  if (seat !== "" && seat !== "0" && seat !== "1") return null;
+  if (seat === "" && r.winnerBot) return null;
+  return {winner: seat === "" ? null : (Number(seat) === g.game_index % 2 ? 0 : 1),
+          first: g.game_index % 2};
+}
+
+function matchNumber(value) {
+  if (value === "" || value == null) return null;
+  const n = Number(value);
+  return Number.isFinite(n) ? n : null;
+}
+
+function matchMetricsHtml(m) {
+  const valid = m.games.map(g => ({g, result: matchResult(g)})).filter(x => x.result);
+  const excluded = m.games.filter(g => g.state === "failed" || (g.state === "done" && !matchResult(g))).length;
+  const wins = [0, 0], bySeat = [[[0, 0, 0], [0, 0, 0]], [[0, 0, 0], [0, 0, 0]]];
+  const lengths = [], durations = [], actions = [], winTurns = [[], []], winLife = [[], []];
+  const buckets = Array.from({length: 3}, () => [0, 0, 0]);
+  const reasons = {};
+  for (const {g, result} of valid) {
+    const r = g.result, winner = result.winner;
+    if (winner !== null) wins[winner]++;
+    else reasons[r.drawReason || "other"] = (reasons[r.drawReason || "other"] || 0) + 1;
+    for (let deck = 0; deck < 2; deck++) {
+      const first = result.first === deck ? 0 : 1;
+      bySeat[deck][first][winner === null ? 2 : winner === deck ? 0 : 1]++;
+    }
+    const turns = matchNumber(r.turns), duration = matchNumber(r.durationMs), actionCount = matchNumber(r.actions);
+    if (turns !== null && turns >= 0) {
+      lengths.push(turns);
+      buckets[turns <= 10 ? 0 : turns <= 20 ? 1 : 2][winner === null ? 2 : winner]++;
+      if (winner !== null) winTurns[winner].push(turns);
+    }
+    if (duration !== null && duration >= 0) durations.push(duration);
+    if (actionCount !== null && actionCount >= 0) actions.push(actionCount);
+    if (winner !== null) {
+      const winnerSeat = Number(r.winnerSeat);
+      const life = matchNumber(winnerSeat === 0 ? r.seat0Life : r.seat1Life);
+      if (life !== null) winLife[winner].push(life);
+    }
+  }
+  const avg = a => a.length ? (a.reduce((s, v) => s + v, 0) / a.length).toFixed(1) : "—";
+  const sorted = [...lengths].sort((a, b) => a - b);
+  const median = sorted.length ? ((sorted[Math.floor((sorted.length - 1) / 2)] + sorted[Math.floor(sorted.length / 2)]) / 2).toFixed(1) : "—";
+  const record = a => `${a[0]}–${a[1]}–${a[2]}`;
+  const decided = wins[0] + wins[1];
+  const rate = w => decided ? (100 * w / decided).toFixed(1) + "%" : "—";
+  const interval = w => {
+    if (!decided) return "—";
+    const p = w / decided, z = 1.96, d = 1 + z * z / decided;
+    const center = (p + z * z / (2 * decided)) / d;
+    const margin = z * Math.sqrt(p * (1 - p) / decided + z * z / (4 * decided ** 2)) / d;
+    return `${(100 * (center - margin)).toFixed(1)}–${(100 * (center + margin)).toFixed(1)}%`;
+  };
+  const a = m.deck_a?.cards || {}, b = m.deck_b?.cards || {};
+  const differences = [...new Set([...Object.keys(a), ...Object.keys(b)])]
+    .filter(n => (a[n] || 0) !== (b[n] || 0)).sort((x, y) => x.localeCompare(y));
+  return `
+    <h3>Matchup analysis</h3>
+    <div class="muted">${valid.length} usable games · ${excluded} excluded (failed, timeout, or invalid).
+      Win rates and 95% Wilson intervals use decided games only; draws are separate.
+      Seat 0 plays first. These are associations, not proof of cause.</div>
+    <table style="margin-top:8px">
+      <tr><th>deck</th><th>wins–losses–draws</th><th>win rate</th><th>95% interval</th><th>on play W–L–D</th><th>on draw W–L–D</th><th>avg turns in wins</th><th>avg life in wins</th></tr>
+      ${[0, 1].map(i => `<tr><td>${esc(i ? m.deck_b_name : m.deck_a_name)} (${i ? "B" : "A"})</td>
+        <td>${record([wins[i], wins[1-i], valid.length - decided])}</td><td>${rate(wins[i])}</td><td>${interval(wins[i])}</td>
+        <td>${record(bySeat[i][0])}</td><td>${record(bySeat[i][1])}</td>
+        <td>${avg(winTurns[i])}</td><td>${avg(winLife[i])}</td></tr>`).join("")}
+    </table>
+    <div style="margin-top:10px">Game length: mean ${avg(lengths)} turns · median ${median} · range ${sorted.length ? sorted[0] + "–" + sorted[sorted.length - 1] : "—"} · mean ${avg(actions)} actions · mean ${durations.length ? (Number(avg(durations)) / 1000).toFixed(1) + "s" : "—"}</div>
+    <table style="margin-top:8px"><tr><th>turns</th><th>${esc(m.deck_a_name)} (A) wins</th><th>${esc(m.deck_b_name)} (B) wins</th><th>draws</th></tr>
+      ${["0–10", "11–20", "21+"].map((label, i) => `<tr><td>${label}</td><td>${buckets[i][0]}</td><td>${buckets[i][1]}</td><td>${buckets[i][2]}</td></tr>`).join("")}
+    </table>
+    <div class="muted" style="margin-top:8px">Draw reasons: ${Object.keys(reasons).length ? Object.entries(reasons).map(([k, v]) => `${esc(k)} ${v}`).join(" · ") : "none"}</div>
+    <details id="match-differences" style="margin-top:8px"><summary>Decklist differences (${differences.length} cards)</summary>
+      <table><tr><th>card</th><th>${esc(m.deck_a_name)} (A)</th><th>${esc(m.deck_b_name)} (B)</th></tr>
+        ${differences.map(n => `<tr><td>${esc(n)}</td><td>${a[n] || 0}</td><td>${b[n] || 0}</td></tr>`).join("")}
+      </table></details>`;
+}
+
+function matchReplayFacts(text, game) {
+  const records = [];
+  try {
+    for (const line of text.split("\n")) if (line.trim()) records.push(JSON.parse(line));
+  } catch (e) { return null; }
+  const end = records.find(r => r.type === "end");
+  if (!records.some(r => r.type === "meta") || !end || end.exception ||
+      (end.completed !== true && !(end.drawReason || "").startsWith("maxTurns")) ||
+      (end.winnerSeat == null ? "" : String(end.winnerSeat)) !== game.result.winnerSeat) return null;
+  const names = new Map(), casts = [new Set(), new Set()];
+  const damage = [Object.create(null), Object.create(null)];
+  for (const r of records) for (const ev of r.events || []) {
+    if (ev.entityId && ev.entityName) names.set(ev.entityId, ev.entityName);
+    for (let i = 0; i < (ev.cardIds || []).length; i++) {
+      if ((ev.cardNames || [])[i]) names.set(ev.cardIds[i], ev.cardNames[i]);
+    }
+  }
+  for (const r of records) {
+    if (r.type === "action" && r.action?.type === "CastSpell") {
+      const seat = r.seat === 0 || r.seat === 1 ? r.seat :
+        r.action.playerId === "e0" ? 0 : r.action.playerId === "e1" ? 1 : null;
+      const name = names.get(r.action.cardId);
+      if (seat !== null && name) casts[seat === game.game_index % 2 ? 0 : 1].add(name);
+    }
+    for (const ev of r.events || []) {
+      if (ev.type !== "DamageDealtEvent" || !["e0", "e1"].includes(ev.targetId)) continue;
+      const source = ev.sourceName || names.get(ev.sourceId);
+      const amount = matchNumber(ev.amount);
+      if (!source || amount === null || amount <= 0) continue;
+      const seat = ev.targetId === "e0" ? 0 : 1;
+      const deck = seat === game.game_index % 2 ? 0 : 1;
+      damage[deck][source] = (damage[deck][source] || 0) + amount;
+    }
+  }
+  return {casts, damage};
+}
+
+async function analyzeMatchReplays() {
+  const m = MATCH_DETAIL, gen = NAV_GEN;
+  const target = $("matchreplays");
+  if (!m || !target) return;
+  const games = m.games.filter(g => matchResult(g));
+  const results = new Array(games.length);
+  let next = 0, finished = 0;
+  target.innerHTML = `<h3>Replay insights</h3><div class="muted" id="matchreplaystatus">Loading 0/${games.length} replays…</div>`;
+  const worker = async () => {
+    while (next < games.length && gen === NAV_GEN) {
+      const i = next++, g = games[i];
+      try {
+        const text = await apiText(`/admin/api/game/${encodeURIComponent(g.game_id)}/stream`);
+        results[i] = matchReplayFacts(text, g);
+      } catch (e) { results[i] = null; }
+      finished++;
+      if (gen === NAV_GEN && $("matchreplaystatus")) $("matchreplaystatus").textContent = `Loading ${finished}/${games.length} replays…`;
+    }
+  };
+  await Promise.all(Array.from({length: Math.min(4, games.length)}, worker));
+  if (gen !== NAV_GEN || !$("matchreplays")) return;
+  const casts = [Object.create(null), Object.create(null)];
+  const damage = [Object.create(null), Object.create(null)];
+  let covered = 0;
+  results.forEach((facts, i) => {
+    if (!facts) return;
+    covered++;
+    const outcome = matchResult(games[i]);
+    for (let deck = 0; deck < 2; deck++) {
+      for (const name of facts.casts[deck]) {
+        const row = casts[deck][name] ||= [0, 0, 0, 0];
+        row[0]++;
+        row[outcome.winner === null ? 3 : outcome.winner === deck ? 1 : 2]++;
+      }
+      for (const [name, amount] of Object.entries(facts.damage[deck]))
+        damage[deck][name] = (damage[deck][name] || 0) + amount;
+    }
+  });
+  const castList = deck => Object.entries(casts[deck]).sort((a, b) => b[1][0] - a[1][0] || a[0].localeCompare(b[0])).slice(0, 10)
+    .map(([name, v]) => `${esc(name)}: ${v[0]} games (${v[1]}–${v[2]}–${v[3]})`).join("<br>") || "—";
+  const damageList = deck => Object.entries(damage[deck]).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 10)
+    .map(([name, n]) => `${esc(name)}: ${n}`).join("<br>") || "—";
+  $("matchreplays").innerHTML = `<h3>Replay insights</h3>
+    <div class="muted">${covered}/${games.length} usable games have readable, complete replays. Counts describe only those replays; missing or truncated streams are excluded.
+      Cast records show games where a card was cast and that deck’s W–L–D in those games, not causation.
+      Damage is damage received from named sources, including self-inflicted damage; life loss is not necessarily damage.</div>
+    <table style="margin-top:8px"><tr><th>deck</th><th>most frequently cast · games (W–L–D)</th><th>damage received · source (total)</th></tr>
+      ${[0, 1].map(i => `<tr><td>${esc(i ? m.deck_b_name : m.deck_a_name)} (${i ? "B" : "A"})</td><td>${castList(i)}</td><td>${damageList(i)}</td></tr>`).join("")}</table>
+    <button onclick="analyzeMatchReplays()" style="margin-top:8px">Refresh replay insights</button>`;
+}
+
 function matchGamesHtml(m) {
   return `
       <h3>Games</h3>
       <table>
-        <tr><th></th><th>state</th><th>winner</th><th>turns</th><th>seed</th><th>duration</th><th>worker</th></tr>
+        <tr><th></th><th>state</th><th>on play</th><th>winner / result</th><th>turns</th><th>actions</th><th>final life (A / B)</th><th>seed</th><th>duration</th><th>worker</th></tr>
         ${m.games.map((g) => {
           const r = g.result;
           const clickable = g.state === "done";
           return `<tr${clickable ? ` class="clickable" onclick="openGame('${esc(g.game_id)}')" title="open the play-by-play replay"` : ""}>
             <td>g${g.game_index}</td>
             <td><span class="badge ${esc(g.state)}">${esc(g.state)}</span></td>
-            <td>${r ? esc(r.winnerBot || (r.winnerSeat === "" ? "draw" : "?")) : "—"}</td>
+            <td>${esc(g.game_index % 2 ? m.deck_b_name : m.deck_a_name)}</td>
+            <td>${r ? esc(matchResult(g) ? (r.winnerSeat === "" ? (r.drawReason || "draw") : (g.game_index % 2 === Number(r.winnerSeat) ? m.deck_a_name : m.deck_b_name)) : (r.exception || r.drawReason || "invalid result")) : "—"}</td>
             <td>${r ? esc(r.turns) : "—"}</td>
+            <td>${r ? esc(r.actions) : "—"}</td>
+            <td>${r ? `${esc((g.game_index % 2 ? r.seat1Life : r.seat0Life) || "—")} / ${esc((g.game_index % 2 ? r.seat0Life : r.seat1Life) || "—")}` : "—"}</td>
             <td class="muted">${g.seed}</td>
             <td class="muted">${r && r.durationMs ? (r.durationMs / 1000).toFixed(1) + "s" : "—"}</td>
             <td class="muted">${esc(g.client_id || "")}</td>

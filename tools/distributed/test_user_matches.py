@@ -167,6 +167,40 @@ class TestMatchCreation(MatchFixture):
 
 
 class TestMatchLifecycle(MatchFixture):
+    def test_feed_shows_active_matches_and_all_running_epochs(self):
+        import admin_api
+
+        first = self.state.create_epoch(self.small_config())["epoch_id"]
+        second = self.state.create_epoch(self.small_config())["epoch_id"]
+        self.state.conn.execute(
+            "UPDATE epochs SET paused=1 WHERE epoch_id=?", (first,))
+        self.state.conn.execute(
+            "UPDATE epochs SET current_generation=-1 WHERE epoch_id=?", (second,))
+        match = self.mk_match(games=2)
+        holdout = self.state.create_match(
+            None, {"name": "Candidate", "cards": self.deck_a},
+            {"name": "Holdout", "cards": self.deck_b}, 2, kind="holdout")
+        leased = self.state.assign_work("w1", 1, key_id=self.kid)
+        self.submit_match_game(leased[0]["game_id"])
+        remaining = self.state.assign_work("w1", 1, key_id=self.kid)
+
+        feed = admin_api.recent_feed(self.state)
+        epochs = {p["epoch_id"]: p for p in feed["progress"]}
+        self.assertTrue(epochs[first]["paused"])
+        self.assertEqual(epochs[second]["generation"], -1)
+        matches = {p["match_id"]: p for p in feed["match_progress"]}
+        current = matches[match["match_id"]]
+        self.assertEqual((current["done"], current["assigned"], current["total"]),
+                         (1, 1, 2))
+        self.assertEqual(matches[holdout["match_id"]]["kind"], "holdout")
+
+        self.state.cancel_match(match["match_id"], self.kid)
+        matches = {p["match_id"]: p for p in admin_api.recent_feed(self.state)["match_progress"]}
+        self.assertIsNotNone(matches[match["match_id"]]["cancelled_at"])
+        self.submit_match_game(remaining[0]["game_id"])
+        self.assertNotIn(match["match_id"],
+                         {p["match_id"] for p in admin_api.recent_feed(self.state)["match_progress"]})
+
     def test_priority_submit_and_completion(self):
         # An epoch's units are pending; a match must lease ahead of them.
         self.state.create_epoch(self.small_config())
